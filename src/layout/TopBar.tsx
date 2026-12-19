@@ -1,0 +1,687 @@
+import { markdownPath } from "@/services/fileLanguage";
+import React, { useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Code2,
+  Command,
+  Eye,
+  FileText,
+  FolderOpen,
+  History,
+  Minus,
+  MoreHorizontal,
+  PanelLeft,
+  PanelRight,
+  Plus,
+  Printer,
+  Save,
+  Search,
+  X,
+} from "lucide-react";
+import type {
+  ContextMenuAction,
+  EditorMode,
+  OpenTab,
+  ReadingWidth,
+  ThemeMode,
+  ViewMode,
+} from "@/types/emde";
+import { isTauriRuntime } from "@/services/bridge";
+import { modKey } from "@/utils/platform";
+import { buildTabContextMenu } from "@/utils/contextMenuBuilder";
+import { writeClipboardSafe } from "@/utils/copyFeedback";
+import { registerBlockingOverlay } from "@/utils/overlayBus";
+
+interface TopBarProps {
+  workspaceName: string;
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  rightSidebarOpen: boolean;
+  onToggleRightSidebar: () => void;
+  onOpenWorkspace: () => void;
+  tabs: OpenTab[];
+  activeTabId: string | null;
+  onMoveTab: (id: string, to: number) => void;
+  onSelectTab: (id: string) => void;
+  onCloseTab: (id: string) => void;
+  onCloseOtherTabs?: (id: string) => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuAction[]) => void;
+  viewMode: ViewMode;
+  onChangeViewMode: (mode: ViewMode) => void;
+  editorMode: EditorMode;
+  onToggleEditorMode?: () => void;
+  onOpenCommandPalette: () => void;
+  theme: ThemeMode;
+  onChangeTheme: (theme: ThemeMode) => void;
+  readingWidth: ReadingWidth;
+  onToggleReadingWidth: () => void;
+  fontSize: number;
+  onAdjustFontSize: (delta: number) => void;
+  onResetFontSize: () => void;
+  onSaveDocument: () => void;
+  onPrintDocument: () => void;
+  onOpenFind: () => void;
+  onOpenHistory: () => void;
+}
+
+function getTauriWindowSafe() {
+  if (!isTauriRuntime()) return null;
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+    }
+  ).__TAURI_INTERNALS__;
+  if (!internals?.metadata?.currentWindow?.label) return null;
+  try {
+    return getCurrentWindow();
+  } catch {
+    return null;
+  }
+}
+
+export const TopBar: React.FC<TopBarProps> = React.memo(
+  ({
+    workspaceName,
+    sidebarOpen,
+    onToggleSidebar,
+    rightSidebarOpen,
+    onToggleRightSidebar,
+    onOpenWorkspace,
+    tabs,
+    activeTabId,
+    onMoveTab,
+    onSelectTab,
+    onCloseTab,
+    onCloseOtherTabs,
+    onOpenContextMenu,
+    viewMode,
+    onChangeViewMode,
+    editorMode,
+    onToggleEditorMode,
+    onOpenCommandPalette,
+    theme,
+    onChangeTheme,
+    readingWidth,
+    onToggleReadingWidth,
+    fontSize,
+    onAdjustFontSize,
+    onResetFontSize,
+    onSaveDocument,
+    onPrintDocument,
+    onOpenFind,
+    onOpenHistory,
+  }) => {
+    const [moreOpen, setMoreOpen] = useState(false);
+    const [isMaximized, setIsMaximized] = useState(false);
+    const [isDesktopWindow, setIsDesktopWindow] = useState(false);
+    const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+    const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+    const cancelDrag = useRef<(() => void) | null>(null);
+    const dragged = useRef(false);
+    useEffect(() => () => cancelDrag.current?.(), []);
+
+    const beginTabDrag = (e: React.PointerEvent<HTMLDivElement>, id: string) => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      dragged.current = false;
+      if (tabs.length < 2 || (e.target as Element).closest("button")) return;
+      const tab = e.currentTarget;
+      const strip = tab.parentElement!;
+      const items = Array.from(strip.querySelectorAll<HTMLElement>(".emde-tab"));
+      const from = items.indexOf(tab);
+      const bounds = strip.getBoundingClientRect();
+      const rects = items.map(item => item.getBoundingClientRect());
+      const startScroll = strip.scrollLeft;
+      const startX = e.clientX;
+      const pointerId = e.pointerId;
+      const stride = rects[from].width + parseFloat(getComputedStyle(strip).columnGap);
+      let x = startX;
+      let to = from;
+      let frame = 0;
+
+      // Compare with the original slots so different title lengths never
+      // oscillate as neighbours make room. Only commit on release.
+      const paint = () => {
+        frame = 0;
+        const speed = x < bounds.left + 24 ? -10 : x > bounds.right - 24 ? 10 : 0;
+        const before = strip.scrollLeft;
+        if (speed) strip.scrollLeft += speed;
+        const scroll = strip.scrollLeft - startScroll;
+        const dx = x - startX + scroll;
+        const cursor = x + scroll;
+        to = 0;
+        rects.forEach((r, i) => {
+          if (i === from) return;
+          const middle = r.left + r.width / 2;
+          if (cursor > middle || (cursor === middle && i > from)) to++;
+        });
+        items.forEach((item, i) => {
+          let shift = 0;
+          if (i === from) {
+            const min = rects[0].left - rects[i].left;
+            const max = rects.at(-1)!.right - rects[i].right;
+            shift = Math.max(min, Math.min(dx, max));
+          } else if (i > from && i <= to) shift = -stride;
+          else if (i < from && i >= to) shift = stride;
+          item.style.transform = `translateX(${shift}px)`;
+        });
+        if (strip.scrollLeft !== before) frame = requestAnimationFrame(paint);
+      };
+      const move = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        x = ev.clientX;
+        if (!dragged.current) {
+          if (Math.abs(x - startX) < 5) return;
+          dragged.current = true;
+          tab.classList.add("is-dragging");
+          tab.setPointerCapture(pointerId);
+        }
+        if (!frame) frame = requestAnimationFrame(paint);
+      };
+      const finish = (ev?: PointerEvent) => {
+        if (ev && ev.pointerId !== pointerId) return;
+        if (frame) cancelAnimationFrame(frame);
+        if (ev?.type === "pointerup" && dragged.current) {
+          x = ev.clientX;
+          paint();
+          cancelAnimationFrame(frame);
+          if (from !== to) onMoveTab(id, to);
+        }
+        tab.classList.remove("is-dragging");
+        items.forEach(item => item.style.removeProperty("transform"));
+        listeners.abort();
+        if (tab.hasPointerCapture(pointerId)) tab.releasePointerCapture(pointerId);
+        cancelDrag.current = null;
+      };
+      const listeners = new AbortController();
+      const options = { signal: listeners.signal };
+      cancelDrag.current = () => finish();
+      window.addEventListener("pointermove", move, options);
+      window.addEventListener("pointerup", finish, options);
+      window.addEventListener("pointercancel", finish, options);
+      tab.addEventListener("lostpointercapture", finish, options);
+      window.addEventListener("blur", cancelDrag.current, options);
+      window.addEventListener("keydown", ev => {
+        if (ev.key === "Escape") finish();
+      }, options);
+    };
+
+    const hasActiveTab = Boolean(activeTabId);
+
+    // Sync Tauri v2 frameless window maximize state safely
+    useEffect(() => {
+      const win = getTauriWindowSafe();
+      if (!win) {
+        setIsDesktopWindow(false);
+        return;
+      }
+      setIsDesktopWindow(true);
+      let unlisten: (() => void) | undefined;
+      let disposed = false;
+
+      const syncMaximized = () => {
+        void win
+          .isMaximized()
+          .then((max) => {
+            if (!disposed) {
+              setIsMaximized(Boolean(max));
+              document.documentElement.toggleAttribute("data-window-maximized", Boolean(max));
+            }
+          })
+          .catch(() => {});
+      };
+
+      document.documentElement.setAttribute("data-frameless", "true");
+      syncMaximized();
+      void win
+        .onResized(() => {
+          syncMaximized();
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+
+      return () => {
+        disposed = true;
+        unlisten?.();
+        document.documentElement.removeAttribute("data-frameless");
+        document.documentElement.removeAttribute("data-window-maximized");
+      };
+    }, []);
+
+    // Close `⋯` document menu on Escape or outside click
+    useEffect(() => {
+      if (!moreOpen) return;
+      const release = registerBlockingOverlay("topbar-more-menu");
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          setMoreOpen(false);
+        }
+      };
+      const onOutside = (ev: MouseEvent) => {
+        const t = ev.target as Node | null;
+        if (
+          t &&
+          !moreMenuRef.current?.contains(t) &&
+          !moreBtnRef.current?.contains(t)
+        ) {
+          setMoreOpen(false);
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      document.addEventListener("mousedown", onOutside, true);
+      return () => {
+        release();
+        window.removeEventListener("keydown", onKey);
+        document.removeEventListener("mousedown", onOutside, true);
+      };
+    }, [moreOpen]);
+
+    const handleTitlebarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+      if (!isDesktopWindow || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          "button, input, a, .emde-tab, .emde-more-menu, .emde-mode-segment, .emde-win-controls"
+        )
+      ) {
+        return;
+      }
+      const win = getTauriWindowSafe();
+      if (!win) return;
+      if (e.detail === 2) {
+        e.preventDefault();
+        void win.toggleMaximize().catch(() => {});
+      } else if (!target?.hasAttribute("data-tauri-drag-region")) {
+        void win.startDragging().catch(() => {});
+      }
+    };
+
+    const handleMinimize = () => {
+      void getTauriWindowSafe()?.minimize().catch(() => {});
+    };
+
+    const handleToggleMaximize = () => {
+      void getTauriWindowSafe()?.toggleMaximize().catch(() => {});
+    };
+
+    const handleCloseWindow = () => {
+      void getTauriWindowSafe()?.close().catch(() => {});
+    };
+
+    const runMoreAction = (fn: () => void) => {
+      setMoreOpen(false);
+      fn();
+    };
+
+    return (
+      <header
+        className={`emde-topbar ${isDesktopWindow ? "is-desktop" : ""}`}
+        data-testid="topbar"
+        data-tauri-drag-region
+        onMouseDown={handleTitlebarMouseDown}
+      >
+        <div className="emde-topbar-left">
+          <button
+            type="button"
+            className={`emde-icon-btn ${sidebarOpen ? "active" : ""}`}
+            onClick={onToggleSidebar}
+            title="侧栏"
+            aria-label="切换左侧栏"
+          >
+            <PanelLeft size={15} />
+          </button>
+          <button
+            type="button"
+            className="emde-ws-btn"
+            onClick={onOpenWorkspace}
+            title="打开目录"
+          >
+            <FolderOpen size={14} />
+            <span className="emde-ws-name">{workspaceName}</span>
+          </button>
+        </div>
+
+        <div className="emde-topbar-divider" data-tauri-drag-region />
+
+        <div
+          className="emde-tabs"
+          role="tablist"
+          data-tauri-drag-region
+          onWheel={(e) => {
+            if (!e.deltaX && !e.shiftKey && !e.ctrlKey) e.currentTarget.scrollLeft += e.deltaY;
+          }}
+        >
+          {tabs.map((tab) => {
+            const active = tab.id === activeTabId;
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={active}
+                className={`emde-tab ${active ? "active" : ""}`}
+                onPointerDown={(e) => beginTabDrag(e, tab.id)}
+                onClick={() => { if (!dragged.current) onSelectTab(tab.id); }}
+                onContextMenu={(e) => {
+                  if (!onOpenContextMenu) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenContextMenu(
+                    e.clientX,
+                    e.clientY,
+                    buildTabContextMenu({
+                      tabName: tab.name,
+                      canCloseOthers: tabs.length > 1,
+                      onCloseTab: () => onCloseTab(tab.id),
+                      onCloseOthers: () => onCloseOtherTabs?.(tab.id),
+                      onCopyPath: () => writeClipboardSafe(tab.relPath),
+                      onPrint: active ? onPrintDocument : undefined,
+                    })
+                  );
+                }}
+                title={tab.relPath}
+              >
+                {markdownPath.test(tab.relPath) ? <FileText size={12.5} className="emde-tab-icon" /> : <Code2 size={12.5} className="emde-tab-icon" />}
+                <span className="emde-tab-title">{tab.name}</span>
+                {tab.dirty && <span className="emde-tab-dirty" />}
+                <button
+                  type="button"
+                  className="emde-tab-close"
+                  aria-label={`关闭 ${tab.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab.id);
+                  }}
+                >
+                  <X size={11.5} />
+                </button>
+              </div>
+            );
+          })}
+          <div className="emde-tabs-drag-spacer" data-tauri-drag-region />
+        </div>
+
+        <div className="emde-topbar-divider" data-tauri-drag-region />
+
+        <div className="emde-topbar-right">
+          <div className="emde-mode-segment" role="group" aria-label="三态视图切换">
+            <button
+              type="button"
+              data-testid="mode-write"
+              className={`emde-seg-btn ${viewMode === "write" ? "active" : ""}`}
+              onClick={() => onChangeViewMode("write")}
+            >
+              专注写
+            </button>
+            <button
+              type="button"
+              data-testid="mode-read"
+              className={`emde-seg-btn ${viewMode === "read" ? "active" : ""}`}
+              onClick={() => onChangeViewMode("read")}
+            >
+              深度读
+            </button>
+            <button
+              type="button"
+              data-testid="mode-proofread"
+              className={`emde-seg-btn ${viewMode === "proofread" ? "active" : ""}`}
+              onClick={() => onChangeViewMode("proofread")}
+            >
+              校对
+            </button>
+          </div>
+
+          {onToggleEditorMode && <button
+            type="button"
+            data-testid="toggle-editor-mode"
+            className={`emde-pill-btn ${editorMode === "source" ? "active" : ""}`}
+            onClick={onToggleEditorMode}
+            title={editorMode === "source" ? "渲染" : "源码"}
+          >
+            {editorMode === "source" ? <Eye size={13.5} /> : <Code2 size={13.5} />}
+            <span>{editorMode === "source" ? "渲染" : "源码"}</span>
+          </button>}
+
+          <button
+            type="button"
+            data-testid="open-command-palette"
+            className="emde-search-btn"
+            onClick={onOpenCommandPalette}
+            title="命令面板"
+          >
+            <Search size={13.5} />
+            <kbd>{modKey("K")}</kbd>
+          </button>
+
+          {viewMode !== "write" && (
+            <button
+              type="button"
+              data-testid="toggle-right-sidebar"
+              className={`emde-icon-btn ${rightSidebarOpen ? "active" : ""}`}
+              onClick={onToggleRightSidebar}
+              title="工程分屏"
+              aria-label="切换工程分屏"
+            >
+              <PanelRight size={15} />
+            </button>
+          )}
+
+          <div className="emde-more-wrap">
+            <button
+              ref={moreBtnRef}
+              type="button"
+              data-testid="topbar-more-btn"
+              className={`emde-icon-btn ${moreOpen ? "active" : ""}`}
+              onClick={() => setMoreOpen((v) => !v)}
+              title="更多"
+              aria-label="更多操作"
+              aria-expanded={moreOpen}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+
+            {moreOpen && (
+              <div
+                ref={moreMenuRef}
+                className="emde-more-menu"
+                data-testid="topbar-more-menu"
+                role="menu"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  disabled={!hasActiveTab}
+                  onClick={() => runMoreAction(onSaveDocument)}
+                >
+                  <Save size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">保存</span>
+                  <kbd className="emde-more-kbd">{modKey("S")}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-print-pdf"
+                  className="emde-more-item"
+                  disabled={!hasActiveTab}
+                  onClick={() => runMoreAction(onPrintDocument)}
+                >
+                  <Printer size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">打印 / 导出 PDF</span>
+                  <kbd className="emde-more-kbd">{modKey("P")}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  disabled={!hasActiveTab}
+                  onClick={() => runMoreAction(onOpenFind)}
+                >
+                  <Search size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">查找</span>
+                  <kbd className="emde-more-kbd">{modKey("F")}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  disabled={!hasActiveTab}
+                  onClick={() => runMoreAction(onOpenHistory)}
+                >
+                  <History size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">历史快照</span>
+                </button>
+
+                <div className="emde-more-divider" />
+
+                <div className="emde-more-control-row">
+                  <div className="emde-more-seg" role="group" aria-label="主题切换">
+                    {(
+                      [
+                        { id: "light", label: "亮色" },
+                        { id: "sepia", label: "护眼" },
+                        { id: "dark", label: "暗色" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`emde-more-seg-btn ${theme === opt.id ? "active" : ""}`}
+                        onClick={() => onChangeTheme(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="emde-more-control-row is-compact">
+                  <div className="emde-more-stepper" role="group" aria-label="字号调整">
+                    <button
+                      type="button"
+                      className="emde-more-step-btn"
+                      disabled={fontSize <= 14}
+                      onClick={() => onAdjustFontSize(-1)}
+                      title="缩小"
+                      aria-label="缩小字号"
+                    >
+                      <Minus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="emde-more-step-val"
+                      onClick={onResetFontSize}
+                      title="重置"
+                    >
+                      {fontSize}px
+                    </button>
+                    <button
+                      type="button"
+                      className="emde-more-step-btn"
+                      disabled={fontSize >= 20}
+                      onClick={() => onAdjustFontSize(1)}
+                      title="放大"
+                      aria-label="放大字号"
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className={`emde-more-chip-btn ${readingWidth === "wide" ? "active" : ""}`}
+                    onClick={onToggleReadingWidth}
+                  >
+                    {readingWidth === "wide" ? "宽幅" : "标准"}
+                  </button>
+                </div>
+
+                <div className="emde-more-divider" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  onClick={() => runMoreAction(onOpenCommandPalette)}
+                >
+                  <Command size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">全部命令</span>
+                  <kbd className="emde-more-kbd">{modKey("K")}</kbd>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {isDesktopWindow && (
+          <>
+            <div className="emde-topbar-divider emde-win-divider" data-tauri-drag-region />
+            <div className="emde-win-controls" data-testid="window-controls">
+              <button
+                type="button"
+                className="emde-win-btn"
+                onClick={handleMinimize}
+                title="最小化"
+                aria-label="最小化"
+              >
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path d="M1 5h8" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="emde-win-btn"
+                onClick={handleToggleMaximize}
+                title={isMaximized ? "还原" : "最大化"}
+                aria-label={isMaximized ? "还原窗口" : "最大化窗口"}
+              >
+                {isMaximized ? (
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                    <path
+                      d="M3 3V1.5h5.5V7H7M1.5 3H7v5.5H1.5z"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.1"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                ) : (
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                    <rect
+                      x="1.5"
+                      y="1.5"
+                      width="7"
+                      height="7"
+                      rx="1"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.1"
+                    />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className="emde-win-btn is-close"
+                onClick={handleCloseWindow}
+                title="关闭"
+                aria-label="关闭窗口"
+              >
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <path
+                    d="M2 2l6 6M8 2L2 8"
+                    stroke="currentColor"
+                    strokeWidth="1.15"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </>
+        )}
+      </header>
+    );
+  }
+);

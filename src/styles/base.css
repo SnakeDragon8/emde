@@ -1,0 +1,277 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--emde-font-ui);
+  background: var(--emde-bg);
+  color: var(--emde-fg);
+  -webkit-font-smoothing: auto;
+  text-rendering: optimizeLegibility;
+}
+
+/* On Windows DirectWrite, grayscale antialiasing thins dark-on-light text; limit it strictly to Dark mode */
+:root[data-theme="dark"],
+:root[data-theme="dark"] body {
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  caret-color: var(--emde-caret-color);
+}
+
+/* Hide native jagged caret ONLY while GPU smooth caret overlay is actively painting */
+.emde-smooth-caret-active {
+  caret-color: transparent !important;
+}
+
+/* ==================== Smooth Tri-State Caret & Overtype Block ==================== */
+@keyframes emdeCaretBreathe {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.24;
+  }
+}
+
+.emde-smooth-caret {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 2.2px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--emde-caret-color);
+  box-shadow: 0 0 8px rgba(var(--emde-caret-rgb), 0.36);
+  pointer-events: none;
+  z-index: 95;
+  opacity: 0;
+  visibility: hidden;
+  will-change: transform, width, height, opacity;
+  transition:
+    transform 68ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 75ms ease,
+    width 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.emde-smooth-caret.is-visible {
+  visibility: visible;
+  opacity: 1;
+  animation: emdeCaretBreathe 1.15s ease-in-out infinite;
+}
+
+.emde-smooth-caret.is-visible.is-moving {
+  animation: none;
+  opacity: 1;
+}
+
+.emde-smooth-caret.is-snapping {
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease !important;
+}
+
+/* Insert / Overtype Block Cursor (小方块) — shares exact EN Blue / ZH Red / CAPS Green state! */
+:root[data-caret-mode="overtype"] .emde-smooth-caret {
+  border-radius: 3px;
+  background: rgba(var(--emde-caret-rgb), 0.24);
+  border: 1.5px solid var(--emde-caret-color);
+  box-shadow: 0 0 10px rgba(var(--emde-caret-rgb), 0.28);
+}
+
+/* Global monospace guarantee: NEVER allow browser UA `code { font-family: monospace }`
+   to fall back to SimSun / Courier New anywhere in Diff, Context Window, or Popovers! */
+code,
+pre,
+kbd {
+  font-family: var(--emde-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Unified calm translucent selection across the entire app (replaces harsh OS default blue) */
+::selection {
+  background: var(--emde-selection-bg);
+  color: inherit;
+}
+
+/* Subtle native scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 99px;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background: var(--emde-border-strong);
+}
+
+.emde-app {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+/* Focus Write mode: softly dims chrome until hovered (Typora Zen feel) */
+.emde-app[data-view-mode="write"] .emde-topbar,
+.emde-app[data-view-mode="write"] .emde-statusbar {
+  opacity: 0.42;
+  transition: opacity 0.22s ease;
+}
+
+.emde-app[data-view-mode="write"] .emde-topbar:hover,
+.emde-app[data-view-mode="write"] .emde-statusbar:hover {
+  opacity: 1;
+}
+
+/* ==================== Minimal Welcome ==================== */
+.emde-welcome {
+  margin: auto;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+.emde-welcome-mark {
+  font-family: var(--emde-font-mono);
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  color: var(--emde-fg-muted);
+}
+
+.emde-welcome-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.emde-primary-btn,
+.emde-secondary-btn {
+  padding: 7px 14px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.emde-primary-btn {
+  border: none;
+  background: var(--emde-accent);
+  color: #ffffff;
+}
+
+.emde-secondary-btn {
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-elevated);
+}
+
+.emde-secondary-btn kbd {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}
+
+/* ==================== Unified App Motion Primitives ==================== */
+@keyframes emdeViewEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.emde-view-enter {
+  animation: emdeViewEnter var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+/* Smooth accordion expand/collapse using CSS grid row interpolation */
+.emde-collapsible-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--emde-motion-expand) var(--emde-motion-ease),
+    opacity var(--emde-motion-duration) var(--emde-motion-ease),
+    visibility 0s linear var(--emde-motion-expand);
+}
+
+.emde-collapsible-grid.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows var(--emde-motion-expand) var(--emde-motion-ease),
+    opacity var(--emde-motion-duration) var(--emde-motion-ease),
+    visibility 0s linear 0s;
+}
+
+.emde-collapsible-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Unified rotatable chevron icons */
+.emde-chevron-h {
+  flex-shrink: 0;
+  transition: transform var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-chevron-h.is-open {
+  transform: rotate(90deg);
+}
+
+.emde-chevron-v {
+  flex-shrink: 0;
+  transition: transform var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-chevron-v.is-collapsed {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .emde-view-enter,
+  .emde-collapsible-grid,
+  .emde-chevron-h,
+  .emde-chevron-v {
+    animation: none !important;
+    transition: none !important;
+  }
+}

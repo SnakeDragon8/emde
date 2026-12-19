@@ -1,0 +1,62 @@
+:root,
+:root[data-theme="light"] {
+  /* L1 + Scheme 1 Vivid Light: true white canvas & code cards, 500 stroke compensation, vivid jewel syntax */
+  --emde-bg: #ffffff;
+  --emde-bg-elevated: #ffffff;
+  --emde-bg-subtle: #f5f7fb;
+  --emde-bg-chrome: #f7f8fa;
+  --emde-bg-hover: #eaedf3;
+  --emde-bg-code: #ffffff;
+  /* Translucent equivalent of #f1f4f9 over #ffffff so z-index:0 selection ribbon blends cleanly through inline code */
+  --emde-inline-code-bg: rgba(40, 86, 163, 0.065);
+  --emde-code-font-weight: 500;
+  --emde-code-kw-weight: 500;
+  --emde-fg: #090d16;
+  --emde-fg-secondary: #263244;
+  --emde-fg-muted: #475569;
+  --emde-on-accent: #fff;
+  --emde-blue: #1746ad;
+  --emde-green: #056343;
+  --emde-violet: #6027a6;
+  --emde-amber: #924008;
+  --emde-rose: #a31548;
+  --emde-cyan: #08617a;
+  --emde-border: #d8e0ec;
+  --emde-border-strong: #c2cddc;
+  --emde-accent: #2563eb;
+  --emde-accent-soft: rgba(37, 99, 235, 0.1);
+  --emde-selection-bg: rgba(37, 99, 235, 0.17);
+  --emde-chip-ring: rgba(56, 152, 255, 0.62);
+  --emde-chip-copied-bg: rgba(37, 99, 235, 0.17);
+  --emde-inline-hover-bg: rgba(15, 23, 42, 0.055);
+  --emde-surface-glass: rgba(255, 255, 255, 0.96);
+  --emde-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --emde-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.09);
+  --emde-shadow-popover: 0 0 0 1px rgba(15, 23, 42, 0.06), 0 4px 12px rgba(15, 23, 42, 0.07), 0 16px 36px rgba(15, 23, 42, 0.10);
+  --emde-shadow-lg: 0 20px 48px rgba(15, 23, 42, 0.16);
+  --emde-danger: #d92d20;
+  --emde-warn: #d97706;
+  --emde-ok: #15803d;
+
+  /* Scheme 1 high-chroma vivid jewel syntax palette (paired with 500 code weight for Dark-grade crispness) */
+  --ts-keyword: #7b1fff;
+  --ts-type: #008c5a;
+  --ts-builtin-type: #c95d00;
+  --ts-string: #137d1b;
+  --ts-number: #0082a8;
+  --ts-comment: #526075;
+  --ts-function: #0057ff;
+  --ts-preproc: #e11d2e;
+  --ts-property: #26384d;
+  --ts-variable: #090d16;
+  --ts-parameter: #3c38cc;
+  --ts-global: #c42d0e;
+  --ts-operator: #334155;
+
+  /* Rainbow brackets & dashed vertical scope guides */
+  --emde-rb-0: #2563eb;
+  --emde-rb-1: #b45309;
+  --emde-rb-2: #0f766e;
+  --emde-rb-3: #7c3aed;
+  --emde-guide-muted: rgba(100, 116, 139, 0.24);
+}

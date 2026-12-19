@@ -1,0 +1,13 @@
+# Normalize text line endings to LF in the repository while keeping binary assets intact
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.exe binary
+*.msi binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.pdf binary

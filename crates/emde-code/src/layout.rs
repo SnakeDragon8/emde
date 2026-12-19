@@ -1,0 +1,577 @@
+use crate::macros::{eval_c_const_expr, expand_macro_expr, MacroDef};
+use crate::{with_parser, SupportedLang};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use tree_sitter::Node;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AbiSpec {
+    pub pointer_bits: u8,     // 32 | 64
+    pub endian: String,       // "little" | "big"
+    pub pack: Option<usize>,  // None = natural ABI, Some(1) = packed(1), Some(2), Some(4)
+}
+
+impl Default for AbiSpec {
+    fn default() -> Self {
+        Self {
+            pointer_bits: 32,
+            endian: "little".to_string(),
+            pack: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructFieldLayout {
+    pub name: String,
+    pub type_name: String,
+    pub offset: usize,
+    pub size: usize,
+    pub align: usize,
+    pub is_padding: bool,
+    pub array_len: Option<usize>,
+    pub bit_width: Option<usize>,
+    pub bit_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructLayout {
+    pub name: String,
+    pub total_size: usize,
+    pub alignment: usize,
+    pub padding_bytes: usize,
+    pub abi_label: String,
+    pub packed_detected: bool,
+    pub fields: Vec<StructFieldLayout>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedField {
+    name: String,
+    type_name: String,
+    is_pointer: bool,
+    array_len: Option<usize>,
+    bit_width: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedStruct {
+    name: String,
+    packed: bool,
+    pragma_pack: Option<usize>,
+    fields: Vec<ParsedField>,
+}
+
+fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
+    node.utf8_text(src).unwrap_or("")
+}
+
+fn type_size_align(
+    type_name: &str,
+    is_pointer: bool,
+    abi: &AbiSpec,
+    known_structs: &HashMap<String, (usize, usize)>,
+) -> (usize, usize) {
+    let ptr_sz = if abi.pointer_bits >= 64 { 8 } else { 4 };
+    if is_pointer {
+        return (ptr_sz, ptr_sz);
+    }
+
+    let cleaned = type_name
+        .replace("const", "")
+        .replace("volatile", "")
+        .replace("struct", "")
+        .replace("__IO", "")
+        .replace("__I", "")
+        .replace("__O", "");
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    if let Some(&(sz, al)) = known_structs.get(&norm) {
+        return (sz, al);
+    }
+
+    match norm.as_str() {
+        "bool" | "_Bool" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t"
+        | "u8" | "i8" | "BYTE" => (1, 1),
+        "short" | "short int" | "signed short" | "unsigned short" | "unsigned short int"
+        | "int16_t" | "uint16_t" | "u16" | "i16" | "WORD" => (2, 2),
+        "int" | "signed" | "signed int" | "unsigned" | "unsigned int" | "int32_t" | "uint32_t"
+        | "u32" | "i32" | "float" | "DWORD" => (4, 4),
+        "long" | "signed long" | "unsigned long" | "size_t" | "ssize_t" | "uintptr_t"
+        | "intptr_t" | "ptrdiff_t" => (ptr_sz, ptr_sz),
+        "long long" | "unsigned long long" | "signed long long" | "int64_t" | "uint64_t"
+        | "u64" | "i64" | "double" => (8, 8),
+        _ => (4, 4), // Conservative enum / unknown typedef fallback
+    }
+}
+
+fn parse_array_len(dim_text: &str, defines: &HashMap<String, MacroDef>) -> Option<usize> {
+    let trimmed = dim_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut visiting = HashSet::new();
+    let expanded = expand_macro_expr(trimmed, defines, 0, &mut visiting);
+    let v = eval_c_const_expr(&expanded)?;
+    if v > 0 && v <= 65536 {
+        Some(v as usize)
+    } else {
+        None
+    }
+}
+
+fn extract_field_declarator(
+    node: Node,
+    src: &[u8],
+    defines: &HashMap<String, MacroDef>,
+) -> (String, bool, Option<usize>) {
+    match node.kind() {
+        "field_identifier" | "identifier" | "type_identifier" => {
+            (node_text(node, src).to_string(), false, None)
+        }
+        "pointer_declarator" => {
+            let inner = node
+                .child_by_field_name("declarator")
+                .map(|c| extract_field_declarator(c, src, defines))
+                .unwrap_or_else(|| ("ptr".to_string(), true, None));
+            (inner.0, true, inner.2)
+        }
+        "array_declarator" => {
+            let inner = node
+                .child_by_field_name("declarator")
+                .map(|c| extract_field_declarator(c, src, defines))
+                .unwrap_or_else(|| ("arr".to_string(), false, None));
+            let size_node = node.child_by_field_name("size");
+            let len = size_node
+                .and_then(|s| parse_array_len(node_text(s, src), defines))
+                .unwrap_or(1);
+            let combined = Some(inner.2.unwrap_or(1) * len);
+            (inner.0, inner.1, combined)
+        }
+        "parenthesized_declarator" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.is_named() {
+                    return extract_field_declarator(ch, src, defines);
+                }
+            }
+            ("field".to_string(), false, None)
+        }
+        _ => (node_text(node, src).trim().to_string(), false, None),
+    }
+}
+
+fn parse_struct_body(
+    body: Node,
+    src: &[u8],
+    defines: &HashMap<String, MacroDef>,
+) -> Vec<ParsedField> {
+    let mut fields = Vec::new();
+    let mut cur = body.walk();
+
+    for child in body.children(&mut cur) {
+        if child.kind() != "field_declaration" {
+            continue;
+        }
+        let type_node = child.child_by_field_name("type");
+        let base_type = type_node
+            .map(|t| node_text(t, src).trim().to_string())
+            .unwrap_or_else(|| "uint32_t".to_string());
+
+        // Check for optional bitfield clause `: N`
+        let mut bit_width: Option<usize> = None;
+        let mut decl_nodes = Vec::new();
+        let mut fc = child.walk();
+        for sub in child.children(&mut fc) {
+            if sub.kind() == "bitfield_clause" {
+                let raw = node_text(sub, src).trim().trim_start_matches(':').trim();
+                bit_width = parse_array_len(raw, defines);
+            } else if Some(sub) != type_node
+                && matches!(
+                    sub.kind(),
+                    "field_identifier"
+                        | "pointer_declarator"
+                        | "array_declarator"
+                        | "parenthesized_declarator"
+                )
+            {
+                decl_nodes.push(sub);
+            }
+        }
+
+        for decl in decl_nodes {
+            let (name, is_pointer, array_len) = extract_field_declarator(decl, src, defines);
+            if !name.is_empty() {
+                fields.push(ParsedField {
+                    name,
+                    type_name: if is_pointer {
+                        format!("{base_type}*")
+                    } else {
+                        base_type.clone()
+                    },
+                    is_pointer,
+                    array_len,
+                    bit_width,
+                });
+            }
+        }
+    }
+
+    fields
+}
+
+fn pragma_pack_push_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"#\s*pragma\s+pack\s*\(\s*(?:push\s*,\s*)?(\d+)\s*\)").unwrap())
+}
+
+fn pragma_pack_pop_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"#\s*pragma\s+pack\s*\(\s*(?:pop)?\s*\)").unwrap())
+}
+
+/// Precompute `(line_1based, active_pack)` transitions once per file instead of rescanning
+/// every line from line 1 for each struct.
+fn compute_pragma_pack_timeline(code: &str) -> Vec<(usize, Option<usize>)> {
+    if !code.contains("pragma") {
+        return Vec::new();
+    }
+    let push_re = pragma_pack_push_re();
+    let pop_re = pragma_pack_pop_re();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut timeline: Vec<(usize, Option<usize>)> = Vec::new();
+
+    for (idx, line) in code.lines().enumerate() {
+        if !line.contains("pragma") {
+            continue;
+        }
+        if let Some(caps) = push_re.captures(line) {
+            if let Ok(n) = caps[1].parse::<usize>() {
+                stack.push(n.max(1));
+                timeline.push((idx + 1, stack.last().copied()));
+            }
+        } else if pop_re.is_match(line) {
+            stack.pop();
+            timeline.push((idx + 1, stack.last().copied()));
+        }
+    }
+    timeline
+}
+
+fn lookup_pragma_pack(timeline: &[(usize, Option<usize>)], target_line: usize) -> Option<usize> {
+    if timeline.is_empty() {
+        return None;
+    }
+    let idx = timeline.partition_point(|(ln, _)| *ln <= target_line);
+    if idx == 0 {
+        None
+    } else {
+        timeline[idx - 1].1
+    }
+}
+
+fn collect_structs(
+    node: Node,
+    code: &str,
+    pragma_timeline: &[(usize, Option<usize>)],
+    defines: &HashMap<String, MacroDef>,
+    out: &mut Vec<ParsedStruct>,
+) {
+    let bytes = code.as_bytes();
+    if node.kind() == "type_definition" {
+        if let Some(ty) = node.child_by_field_name("type") {
+            if ty.kind() == "struct_specifier" {
+                if let Some(body) = ty.child_by_field_name("body") {
+                    let alias = node
+                        .child_by_field_name("declarator")
+                        .map(|d| node_text(d, bytes).trim().to_string())
+                        .or_else(|| {
+                            ty.child_by_field_name("name")
+                                .map(|n| node_text(n, bytes).trim().to_string())
+                        })
+                        .unwrap_or_else(|| "AnonymousStruct".to_string());
+                    let full_text = node_text(node, bytes);
+                    let packed = full_text.contains("__packed") || full_text.contains("packed");
+                    let pragma_pack = lookup_pragma_pack(pragma_timeline, node.start_position().row + 1);
+                    let fields = parse_struct_body(body, bytes, defines);
+                    if !fields.is_empty() {
+                        out.push(ParsedStruct {
+                            name: alias,
+                            packed,
+                            pragma_pack,
+                            fields,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+    } else if node.kind() == "struct_specifier" {
+        if let Some(body) = node.child_by_field_name("body") {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let full_text = node_text(node, bytes);
+                let packed = full_text.contains("__packed") || full_text.contains("packed");
+                let pragma_pack = lookup_pragma_pack(pragma_timeline, node.start_position().row + 1);
+                let fields = parse_struct_body(body, bytes, defines);
+                if !fields.is_empty() {
+                    out.push(ParsedStruct {
+                        name: node_text(name_node, bytes).trim().to_string(),
+                        packed,
+                        pragma_pack,
+                        fields,
+                    });
+                }
+                return;
+            }
+        }
+    }
+
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        collect_structs(ch, code, pragma_timeline, defines, out);
+    }
+}
+
+/// Compute ABI-accurate memory layouts for all C `struct` definitions in `code`.
+pub fn compute_struct_layouts(
+    code: &str,
+    abi: &AbiSpec,
+    defines: &HashMap<String, MacroDef>,
+) -> Vec<StructLayout> {
+    if !code.contains("struct") {
+        return Vec::new();
+    }
+    let Some(tree) = with_parser(SupportedLang::C, |parser| parser.parse(code, None)).flatten() else {
+        return Vec::new();
+    };
+
+    let pragma_timeline = compute_pragma_pack_timeline(code);
+    let mut parsed_structs = Vec::new();
+    collect_structs(tree.root_node(), code, &pragma_timeline, defines, &mut parsed_structs);
+
+    let mut known: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut layouts = Vec::new();
+
+    for st in parsed_structs {
+        let effective_pack = abi
+            .pack
+            .or(if st.packed { Some(1) } else { None })
+            .or(st.pragma_pack);
+
+        let mut fields_out = Vec::new();
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut padding_bytes = 0usize;
+        // Bitfield packing cursor: (storage_unit_offset, storage_unit_size, used_bits)
+        let mut bf_state: Option<(usize, usize, usize)> = None;
+
+        for f in &st.fields {
+            let (elem_size, nat_align) = type_size_align(&f.type_name, f.is_pointer, abi, &known);
+            let field_align = effective_pack.map(|p| nat_align.min(p)).unwrap_or(nat_align).max(1);
+            max_align = max_align.max(field_align);
+
+            if let Some(bw) = f.bit_width {
+                let unit_bits = elem_size * 8;
+                let can_pack = match bf_state {
+                    Some((_, unit_sz, used)) => unit_sz == elem_size && used + bw <= unit_bits,
+                    None => false,
+                };
+                if let Some((unit_off, unit_sz, used)) = bf_state.filter(|_| can_pack) {
+                    fields_out.push(StructFieldLayout {
+                        name: f.name.clone(),
+                        type_name: f.type_name.clone(),
+                        offset: unit_off,
+                        size: unit_sz,
+                        align: field_align,
+                        is_padding: false,
+                        array_len: None,
+                        bit_width: Some(bw),
+                        bit_offset: Some(used),
+                    });
+                    bf_state = Some((unit_off, unit_sz, used + bw));
+                } else {
+                    // Align new bitfield storage unit
+                    let rem = offset % field_align;
+                    if rem != 0 {
+                        let pad = field_align - rem;
+                        fields_out.push(StructFieldLayout {
+                            name: "padding".to_string(),
+                            type_name: "pad".to_string(),
+                            offset,
+                            size: pad,
+                            align: 1,
+                            is_padding: true,
+                            array_len: None,
+                            bit_width: None,
+                            bit_offset: None,
+                        });
+                        offset += pad;
+                        padding_bytes += pad;
+                    }
+                    let unit_off = offset;
+                    offset += elem_size;
+                    fields_out.push(StructFieldLayout {
+                        name: f.name.clone(),
+                        type_name: f.type_name.clone(),
+                        offset: unit_off,
+                        size: elem_size,
+                        align: field_align,
+                        is_padding: false,
+                        array_len: None,
+                        bit_width: Some(bw),
+                        bit_offset: Some(0),
+                    });
+                    bf_state = Some((unit_off, elem_size, bw));
+                }
+                continue;
+            }
+
+            bf_state = None;
+            let rem = offset % field_align;
+            if rem != 0 {
+                let pad = field_align - rem;
+                fields_out.push(StructFieldLayout {
+                    name: "padding".to_string(),
+                    type_name: "pad".to_string(),
+                    offset,
+                    size: pad,
+                    align: 1,
+                    is_padding: true,
+                    array_len: None,
+                    bit_width: None,
+                    bit_offset: None,
+                });
+                offset += pad;
+                padding_bytes += pad;
+            }
+
+            let count = f.array_len.unwrap_or(1);
+            let total_field_size = elem_size * count;
+            fields_out.push(StructFieldLayout {
+                name: f.name.clone(),
+                type_name: if let Some(n) = f.array_len {
+                    format!("{}[{n}]", f.type_name)
+                } else {
+                    f.type_name.clone()
+                },
+                offset,
+                size: total_field_size,
+                align: field_align,
+                is_padding: false,
+                array_len: f.array_len,
+                bit_width: None,
+                bit_offset: None,
+            });
+            offset += total_field_size;
+        }
+
+        // Trailing struct alignment padding
+        let tail_rem = offset % max_align;
+        if tail_rem != 0 {
+            let pad = max_align - tail_rem;
+            fields_out.push(StructFieldLayout {
+                name: "tail padding".to_string(),
+                type_name: "pad".to_string(),
+                offset,
+                size: pad,
+                align: 1,
+                is_padding: true,
+                array_len: None,
+                bit_width: None,
+                bit_offset: None,
+            });
+            offset += pad;
+            padding_bytes += pad;
+        }
+
+        let endian_short = if abi.endian.eq_ignore_ascii_case("big") {
+            "BE"
+        } else {
+            "LE"
+        };
+        let pack_label = match effective_pack {
+            Some(p) => format!("packed({p})"),
+            None => format!("align {max_align}"),
+        };
+        let abi_label = format!("{}-bit {endian_short} · {pack_label}", abi.pointer_bits);
+
+        known.insert(st.name.clone(), (offset, max_align));
+        layouts.push(StructLayout {
+            name: st.name,
+            total_size: offset,
+            alignment: max_align,
+            padding_bytes,
+            abi_label,
+            packed_detected: st.packed || st.pragma_pack.is_some(),
+            fields: fields_out,
+        });
+    }
+
+    layouts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_natural_and_packed_c_struct_layouts() {
+        let code = r#"
+typedef struct {
+    uint32_t baudrate;
+    uint16_t rx_buf_size;
+    uint8_t  flags;
+} UartConfig_t;
+"#;
+        let defs = HashMap::new();
+        let nat = compute_struct_layouts(code, &AbiSpec::default(), &defs);
+        assert_eq!(nat.len(), 1);
+        assert_eq!(nat[0].name, "UartConfig_t");
+        assert_eq!(nat[0].total_size, 8);
+        assert_eq!(nat[0].padding_bytes, 1);
+        assert_eq!(nat[0].alignment, 4);
+        assert_eq!(nat[0].fields.len(), 4); // 3 fields + 1 tail padding
+        assert!(nat[0].fields[3].is_padding);
+        assert_eq!(nat[0].fields[3].offset, 7);
+
+        let packed_abi = AbiSpec {
+            pointer_bits: 32,
+            endian: "little".to_string(),
+            pack: Some(1),
+        };
+        let packed = compute_struct_layouts(code, &packed_abi, &defs);
+        assert_eq!(packed[0].total_size, 7);
+        assert_eq!(packed[0].padding_bytes, 0);
+    }
+
+    #[test]
+    fn computes_nested_structs_and_pointers_across_32_and_64_bit_abi() {
+        let code = r#"
+typedef struct {
+    uint8_t tag;
+    void *next;
+} Node_t;
+"#;
+        let defs = HashMap::new();
+        let arm32 = compute_struct_layouts(code, &AbiSpec::default(), &defs);
+        assert_eq!(arm32[0].total_size, 8);
+        assert_eq!(arm32[0].padding_bytes, 3);
+
+        let x64 = compute_struct_layouts(
+            code,
+            &AbiSpec {
+                pointer_bits: 64,
+                endian: "little".to_string(),
+                pack: None,
+            },
+            &defs,
+        );
+        assert_eq!(x64[0].total_size, 16);
+        assert_eq!(x64[0].padding_bytes, 7);
+    }
+}

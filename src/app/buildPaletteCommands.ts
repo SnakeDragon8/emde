@@ -1,0 +1,373 @@
+import type { PaletteCommand } from "@/layout/CommandPalette";
+import { bridge } from "@/services/bridge";
+import { syncAllDriftedCodeBlocks } from "@/codeblock/CodeBlockNodeView";
+import { modKey } from "@/utils/platform";
+import type {
+  EditorMode,
+  OpenTab,
+  ProjectCompileInfo,
+  ReadingFontPreset,
+  ReadingWidth,
+  ThemeMode,
+  ToastItem,
+  TreeNode,
+  ViewMode,
+  WorkspaceDiscovery,
+} from "@/types/emde";
+import { makeBenchmarkDoc } from "./appPrefs";
+
+export interface PaletteCommandDeps {
+  recent: string[];
+  theme: ThemeMode;
+  fontPreset: ReadingFontPreset;
+  readingWidth: ReadingWidth;
+  editorMode: EditorMode;
+  viewMode: ViewMode;
+  sidebarOpen: boolean;
+  rightSidebarOpen: boolean;
+  autoSaveEnabled: boolean;
+  onSave: () => void;
+  onPrint: () => void;
+  onOpenFind: () => void;
+  onOpenReplace: () => void;
+  onOpenHistory: () => void;
+  onToggleAutoSave: () => void;
+  onToggleWrap?: () => void;
+  wrapped?: boolean;
+  onToggleEditorMode: () => void;
+  onToggleSidebar: () => void;
+  onToggleRightSidebar: () => void;
+  onChangeViewMode: (mode: ViewMode) => void;
+  onChangeTheme: (theme: ThemeMode) => void;
+  onChangeFontPreset: (preset: ReadingFontPreset) => void;
+  onToggleReadingWidth: () => void;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onZoomReset: () => void;
+  onTriggerCustomCss: () => void;
+  onOpenWorkspaceDialog: () => void;
+  onClearAllF8: () => void;
+  onSwitchWorkspace: (path: string) => void;
+  onSetCompileInfo: (info: ProjectCompileInfo) => void;
+  onSetWorkspace: (d: WorkspaceDiscovery) => void;
+  onSetTree: (nodes: TreeNode[]) => void;
+  onOpenBenchmarkTab: (tab: OpenTab) => void;
+  pushLog: (source: string, message: string) => void;
+  pushToast: (
+    message: string,
+    opts?: { tone?: ToastItem["tone"]; actionLabel?: string; onAction?: () => void }
+  ) => void;
+}
+
+export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
+  return [
+    {
+      id: "cmd-save",
+      label: "保存文档",
+      category: "command",
+      group: "文档",
+      keywords: "save baocun write",
+      shortcut: modKey("S"),
+      run: d.onSave,
+    },
+    {
+      id: "cmd-export-pdf",
+      label: "打印 / 导出 PDF",
+      category: "command",
+      group: "文档",
+      keywords: "print export pdf dayin daochu",
+      shortcut: modKey("P"),
+      run: d.onPrint,
+    },
+    {
+      id: "cmd-find",
+      label: "页内查找",
+      category: "command",
+      group: "文档",
+      keywords: "find search chazhao",
+      shortcut: modKey("F"),
+      run: d.onOpenFind,
+    },
+    {
+      id: "cmd-replace",
+      label: "查找并替换",
+      category: "command",
+      group: "文档",
+      keywords: "replace tihuan",
+      shortcut: modKey("H"),
+      run: d.onOpenReplace,
+    },
+    {
+      id: "cmd-local-history",
+      label: "查看本地历史快照",
+      category: "command",
+      group: "文档",
+      keywords: "history snapshot lishi kuaizhao",
+      run: d.onOpenHistory,
+    },
+    {
+      id: "cmd-autosave",
+      label: d.autoSaveEnabled ? "自动保存：已开启（点击关闭）" : "自动保存：已关闭（点击开启）",
+      category: "command",
+      group: "文档",
+      keywords: "autosave zidongbaocun",
+      run: d.onToggleAutoSave,
+    },
+    d.onToggleWrap ? {
+      id: "cmd-toggle-wrap",
+      label: d.wrapped ? "取消自动折行" : "自动折行",
+      category: "command",
+      group: "视图与外观",
+      keywords: "word wrap zhehang",
+      run: d.onToggleWrap,
+    } : {
+      id: "cmd-toggle-source",
+      label: d.editorMode === "wysiwyg" ? "切换源码模式" : "切换渲染模式",
+      category: "command",
+      group: "视图与外观",
+      keywords: "source wysiwyg markdown yuanma xuanran",
+      shortcut: modKey("/"),
+      run: d.onToggleEditorMode,
+    },
+    {
+      id: "cmd-toggle-left",
+      label: d.sidebarOpen ? "收起左侧栏" : "展开左侧栏",
+      category: "command",
+      group: "视图与外观",
+      keywords: "sidebar left files outline celan wenjian mulu",
+      shortcut: modKey("B"),
+      run: d.onToggleSidebar,
+    },
+    {
+      id: "cmd-toggle-right",
+      label: d.rightSidebarOpen && d.viewMode !== "write" ? "收起工程分屏" : "展开工程分屏",
+      category: "command",
+      group: "视图与外观",
+      keywords: "inspector right split context struct fenping",
+      shortcut: modKey("Shift+B"),
+      run: d.onToggleRightSidebar,
+    },
+    {
+      id: "cmd-mode-write",
+      label: "视图：专注写",
+      category: "command",
+      group: "视图与外观",
+      keywords: "write focus zhuanzhu",
+      detail: d.viewMode === "write" ? "当前" : undefined,
+      run: () => d.onChangeViewMode("write"),
+    },
+    {
+      id: "cmd-mode-read",
+      label: "视图：深度读",
+      category: "command",
+      group: "视图与外观",
+      keywords: "read shendu",
+      detail: d.viewMode === "read" ? "当前" : undefined,
+      run: () => d.onChangeViewMode("read"),
+    },
+    {
+      id: "cmd-mode-proofread",
+      label: "视图：校对",
+      category: "command",
+      group: "视图与外观",
+      keywords: "proofread check jiaodui",
+      detail: d.viewMode === "proofread" ? "当前" : undefined,
+      run: () => d.onChangeViewMode("proofread"),
+    },
+    {
+      id: "cmd-theme-light",
+      label: "主题：亮色纸面 (Light)",
+      category: "command",
+      group: "视图与外观",
+      keywords: "theme light liangse zhuti",
+      detail: d.theme === "light" ? "当前" : undefined,
+      run: () => d.onChangeTheme("light"),
+    },
+    {
+      id: "cmd-theme-sepia",
+      label: "主题：暖纸护眼 (Sepia)",
+      category: "command",
+      group: "视图与外观",
+      keywords: "theme sepia huyan zhuti",
+      detail: d.theme === "sepia" ? "当前" : undefined,
+      run: () => d.onChangeTheme("sepia"),
+    },
+    {
+      id: "cmd-theme-dark",
+      label: "主题：暗色岩黑 (Dark)",
+      category: "command",
+      group: "视图与外观",
+      keywords: "theme dark anse zhuti",
+      detail: d.theme === "dark" ? "当前" : undefined,
+      run: () => d.onChangeTheme("dark"),
+    },
+    {
+      id: "cmd-font-sans",
+      label: "字体：现代无衬线",
+      category: "command",
+      group: "视图与外观",
+      keywords: "font sans ziti",
+      detail: d.fontPreset === "sans" ? "当前" : undefined,
+      run: () => d.onChangeFontPreset("sans"),
+    },
+    {
+      id: "cmd-font-serif",
+      label: "字体：书卷衬线",
+      category: "command",
+      group: "视图与外观",
+      keywords: "font serif ziti",
+      detail: d.fontPreset === "serif" ? "当前" : undefined,
+      run: () => d.onChangeFontPreset("serif"),
+    },
+    {
+      id: "cmd-font-mono",
+      label: "字体：等宽工程",
+      category: "command",
+      group: "视图与外观",
+      keywords: "font mono ziti",
+      detail: d.fontPreset === "mono" ? "当前" : undefined,
+      run: () => d.onChangeFontPreset("mono"),
+    },
+    {
+      id: "cmd-width",
+      label: d.readingWidth === "standard" ? "栏宽：切换宽幅 (960px)" : "栏宽：切换标准 (780px)",
+      category: "command",
+      group: "视图与外观",
+      keywords: "width wide standard lankuan",
+      run: d.onToggleReadingWidth,
+    },
+    {
+      id: "cmd-zoom-in",
+      label: "放大字号",
+      category: "command",
+      group: "视图与外观",
+      keywords: "zoom in font size fangda zihao",
+      shortcut: modKey("+"),
+      run: d.onZoomIn,
+    },
+    {
+      id: "cmd-zoom-out",
+      label: "缩小字号",
+      category: "command",
+      group: "视图与外观",
+      keywords: "zoom out font size suoxiao zihao",
+      shortcut: modKey("-"),
+      run: d.onZoomOut,
+    },
+    {
+      id: "cmd-zoom-reset",
+      label: "重置字号 (16px)",
+      category: "command",
+      group: "视图与外观",
+      keywords: "zoom reset font size chongzhi zihao",
+      shortcut: modKey("0"),
+      run: d.onZoomReset,
+    },
+    {
+      id: "cmd-custom-css",
+      label: "加载自定义 CSS 主题",
+      category: "command",
+      group: "视图与外观",
+      keywords: "css custom theme",
+      run: d.onTriggerCustomCss,
+    },
+    {
+      id: "cmd-open-workspace",
+      label: "打开目录 / 切换工作区",
+      category: "command",
+      group: "工程",
+      keywords: "open folder workspace dakai mulu gongzuoqu",
+      run: d.onOpenWorkspaceDialog,
+    },
+    {
+      id: "cmd-sync-drifted",
+      label: "同步当前文档所有漂移源码",
+      category: "command",
+      group: "工程",
+      keywords: "drift sync tongbu piaoyi",
+      run: () => {
+        const n = syncAllDriftedCodeBlocks();
+        if (n > 0) {
+          d.pushToast(`已同步 ${n} 处漂移源码（Ctrl+Z 可撤回）`, { tone: "success" });
+        } else {
+          d.pushToast("当前文档所有源码锚点均已同步", { tone: "info" });
+        }
+      },
+    },
+    {
+      id: "cmd-refresh-compile-db",
+      label: "刷新工程编译库 (Keil / IAR → compile_commands)",
+      category: "command",
+      group: "工程",
+      keywords: "compile commands keil iar clangd bianyi",
+      run: () => {
+        void bridge.ensureCodeProject().then((info) => {
+          d.onSetCompileInfo(info);
+          d.pushLog("code", `编译库已刷新: ${info.sourceKind} (${info.fileCount} files)`);
+          d.pushToast(
+            info.sourceKind === "none"
+              ? "未发现 Keil/IAR 工程或 compile_commands.json"
+              : `已就绪：${info.sourceKind} · ${info.targetTriple} (${info.fileCount} 文件)`,
+            { tone: info.sourceKind === "none" ? "warning" : "success" }
+          );
+        });
+      },
+    },
+    {
+      id: "cmd-clear-f8",
+      label: "清除 F8 高亮",
+      category: "command",
+      group: "工程",
+      keywords: "f8 highlight clear gaoliang",
+      run: d.onClearAllF8,
+    },
+    {
+      id: "cmd-init-ws",
+      label: "初始化 .emde/workspace.json",
+      category: "command",
+      group: "工程",
+      keywords: "init workspace config chushihua",
+      run: () => {
+        void bridge.initWorkspaceDir().then((discovery) => {
+          d.onSetWorkspace(discovery);
+          void bridge.listWorkspaceTree().then(d.onSetTree);
+          d.pushToast("已初始化 .emde/workspace.json", { tone: "success" });
+        });
+      },
+    },
+    {
+      id: "cmd-bench-5k",
+      label: "打开 5,000 行基准文档",
+      category: "command",
+      group: "工程",
+      keywords: "benchmark 5000 jizhun",
+      run: () => {
+        const content = makeBenchmarkDoc();
+        const relPath = "docs/benchmark_5000_lines.md";
+        void bridge.writeMarkdownFile(relPath, content).then(async () => {
+          const nodes = await bridge.listWorkspaceTree();
+          d.onSetTree(nodes);
+          d.onOpenBenchmarkTab({
+            id: relPath,
+            relPath,
+            name: "benchmark_5000_lines.md",
+            content,
+            savedContent: content,
+            dirty: false,
+          });
+        });
+      },
+    },
+    ...d.recent.map(
+      (path): PaletteCommand => ({
+        id: "recent:" + path,
+        label: "最近工作区",
+        detail: path,
+        category: "command",
+        group: "最近工作区",
+        keywords: "recent workspace zuijin",
+        run: () => d.onSwitchWorkspace(path),
+      })
+    ),
+  ];
+}

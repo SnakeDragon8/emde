@@ -1,0 +1,359 @@
+/* ==================== Phase 2: Context Window & C Struct Memory Layout ==================== */
+.emde-ctx-nav-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 7px;
+  min-height: 24px;
+}
+
+.emde-ctx-nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.emde-ctx-nav-btns .emde-text-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+  pointer-events: none;
+}
+
+.emde-ctx-head-left {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.emde-ctx-crumb {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctx-crumb::-webkit-scrollbar {
+  display: none;
+}
+
+.emde-ctx-crumb-btn {
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--emde-fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.emde-ctx-crumb-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-ctx-crumb-btn.is-current {
+  color: var(--emde-fg);
+  font-weight: 500;
+}
+
+.emde-ctx-macro-card {
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.emde-ctx-macro-card.is-bit-modified {
+  border-color: var(--emde-accent);
+  box-shadow: 0 0 0 1px var(--emde-accent-soft);
+}
+
+.emde-ctx-macro-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.emde-ctx-macro-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.emde-ctx-macro-expr {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--emde-fg-secondary);
+  word-break: break-all;
+}
+
+.emde-ctx-macro-vals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.emde-ctx-val-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-ctx-val-tag {
+  font-family: var(--emde-font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.emde-ctx-val-chip.kind-hex .emde-ctx-val-tag { color: #1d4ed8; }
+.emde-ctx-val-chip.kind-dec .emde-ctx-val-tag { color: #047857; }
+.emde-ctx-val-chip.kind-bin .emde-ctx-val-tag { color: #6d28d9; }
+.emde-ctx-val-chip.kind-i32 .emde-ctx-val-tag { color: var(--emde-amber); }
+.emde-ctx-val-chip.kind-ascii .emde-ctx-val-tag { color: var(--emde-rose); }
+
+:root[data-theme="dark"] .emde-ctx-val-chip.kind-hex .emde-ctx-val-tag { color: #93c5fd; }
+:root[data-theme="dark"] .emde-ctx-val-chip.kind-dec .emde-ctx-val-tag { color: #6ee7b7; }
+:root[data-theme="dark"] .emde-ctx-val-chip.kind-bin .emde-ctx-val-tag { color: #c4b5fd; }
+
+/* Responsive built-in per-bit 0/1 scratchpad inside Right Sidebar macro card */
+.emde-ctx-bit-inspector {
+  margin-top: 2px;
+  padding-top: 7px;
+}
+
+.emde-ctx-bit-inspector .emde-bit-rows {
+  max-width: 392px;
+}
+
+.emde-ctx-bit-inspector .emde-bit-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  align-items: end;
+}
+
+.emde-ctx-bit-inspector .emde-bit-row.is-compact-8 {
+  grid-template-columns: repeat(2, minmax(0, 96px));
+}
+
+.emde-ctx-bit-inspector .emde-bit-nibble {
+  min-width: 0;
+}
+
+.emde-ctx-bit-inspector .emde-bit-cells {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.emde-ctx-bit-inspector .emde-bit-cell {
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+}
+
+.emde-ctx-val-chip:hover {
+  background: var(--emde-accent-soft);
+  border-color: var(--emde-accent);
+}
+
+.emde-ctx-source-card {
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: var(--emde-shadow-sm);
+}
+
+.emde-ctx-source-card.is-full {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.emde-ctx-source-meta {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border-bottom: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+}
+
+.emde-ctx-source-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.emde-ctx-tool-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-ctx-tool-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-ctx-tool-btn.active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+}
+
+.emde-ctx-code {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow: hidden;
+  padding: 0;
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-base);
+  line-height: 1.62;
+  tab-size: 4;
+  font-variant-ligatures: contextual;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-ctx-code.is-full {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+.emde-ctx-code .cm-editor {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  font-size: var(--emde-ui-mono-base);
+  line-height: 1.62;
+  border-radius: 0;
+  background: transparent;
+}
+
+.emde-ctx-code .cm-scroller {
+  padding: 8px 0;
+  overflow: auto;
+  line-height: 1.62;
+}
+
+.emde-ctx-code.is-wrapped .cm-scroller {
+  overflow-x: hidden;
+}
+
+.emde-ctx-code.is-wrapped .cm-line {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.emde-ctx-code .cm-gutters {
+  padding-left: 6px;
+  padding-right: 4px;
+}
+
+.emde-ctx-code .cm-lineNumbers .cm-gutterElement {
+  min-width: 26px;
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.emde-ctx-code .cm-lineNumbers .cm-gutterElement.is-focus-lno {
+  color: var(--emde-blue);
+  opacity: 1;
+  font-weight: 500;
+}
+
+.emde-ctx-code .cm-line {
+  padding-left: 6px;
+  padding-right: 10px;
+  transition: background-color 0.2s ease;
+}
+
+.emde-ctx-code .cm-cursor {
+  display: none !important;
+}
+
+@keyframes emdeCtxLineFlash {
+  0%, 26% { background-color: var(--emde-selection-bg); }
+  100% { background-color: var(--focus-trace); }
+}
+
+.emde-ctx-code .cm-line.is-focus-line {
+  --focus-trace: color-mix(in srgb, var(--emde-accent-soft) 52%, transparent);
+  background-color: var(--focus-trace);
+  box-shadow: inset 2px 0 0 var(--emde-accent);
+}
+
+.emde-ctx-code .cm-line.is-focus-flash {
+  animation: emdeCtxLineFlash 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-sym-link {
+  border-radius: 3px;
+  cursor: text;
+  transition: color 0.1s ease, background 0.1s ease;
+}
+
+html.emde-ctrl-pressed .emde-ctx-sym-link:hover {
+  cursor: pointer;
+  color: var(--emde-accent);
+  background: var(--emde-inline-hover-bg);
+  text-decoration: underline;
+  text-decoration-color: var(--emde-accent);
+  text-underline-offset: 2px;
+}

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <configuration>
+    <name>STM32F407_Debug</name>
+    <settings>
+      <name>ICCARM</name>
+      <data>
+        <option>
+          <name>CCDefines</name>
+          <state>USE_HAL_DRIVER</state>
+          <state>STM32F407xx</state>
+          <state>UART_DMA_ENABLE=1</state>
+        </option>
+        <option>
+          <name>CCIncludePath2</name>
+          <state>$PROJ_DIR$\..\Core\Inc</state>
+        </option>
+      </data>
+    </settings>
+  </configuration>
+  <group>
+    <name>Application</name>
+    <file><name>$PROJ_DIR$\..\Core\Src\uart.c</name></file>
+  </group>
+</project>

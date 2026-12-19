@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "1.0",
+  "projectRoot": "./firmware",
+  "code": {
+    "ideProject": "./firmware/MDK-ARM/foc_drive.uvprojx",
+    "extraArgs": [
+      "-DUSE_HAL_DRIVER",
+      "-DSTM32F407xx",
+      "-DFOC_ENABLE_FIELD_WEAKENING=1",
+      "-DCAN_TELEMETRY_ENABLE=1"
+    ],
+    "defaultHeaders": [
+      "Core/Inc/board_config.h",
+      "Core/Inc/foc_types.h",
+      "Core/Inc/motor_ctrl.h"
+    ]
+  },
+  "hardware": {
+    "svdPaths": [
+      "firmware/CMSIS/STM32F407.svd"
+    ],
+    "defaultAbi": {
+      "pointerBits": 32,
+      "endian": "little"
+    }
+  }
+}

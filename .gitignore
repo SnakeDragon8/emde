@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Frontend build outputs & caches
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Rust & Tauri build artifacts
+target/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local release packages
+release/
+
+# EMDE workspace runtime caches
+.emde/cache/
+
+# Test reports & temporary artifacts
+playwright-report/
+test-results/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

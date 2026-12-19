@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "EMDE",
+  "version": "0.2.2",
+  "identifier": "dev.emde.editor",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "EMDE — 嵌入式 Markdown 编辑器",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 620,
+        "decorations": false,
+        "shadow": true,
+        "resizable": true,
+        "center": true,
+        "additionalBrowserArgs": "--disable-extensions --disable-features=MediaRouter"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' emde-asset:; img-src 'self' data: blob: emde-asset: http://emde-asset.localhost https://emde-asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src data: blob: 'self';"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}

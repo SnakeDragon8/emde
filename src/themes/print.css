@@ -1,0 +1,226 @@
+@media print {
+  @page {
+    margin: 14mm 15mm;
+  }
+
+  /* Force WebView2 / Chromium print engine to preserve syntax highlighting & subtle fills */
+  *,
+  *::before,
+  *::after {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Always map print output onto a crisp light-paper editorial & syntax palette (even from Dark/Sepia) */
+  :root,
+  :root[data-theme] {
+    color-scheme: light;
+    --emde-bg: #ffffff;
+    --emde-bg-code: #ffffff;
+    --emde-inline-code-bg: #f1f4f9;
+    --emde-code-font-weight: 500;
+    --emde-code-kw-weight: 500;
+    --emde-bg-elevated: #ffffff;
+    --emde-bg-subtle: #f5f7fb;
+    --emde-fg: #090d16;
+    --emde-fg-secondary: #263244;
+    --emde-fg-muted: #475569;
+    --emde-border: #d8e0ec;
+    --emde-border-strong: #c2cddc;
+    --emde-accent: #1d4ed8;
+    --emde-blue: #1746ad;
+    --emde-green: #056343;
+    --emde-violet: #6027a6;
+    --emde-amber: #924008;
+    --emde-rose: #a31548;
+    --emde-cyan: #08617a;
+
+    /* EMDE Scheme 1 vivid publication print syntax colors */
+    --ts-keyword: #7b1fff;
+    --ts-type: #008c5a;
+    --ts-builtin-type: #c95d00;
+    --ts-string: #137d1b;
+    --ts-number: #0082a8;
+    --ts-comment: #526075;
+    --ts-function: #0057ff;
+    --ts-preproc: #e11d2e;
+    --ts-property: #26384d;
+    --ts-variable: #090d16;
+    --ts-parameter: #3c38cc;
+    --ts-global: #c42d0e;
+    --ts-operator: #334155;
+  }
+
+  body > :not(#root),
+  .emde-app > :not(.emde-main-layout),
+  .emde-main-layout > :not(.emde-editor-pane),
+  .emde-editor-pane > :not(.emde-document-scroll, .emde-print-source),
+  .emde-block-toolbar,
+  .emde-passthrough-shield,
+  .emde-pm-selection-layer,
+  .emde-drift-drawer,
+  .emde-code-collapsed-bar,
+  .emde-smooth-caret,
+  .emde-codeblock-wrapper:has(.emde-print-source) .emde-codeblock-body,
+  .cm-gutters,
+  .cm-cursorLayer,
+  .cm-selectionLayer {
+    display: none !important;
+  }
+
+  html,
+  body,
+  #root,
+  .emde-app,
+  .emde-main-layout,
+  .emde-editor-pane,
+  .emde-document-scroll,
+  .emde-pm-surface,
+  .ProseMirror {
+    display: block !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: 0 !important;
+    max-width: none !important;
+    width: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: var(--emde-fg);
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    animation: none !important;
+  }
+
+  .ProseMirror a {
+    color: var(--emde-accent) !important;
+  }
+
+  .ProseMirror code.emde-inline-code {
+    background: #f1f5f9 !important;
+    color: #1e293b !important;
+    border: 1px solid #e2e8f0;
+  }
+
+  .ProseMirror blockquote {
+    border-left: 3px solid #94a3b8 !important;
+    background: #f8fafc !important;
+    padding: 6px 14px !important;
+    border-radius: 0 6px 6px 0;
+  }
+
+  .ProseMirror th {
+    background: #f1f5f9 !important;
+    color: #334155 !important;
+  }
+
+  .emde-codeblock-wrapper {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    break-inside: auto;
+    background: var(--emde-bg-code) !important;
+    border: 1px solid var(--emde-border) !important;
+    border-radius: 7px !important;
+  }
+
+  .emde-print-source {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: var(--emde-font-mono);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.5;
+    color: var(--emde-fg);
+    background: var(--emde-bg-code);
+    border-radius: 6px;
+    margin: 0;
+    padding: 10px 12px;
+    tab-size: 4;
+  }
+
+  .emde-print-source.is-code-lines {
+    display: flex;
+    flex-direction: column;
+    white-space: normal;
+  }
+
+  .emde-print-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .emde-print-line.emde-inactive-line {
+    opacity: 0.44;
+  }
+
+  .emde-print-lno {
+    min-width: 24px;
+    text-align: right;
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  .emde-print-code {
+    flex: 1;
+    min-width: 0;
+    font-weight: var(--emde-code-font-weight, 400);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* Explicitly keep syntax highlight classes crisp under print media */
+  .emde-print-source .emde-ts-keyword { color: var(--ts-keyword) !important; font-weight: var(--emde-code-kw-weight, 500); }
+  .emde-print-source .emde-ts-type { color: var(--ts-type) !important; }
+  .emde-print-source .emde-ts-builtin-type { color: var(--ts-builtin-type) !important; }
+  .emde-print-source .emde-ts-string { color: var(--ts-string) !important; }
+  .emde-print-source .emde-ts-number { color: var(--ts-number) !important; }
+  .emde-print-source .emde-ts-comment { color: var(--ts-comment) !important; }
+  .emde-print-source .emde-ts-function { color: var(--ts-function) !important; }
+  .emde-print-source .emde-ts-preproc { color: var(--ts-preproc) !important; }
+  .emde-print-source .emde-ts-property { color: var(--ts-property) !important; }
+  .emde-print-source .emde-ts-variable { color: var(--ts-variable) !important; }
+  .emde-print-source .emde-ts-parameter { color: var(--ts-parameter) !important; }
+  .emde-print-source .emde-ts-global { color: var(--ts-global) !important; }
+  .emde-print-source .emde-ts-operator { color: var(--ts-operator) !important; }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    break-after: avoid;
+  }
+
+  p,
+  pre {
+    orphans: 3;
+    widows: 3;
+  }
+
+  img,
+  tr,
+  .emde-diagram-embed,
+  .emde-math-block {
+    break-inside: avoid;
+  }
+
+  .ProseMirror table {
+    width: 100%;
+    table-layout: fixed;
+  }
+
+  .ProseMirror :is(td, th, a, code) {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media screen {
+  .emde-print-source {
+    display: none;
+  }
+}

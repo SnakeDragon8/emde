@@ -1,0 +1,102 @@
+:root {
+  /* Layer 1: UI Chrome font (crisp, compact, system-harmonized) */
+  --emde-font-ui: "Segoe UI Variable Text", "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+
+  /* Layer 2: Document Reading presets (offline-first CJK + Latin) */
+  --emde-font-reading-sans: "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", "Segoe UI Variable Text", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
+  --emde-font-reading-serif: "Source Han Serif CN", "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  --emde-font-reading-mono: "JetBrains Mono", "JetBrainsMono NF", "JetBrainsMonoNL NF", "HarmonyOS Sans SC", "Noto Sans SC", monospace;
+  --emde-font-reading: var(--emde-font-reading-sans);
+
+  /* Layer 3: Code font — JetBrains Mono for Latin + distinct clean CJK fallback (different from body HarmonyOS Sans SC) */
+  --emde-font-mono: "JetBrains Mono", "JetBrainsMono NF", "JetBrainsMonoNL NF", "Cascadia Code", "FiraCode Nerd Font", Consolas, "Noto Sans SC", "Microsoft YaHei UI", monospace;
+
+  /* Layer 4: Dedicated Math font — IBM Plex Sans (uniform stroke weight, true single-storey 'a' via ss01,
+     authentic curved italic 'f' with lower descender hook, 100% offline bundled) */
+  --emde-font-math: "IBM Plex Sans", KaTeX_Main, sans-serif;
+
+  /* Backwards-compatible alias for sandbox iframes */
+  --emde-font-sans: var(--emde-font-reading);
+
+  /* Editorial reading geometry (adjustable via Ctrl+=/Ctrl+-/Ctrl+0 and Ctrl+K) */
+  --emde-doc-font-size: 16px;
+  --emde-doc-line-height: 1.82;
+  --emde-doc-max-width: 780px;
+  --emde-code-font-size: 14.5px;
+  --emde-code-line-height: 1.65;
+  --emde-code-font-weight: 400;
+  --emde-code-kw-weight: 500;
+
+  /* Layout & unified motion tokens */
+  --emde-topbar-h: 42px;
+  --emde-statusbar-h: 28px;
+  --emde-radius-sm: 6px;
+  --emde-radius-md: 9px;
+  --emde-radius-lg: 11px;
+  --emde-motion-duration: 160ms;
+  --emde-motion-expand: 190ms;
+  --emde-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Input-state tri-color smooth caret tokens (EN Blue / ZH Red / CAPS Green) */
+  --emde-caret-color: #2563eb;
+  --emde-caret-rgb: 37, 99, 235;
+
+  /* UI & Inspector typography floor tokens (NEVER drop below 11.5px anywhere in the app) */
+  --emde-ui-font-base: 13px;
+  --emde-ui-font-sm: 12px;
+  --emde-ui-mono-base: 13px;
+  --emde-ui-mono-sm: 11.5px;
+}
+
+:root[data-font-preset="sans"] {
+  --emde-font-reading: var(--emde-font-reading-sans);
+}
+
+:root[data-font-preset="serif"] {
+  --emde-font-reading: var(--emde-font-reading-serif);
+}
+
+:root[data-font-preset="mono"] {
+  --emde-font-reading: var(--emde-font-reading-mono);
+}
+
+:root[data-reading-width="standard"] {
+  --emde-doc-max-width: 780px;
+}
+
+:root[data-reading-width="wide"] {
+  --emde-doc-max-width: 960px;
+}
+
+/* Tri-state Input Method Caret Colors (Light & Sepia) */
+:root[data-input-state="en"] {
+  --emde-caret-color: #2563eb;
+  --emde-caret-rgb: 37, 99, 235;
+}
+
+:root[data-input-state="zh"] {
+  --emde-caret-color: #e11d48;
+  --emde-caret-rgb: 225, 29, 72;
+}
+
+:root[data-input-state="caps"] {
+  --emde-caret-color: #059669;
+  --emde-caret-rgb: 5, 150, 105;
+}
+
+/* Tri-state Input Method Caret Colors (Dark Theme — luminous contrast) */
+:root[data-theme="dark"][data-input-state="en"],
+:root[data-theme="dark"] {
+  --emde-caret-color: #60a5fa;
+  --emde-caret-rgb: 96, 165, 250;
+}
+
+:root[data-theme="dark"][data-input-state="zh"] {
+  --emde-caret-color: #fb7185;
+  --emde-caret-rgb: 251, 113, 133;
+}
+
+:root[data-theme="dark"][data-input-state="caps"] {
+  --emde-caret-color: #34d399;
+  --emde-caret-rgb: 52, 211, 153;
+}

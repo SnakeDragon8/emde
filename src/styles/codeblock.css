@@ -1,0 +1,520 @@
+/* ==================== CodeBlock & L2 Toolbar ==================== */
+.emde-codeblock-wrapper,
+.emde-diagram-embed {
+  position: relative;
+  margin: 16px 0;
+  border: 1px solid var(--emde-border);
+  border-radius: var(--emde-radius-md);
+  background: var(--emde-bg-code);
+  overflow: visible;
+  transition: border-color 0.14s;
+}
+
+.emde-codeblock-wrapper:focus-within,
+.emde-codeblock-wrapper.ProseMirror-selectednode,
+.emde-diagram-embed.ProseMirror-selectednode {
+  border-color: var(--emde-border-strong);
+}
+
+/* Dedicated 32px top header strip: NEVER overlaps code or diagram content */
+.emde-block-toolbar {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--emde-bg-subtle);
+  border-bottom: 1px solid var(--emde-border);
+  border-radius: calc(var(--emde-radius-md) - 1px) calc(var(--emde-radius-md) - 1px) 0 0;
+  user-select: none;
+}
+
+.emde-tb-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.emde-codeblock-wrapper:hover .emde-tb-actions,
+.emde-codeblock-wrapper:focus-within .emde-tb-actions,
+.emde-diagram-embed:hover .emde-tb-actions,
+.emde-diagram-embed.emde-chip-selected .emde-tb-actions {
+  opacity: 1;
+}
+
+.emde-tb-lang {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-tb-lang:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-codeblock-body {
+  position: relative;
+  border-radius: 0 0 calc(var(--emde-radius-md) - 1px) calc(var(--emde-radius-md) - 1px);
+}
+
+.emde-codeblock-wrapper .emde-collapse-btn svg {
+  transition: transform var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-codeblock-wrapper.is-collapsed .emde-collapse-btn svg {
+  transform: rotate(180deg);
+}
+
+.emde-code-collapsed-bar {
+  display: flex;
+  align-items: center;
+  padding: 8px 14px;
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  color: var(--emde-fg-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-code-collapsed-bar:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-tb-lang-input {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  width: 86px;
+  padding: 1px 4px;
+  border: 1px solid var(--emde-accent);
+  border-radius: 4px;
+  background: var(--emde-bg);
+  outline: none;
+}
+
+.emde-tb-csp {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-warn);
+  padding: 1px 5px;
+  margin-right: auto;
+}
+
+.emde-tb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  border-radius: 5px;
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  padding: 0 7px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.emde-tb-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-tb-btn:active {
+  transform: scale(0.95);
+}
+
+.emde-tb-btn.emde-tb-accent {
+  color: var(--emde-accent);
+  font-weight: 500;
+}
+
+.emde-tb-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  border-radius: 5px;
+  padding: 0;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.emde-tb-icon-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-tb-icon-btn:active {
+  transform: scale(0.92);
+}
+
+.emde-tb-icon-btn.active {
+  color: var(--emde-accent);
+  background: var(--emde-accent-soft);
+}
+
+.emde-tb-icon-btn.copied {
+  color: var(--emde-ok);
+  background: transparent;
+}
+
+/* Embedded CodeMirror 6 */
+.emde-cm-host .cm-editor {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-code-font-size);
+  line-height: var(--emde-code-line-height);
+  tab-size: 4;
+  font-variant-ligatures: contextual;
+  font-variant-numeric: tabular-nums;
+  background: transparent;
+  border-radius: var(--emde-radius-md);
+}
+
+.emde-cm-host .cm-line {
+  padding-left: 6px;
+  padding-right: 6px;
+}
+
+.emde-cm-host .cm-scroller {
+  padding: 13px 6px;
+  overflow-x: auto;
+}
+
+.emde-codeblock-wrapper.is-wrapped .cm-scroller {
+  overflow-x: hidden;
+}
+
+.emde-codeblock-wrapper.is-wrapped .cm-line {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.emde-cm-host .cm-gutters {
+  background: transparent;
+  border-right: none;
+  color: var(--emde-fg-muted);
+  font-weight: 400;
+  opacity: 0.78;
+  padding-right: 4px;
+}
+
+.emde-cm-host .cm-foldGutter .cm-gutterElement {
+  padding: 0 3px;
+  cursor: pointer;
+}
+
+.emde-cm-host .cm-content {
+  caret-color: var(--emde-caret-color);
+  font-weight: var(--emde-code-font-weight, 400);
+}
+
+.emde-cm-host .cm-focused {
+  outline: none;
+}
+
+/* Tree-sitter syntax classes (specificity (0,3,0)/(0,3,1) guarantees AST colors always beat CodeMirror Lezer spans regardless of nesting) */
+.emde-ts-keyword, .emde-cm-host .cm-line .emde-ts-keyword, .emde-cm-host .cm-line .emde-ts-keyword span { color: var(--ts-keyword); font-weight: var(--emde-code-kw-weight, 500); }
+.emde-ts-type, .emde-cm-host .cm-line .emde-ts-type, .emde-cm-host .cm-line .emde-ts-type span { color: var(--ts-type); }
+.emde-ts-builtin-type, .emde-cm-host .cm-line .emde-ts-builtin-type, .emde-cm-host .cm-line .emde-ts-builtin-type span { color: var(--ts-builtin-type); }
+.emde-ts-string, .emde-cm-host .cm-line .emde-ts-string, .emde-cm-host .cm-line .emde-ts-string span { color: var(--ts-string); }
+.emde-ts-number, .emde-cm-host .cm-line .emde-ts-number, .emde-cm-host .cm-line .emde-ts-number span { color: var(--ts-number); }
+.emde-ts-comment, .emde-cm-host .cm-line .emde-ts-comment, .emde-cm-host .cm-line .emde-ts-comment span { color: var(--ts-comment); }
+.emde-ts-function, .emde-cm-host .cm-line .emde-ts-function, .emde-cm-host .cm-line .emde-ts-function span { color: var(--ts-function); }
+.emde-ts-preproc, .emde-cm-host .cm-line .emde-ts-preproc, .emde-cm-host .cm-line .emde-ts-preproc span { color: var(--ts-preproc); }
+.emde-ts-property, .emde-cm-host .cm-line .emde-ts-property, .emde-cm-host .cm-line .emde-ts-property span { color: var(--ts-property); }
+.emde-ts-variable, .emde-cm-host .cm-line .emde-ts-variable, .emde-cm-host .cm-line .emde-ts-variable span { color: var(--ts-variable); }
+.emde-ts-parameter, .emde-cm-host .cm-line .emde-ts-parameter, .emde-cm-host .cm-line .emde-ts-parameter span { color: var(--ts-parameter); }
+.emde-ts-global, .emde-cm-host .cm-line .emde-ts-global, .emde-cm-host .cm-line .emde-ts-global span { color: var(--ts-global); }
+.emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator span { color: var(--ts-operator); }
+
+/* Rainbow Brackets (`()`, `{}`, `[]`) & Active Pair Emphasis — beats `.emde-ts-operator` cleanly */
+.emde-rb-0, .emde-cm-host .cm-line .emde-rb-0, .emde-cm-host .cm-line .emde-rb-0 span { color: var(--emde-rb-0) !important; }
+.emde-rb-1, .emde-cm-host .cm-line .emde-rb-1, .emde-cm-host .cm-line .emde-rb-1 span { color: var(--emde-rb-1) !important; }
+.emde-rb-2, .emde-cm-host .cm-line .emde-rb-2, .emde-cm-host .cm-line .emde-rb-2 span { color: var(--emde-rb-2) !important; }
+.emde-rb-3, .emde-cm-host .cm-line .emde-rb-3, .emde-cm-host .cm-line .emde-rb-3 span { color: var(--emde-rb-3) !important; }
+.emde-rb-unmatched, .emde-cm-host .cm-line .emde-rb-unmatched, .emde-cm-host .cm-line .emde-rb-unmatched span {
+  color: var(--emde-danger) !important;
+  text-decoration: underline wavy var(--emde-danger);
+  text-underline-offset: 2px;
+}
+.emde-rb-active {
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 32%, transparent);
+  border-radius: 2px;
+  font-weight: 500;
+}
+
+/* Unified Ctrl+Hover jump affordance inside C/C++ CodeBlocks */
+.emde-ctrl-link-hover,
+.emde-ctrl-link-hover span {
+  text-decoration: underline;
+  text-decoration-color: var(--emde-accent);
+  text-underline-offset: 2px;
+  color: var(--emde-accent) !important;
+  cursor: pointer !important;
+}
+
+/* F8 6-color persistent highlights */
+.emde-f8-mark { border-radius: 3px; padding: 0 1px; }
+.emde-f8-color-0 { background: rgba(250, 204, 21, 0.32); outline: 1px solid rgba(202, 138, 4, 0.42); }
+.emde-f8-color-1 { background: rgba(56, 189, 248, 0.26); outline: 1px solid rgba(2, 132, 199, 0.42); }
+.emde-f8-color-2 { background: rgba(74, 222, 128, 0.26); outline: 1px solid rgba(22, 163, 74, 0.42); }
+.emde-f8-color-3 { background: rgba(244, 114, 182, 0.26); outline: 1px solid rgba(219, 39, 119, 0.42); }
+.emde-f8-color-4 { background: rgba(192, 132, 252, 0.26); outline: 1px solid rgba(147, 51, 234, 0.42); }
+.emde-f8-color-5 { background: rgba(251, 146, 60, 0.28); outline: 1px solid rgba(234, 88, 12, 0.42); }
+
+/* ==================== CodeMirror Dark/Light Smooth Tri-State Cursor, Selection & Active Line ==================== */
+.cm-editor .cm-cursor,
+.cm-editor .cm-dropCursor {
+  border-left: none !important;
+  width: 2.2px !important;
+  border-radius: 2px;
+  background: var(--emde-caret-color) !important;
+  box-shadow: 0 0 8px rgba(var(--emde-caret-rgb), 0.36);
+  transition:
+    left 68ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 68ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 75ms ease,
+    width 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.cm-editor .cm-cursorLayer {
+  animation: none !important;
+}
+
+.cm-editor.cm-focused .cm-cursor {
+  animation: emdeCaretBreathe 1.15s ease-in-out infinite;
+}
+
+:root.emde-caret-moving .cm-editor.cm-focused .cm-cursor {
+  animation: none;
+  opacity: 1;
+}
+
+/* CodeMirror Insert / Overtype Block Cursor (小方块) — EN Blue / ZH Red / CAPS Green */
+:root[data-caret-mode="overtype"] .cm-editor .cm-cursor {
+  width: 0.62em !important;
+  border-radius: 3px;
+  background: rgba(var(--emde-caret-rgb), 0.24) !important;
+  border: 1.5px solid var(--emde-caret-color) !important;
+  box-shadow: 0 0 10px rgba(var(--emde-caret-rgb), 0.28);
+}
+
+/* Suppress native browser ::selection inside CodeMirror so drawSelection() is the sole painter (zero double-tone overlap!) */
+.cm-editor ::selection {
+  background: transparent !important;
+  color: inherit !important;
+}
+
+.cm-editor .cm-selectionBackground,
+.cm-editor:not(.cm-focused) .cm-selectionBackground {
+  background: transparent !important;
+}
+
+.cm-editor.cm-focused .cm-selectionBackground {
+  background: var(--emde-selection-bg) !important;
+  border-radius: 2px;
+}
+
+/* Active line & active gutter ONLY appear when focused AND no range selection is active (clean triple-click line select!) */
+/* Use `background-color` (not shorthand `background`) so vertical dashed scope guide `background-image` stays visible! */
+.cm-editor .cm-activeLine,
+.cm-editor.cm-has-selection .cm-activeLine {
+  background-color: transparent !important;
+}
+
+.cm-editor.cm-focused:not(.cm-has-selection) .cm-activeLine {
+  background-color: rgba(127, 135, 152, 0.085) !important;
+}
+
+.cm-editor .cm-activeLineGutter {
+  background: transparent;
+  color: var(--emde-fg-muted);
+  font-weight: 400;
+}
+
+.cm-editor.cm-focused .cm-activeLineGutter {
+  background: transparent;
+  color: var(--emde-fg);
+  font-weight: 500;
+}
+
+/* ==================== Phase 2: Inactive #if/#ifdef Regions & Source Drift Diff ==================== */
+.cm-editor .cm-line.emde-inactive-line {
+  opacity: 0.42;
+  transition: opacity var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-codeblock-wrapper.is-drifted {
+  border-color: rgba(217, 119, 6, 0.45);
+}
+
+.emde-codeblock-wrapper.is-drifted .emde-tb-actions {
+  opacity: 1;
+}
+
+.emde-tb-btn.emde-tb-drift {
+  color: var(--emde-warn);
+  background: rgba(217, 119, 6, 0.1);
+  font-weight: 500;
+}
+
+.emde-tb-btn.emde-tb-drift:hover {
+  background: rgba(217, 119, 6, 0.18);
+  color: var(--emde-warn);
+}
+
+.emde-drift-drawer {
+  border-bottom: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+}
+
+.emde-drift-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--emde-border);
+  font-size: 12.5px;
+}
+
+.emde-drift-title {
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  color: var(--emde-fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-drift-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.emde-drift-sync-btn {
+  border: none;
+  border-radius: 6px;
+  background: var(--emde-accent);
+  color: var(--emde-on-accent);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 4px 11px;
+  cursor: pointer;
+  transition: opacity 0.12s ease, transform 0.08s ease;
+}
+
+.emde-drift-sync-btn:hover {
+  opacity: 0.9;
+}
+
+.emde-drift-sync-btn:active {
+  transform: scale(0.96);
+}
+
+.emde-drift-close-btn {
+  border: 1px solid var(--emde-border);
+  border-radius: 6px;
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  font-size: 12.5px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.emde-drift-close-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-diff-lines {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-code-font-size);
+  line-height: var(--emde-code-line-height);
+  font-variant-ligatures: contextual;
+  font-variant-numeric: tabular-nums;
+  overflow-x: auto;
+  padding: 6px 0;
+}
+
+.emde-diff-lines code {
+  font-family: var(--emde-font-mono);
+  font-size: inherit;
+  font-weight: var(--emde-code-font-weight, 400);
+  line-height: inherit;
+}
+
+.emde-diff-hunk-head {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+  padding: 3px 12px;
+  background: var(--emde-bg-subtle);
+}
+
+.emde-diff-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 1px 12px;
+  white-space: pre;
+}
+
+.emde-diff-lno {
+  width: 28px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+  opacity: 0.65;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.emde-diff-line.is-insert {
+  background: rgba(16, 185, 129, 0.13);
+}
+
+.emde-diff-line.is-delete {
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.emde-diff-gutter {
+  width: 14px;
+  flex-shrink: 0;
+  user-select: none;
+  font-weight: 600;
+  color: var(--emde-fg-muted);
+}
+
+.emde-diff-line.is-insert .emde-diff-gutter {
+  color: var(--emde-ok);
+}
+
+.emde-diff-line.is-delete .emde-diff-gutter {
+  color: var(--emde-danger);
+}

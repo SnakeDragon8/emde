@@ -1,0 +1,594 @@
+/* ==================== Editorial Document Canvas ==================== */
+.emde-editor-pane {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--emde-bg);
+  border-top: 1px solid var(--emde-border);
+  border-left: 1px solid var(--emde-border);
+  border-right: 1px solid var(--emde-border);
+  border-radius: 10px 10px 0 0;
+  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
+}
+
+.emde-app[data-view-mode="write"] .emde-editor-pane {
+  border-left: none;
+  border-right: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.emde-document-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 36px clamp(28px, 4.5vw, 56px) 64vh;
+  animation: emdeViewEnter var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-pm-surface {
+  position: relative;
+  max-width: var(--emde-doc-max-width);
+  margin: 0 auto;
+  min-height: 100%;
+  font-family: var(--emde-font-reading);
+}
+
+/* Custom line-continuous ProseMirror selection overlay (behind text, bridges all inline gaps) */
+.emde-pm-selection-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.emde-pm-sel-rect {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: var(--emde-selection-bg);
+  border-radius: 3px;
+  will-change: transform;
+}
+
+/* Unified 180ms soft deepening pulse when copying a text selection (Ctrl+C / ContextMenu Copy) */
+@keyframes emdeCopyPulse {
+  0% {
+    filter: brightness(1);
+    opacity: 1;
+  }
+  38% {
+    filter: saturate(1.55) brightness(0.84);
+    opacity: 1;
+  }
+  100% {
+    filter: brightness(1);
+    opacity: 1;
+  }
+}
+
+.emde-pm-selection-layer.emde-copy-pulse .emde-pm-sel-rect,
+.cm-selectionLayer.emde-copy-pulse .cm-selectionBackground {
+  animation: emdeCopyPulse 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.emde-pm-surface .ProseMirror {
+  position: relative;
+  z-index: 1;
+  outline: none;
+  font-size: var(--emde-doc-font-size);
+  line-height: var(--emde-doc-line-height);
+  letter-spacing: 0.01em;
+  color: var(--emde-fg);
+  font-feature-settings: "kern" 1, "liga" 1;
+}
+
+/* Unified Ctrl+Hover jump affordance across Prose (ONLY verified navigable inline code via PM Decoration, links & source anchors) */
+html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror code.emde-inline-code .is-ctrl-navigable,
+html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror code.emde-inline-code.is-ctrl-navigable,
+html.emde-ctrl-pressed .ProseMirror a[href]:hover,
+html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emde-src-anchor:hover .emde-src-label {
+  cursor: pointer;
+  color: var(--emde-accent);
+  text-decoration: underline;
+  text-decoration-color: var(--emde-accent);
+  text-underline-offset: 3px;
+}
+
+/* Suppress fragmented native browser ::selection on prose (handled seamlessly by selectionOverlay),
+   while preserving native selection inside embedded inputs/textareas */
+.emde-pm-surface .ProseMirror ::selection {
+  background: transparent;
+  color: inherit;
+}
+
+.emde-pm-surface .ProseMirror textarea::selection,
+.emde-pm-surface .ProseMirror input::selection {
+  background: var(--emde-selection-bg) !important;
+  color: inherit !important;
+}
+
+.emde-pm-surface .ProseMirror h1,
+.emde-pm-surface .ProseMirror h2,
+.emde-pm-surface .ProseMirror h3,
+.emde-pm-surface .ProseMirror h4 {
+  scroll-margin-top: 24px;
+}
+
+.emde-pm-surface .ProseMirror h1 {
+  font-size: 1.85em;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  margin: 0.25em 0 0.75em;
+  padding-bottom: 0.32em;
+  border-bottom: 1px solid var(--emde-border);
+}
+
+.emde-pm-surface .ProseMirror h2 {
+  font-size: 1.36em;
+  font-weight: 600;
+  line-height: 1.38;
+  letter-spacing: -0.012em;
+  margin: 2.05em 0 0.65em;
+}
+
+.emde-pm-surface .ProseMirror h3 {
+  font-size: 1.14em;
+  font-weight: 600;
+  line-height: 1.42;
+  margin: 1.55em 0 0.5em;
+}
+
+.emde-pm-surface .ProseMirror h4 {
+  font-size: 1.02em;
+  font-weight: 560;
+  margin: 1.3em 0 0.4em;
+}
+
+.emde-pm-surface .ProseMirror h1 strong,
+.emde-pm-surface .ProseMirror h2 strong,
+.emde-pm-surface .ProseMirror h3 strong,
+.emde-pm-surface .ProseMirror h4 strong {
+  font-weight: 800;
+}
+
+.emde-pm-surface .ProseMirror p {
+  margin: 0.8em 0;
+  color: var(--emde-fg);
+}
+
+.emde-pm-surface .ProseMirror strong {
+  font-weight: 700;
+}
+
+.emde-pm-surface .ProseMirror a {
+  color: var(--emde-accent);
+  text-decoration: none;
+  cursor: text;
+}
+
+.emde-pm-surface .ProseMirror a:hover {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--emde-accent) 45%, transparent);
+  text-underline-offset: 3px;
+}
+
+.emde-pm-surface .ProseMirror blockquote {
+  margin: 1.1em 0;
+  padding: 2px 0 2px 16px;
+  border-left: 2.5px solid var(--emde-border-strong);
+  color: var(--emde-fg-secondary);
+}
+
+.emde-pm-surface .ProseMirror hr {
+  border: none;
+  border-top: 1px solid var(--emde-border);
+  margin: 1.8em 0;
+}
+
+.emde-pm-surface .ProseMirror code.emde-inline-code {
+  font-family: var(--emde-font-mono);
+  font-size: 1em;
+  line-height: 1.3;
+  background: var(--emde-inline-code-bg, rgba(127, 135, 152, 0.12));
+  border: none;
+  border-radius: 5px;
+  padding: 0.08em 0.3em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  vertical-align: baseline;
+  font-variant-numeric: tabular-nums;
+  cursor: text;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.emde-pm-surface .ProseMirror ul,
+.emde-pm-surface .ProseMirror ol {
+  padding-left: 1.45em;
+  margin: 0.7em 0;
+}
+
+.emde-pm-surface .ProseMirror li {
+  margin: 0.3em 0;
+}
+
+.emde-pm-surface .ProseMirror li > p {
+  margin: 0.25em 0;
+}
+
+.emde-pm-surface .ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1.3em 0;
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-pm-surface .ProseMirror th,
+.emde-pm-surface .ProseMirror td {
+  border-bottom: 1px solid var(--emde-border);
+  padding: 9px 12px;
+  text-align: left;
+}
+
+.emde-pm-surface .ProseMirror th {
+  font-weight: 600;
+  color: var(--emde-fg-muted);
+  font-size: 0.88em;
+  border-bottom: 1.5px solid var(--emde-border-strong);
+}
+
+.emde-pm-surface .ProseMirror th p,
+.emde-pm-surface .ProseMirror td p {
+  margin: 0;
+}
+
+.emde-pm-surface .ProseMirror li.emde-task-item {
+  list-style: none;
+  position: relative;
+  padding-left: 24px;
+  margin-left: -20px;
+}
+
+.emde-pm-surface .ProseMirror li.emde-task-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.44em;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid var(--emde-border-strong);
+  background: var(--emde-bg);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.emde-pm-surface .ProseMirror li.emde-task-item[data-checked="true"]::before {
+  background-color: var(--emde-accent);
+  border-color: var(--emde-accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.3 6.2L4.8 8.7L9.7 3.4' fill='none' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 10px 10px;
+}
+
+.emde-pm-surface .ProseMirror li.emde-task-item[data-checked="true"] > p {
+  text-decoration: line-through;
+  color: var(--emde-fg-muted);
+}
+
+/* ==================== Quiet Metadata Blocks & Class-B Objects ==================== */
+.emde-pm-surface .ProseMirror img.emde-inline-image {
+  max-width: 100%;
+  border-radius: var(--emde-radius-md);
+  cursor: pointer;
+  transition: box-shadow 0.14s ease, filter 0.14s ease;
+}
+
+.emde-pm-surface .ProseMirror img.emde-inline-image.ProseMirror-selectednode,
+.emde-fm-bar.ProseMirror-selectednode,
+.emde-src-anchor.ProseMirror-selectednode,
+.emde-diagram-embed.ProseMirror-selectednode {
+  outline: none !important;
+}
+
+.emde-pm-surface .ProseMirror img.emde-inline-image.emde-chip-selected {
+  box-shadow: 0 0 0 2.5px var(--emde-chip-ring);
+}
+
+.emde-pm-surface .ProseMirror img.emde-inline-image.emde-chip-copied {
+  box-shadow: 0 0 0 2.5px var(--emde-chip-ring);
+  filter: brightness(0.92) saturate(1.08);
+}
+
+.emde-fm-bar {
+  display: inline-block;
+  max-width: 100%;
+  margin: 0 0 20px -6px;
+  padding: 4px 6px;
+  border-radius: var(--emde-radius-md);
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.emde-fm-bar.is-editing {
+  display: block;
+  width: 100%;
+  margin: 0 0 22px 0;
+  padding: 0;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+
+.emde-fm-bar.emde-chip-selected {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+}
+
+.emde-fm-bar.emde-chip-copied {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+  background: var(--emde-chip-copied-bg);
+}
+
+.emde-diagram-embed.emde-chip-selected {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+}
+
+.emde-diagram-embed.emde-chip-copied {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+  background: var(--emde-chip-copied-bg);
+}
+
+.emde-fm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  cursor: pointer;
+  opacity: 0.8;
+  transition: opacity 0.15s;
+}
+
+.emde-fm-chips:hover {
+  opacity: 1;
+}
+
+.emde-fm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--emde-font-ui);
+  font-size: 12.5px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: var(--emde-bg-subtle);
+  border: 1px solid var(--emde-border);
+}
+
+.emde-fm-k {
+  color: var(--emde-fg-muted);
+}
+
+.emde-fm-v {
+  color: var(--emde-fg-secondary);
+  font-weight: 500;
+}
+
+.emde-fm-editor {
+  width: 100%;
+  border-radius: var(--emde-radius-lg);
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-elevated);
+  box-shadow: 0 0 0 3px var(--emde-accent-soft), var(--emde-shadow-sm);
+  overflow: hidden;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.emde-fm-editor:focus-within {
+  border-color: var(--emde-accent);
+}
+
+.emde-fm-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px 6px 14px;
+  border-bottom: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+}
+
+.emde-fm-editor-badge {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--emde-fg-muted);
+}
+
+.emde-fm-done-btn {
+  border: none;
+  border-radius: 6px;
+  background: var(--emde-accent);
+  color: var(--emde-on-accent);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 11px;
+  cursor: pointer;
+  transition: opacity 0.12s ease, transform 0.08s ease;
+}
+
+.emde-fm-done-btn:hover {
+  opacity: 0.9;
+}
+
+.emde-fm-done-btn:active {
+  transform: scale(0.96);
+}
+
+.emde-fm-editor textarea {
+  display: block;
+  width: 100%;
+  min-height: 84px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg);
+  caret-color: var(--emde-caret-color);
+  user-select: text;
+  -webkit-user-select: text;
+  font-family: var(--emde-font-mono);
+  font-size: 13.5px;
+  line-height: 1.7;
+  padding: 12px 16px;
+  resize: none;
+  overflow: hidden;
+  outline: none;
+}
+
+/* Quiet interactive source anchor attached cleanly to code block */
+.emde-src-anchor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  color: var(--emde-fg-muted);
+  padding: 3px 8px;
+  margin: 14px 0 -8px -6px;
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, box-shadow 0.14s ease;
+}
+
+.emde-src-anchor:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-src-anchor.emde-chip-selected {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+  background: transparent;
+}
+
+.emde-src-anchor.emde-chip-copied {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+  background: var(--emde-chip-copied-bg);
+}
+
+.emde-src-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.emde-src-anchor-edit {
+  display: block;
+  width: 100%;
+  margin: 14px 0 -4px;
+}
+
+.emde-src-anchor-input {
+  width: 100%;
+  font-family: var(--emde-font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--emde-fg);
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-accent);
+  border-radius: 7px;
+  padding: 6px 10px;
+  box-shadow: 0 0 0 3px var(--emde-accent-soft);
+  outline: none;
+}
+
+.emde-src-file {
+  color: var(--emde-fg-secondary);
+  font-weight: 500;
+}
+
+.emde-src-sep {
+  opacity: 0.5;
+}
+
+.emde-src-sym {
+  color: var(--emde-accent);
+}
+
+.emde-src-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 99px;
+  margin-left: 4px;
+  border: none;
+}
+
+.emde-src-status.is-drifted {
+  color: var(--emde-warn);
+  background: rgba(217, 119, 6, 0.13);
+  cursor: pointer;
+  transition: background 0.12s ease, transform 0.08s ease;
+}
+
+.emde-src-status.is-drifted:hover {
+  background: rgba(217, 119, 6, 0.22);
+}
+
+.emde-src-status.is-drifted:active {
+  transform: scale(0.96);
+}
+
+.emde-src-status.is-missing {
+  color: var(--emde-danger);
+  background: rgba(217, 45, 32, 0.12);
+}
+
+.emde-html-comment-quiet {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  opacity: 0.55;
+  margin: 8px 0;
+}
+
+.emde-mode-write .emde-src-anchor,
+.emde-mode-write .emde-fm-bar {
+  opacity: 0.35;
+}
+
+/* Source mode */
+.emde-source-editor {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  animation: emdeViewEnter var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-source-editor .cm-editor {
+  width: 100%;
+  height: 100%;
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-code-font-size);
+  font-weight: var(--emde-code-font-weight, 400);
+  line-height: var(--emde-code-line-height);
+  background: var(--emde-bg);
+}
+
+.emde-source-editor .cm-scroller {
+  padding: 20px 28px;
+}
+
+.emde-source-editor .cm-gutters {
+  background: transparent;
+  border-right: 1px solid var(--emde-border);
+  color: var(--emde-fg-muted);
+  font-weight: 400;
+}

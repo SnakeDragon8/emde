@@ -1,0 +1,130 @@
+import { RangeSetBuilder, type Extension } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
+import {
+  buildDashedGuideStyle,
+  findActiveScope,
+  getGuidesForLine,
+  scanBracketGuides,
+  type BracketGuideAnalysis,
+} from "@/utils/bracketGuides";
+
+const CM_LINE_LEFT_PAD_PX = 6;
+
+function findActiveBracketPair(
+  analysis: BracketGuideAnalysis,
+  head: number
+): { a: number; b: number } | null {
+  // Check character right before caret first, then right after caret (matches VS Code / CLion feel)
+  const cand = analysis.byPos.get(head - 1) ?? analysis.byPos.get(head);
+  if (!cand || cand.matchPos === undefined) return null;
+  return { a: cand.pos, b: cand.matchPos };
+}
+
+function buildDecorations(view: EditorView, analysis: BracketGuideAnalysis): DecorationSet {
+  const doc = view.state.doc;
+  const sel = view.state.selection.main;
+  const focused = view.hasFocus && sel.empty;
+  const head = sel.head;
+  const headLine0 = focused ? doc.lineAt(head).number - 1 : -1;
+
+  const activePair = focused ? findActiveBracketPair(analysis, head) : null;
+  const activeScope = focused ? findActiveScope(analysis.scopes, head, headLine0) : null;
+
+  // Collect all decorations sorted by `from` (required by RangeSetBuilder)
+  type DecoItem = { from: number; to: number; deco: Decoration; order: number };
+  const items: DecoItem[] = [];
+  const decoratedLines = new Set<number>();
+
+  for (const { from, to } of view.visibleRanges) {
+    // 1. Vertical dashed scope guide lines on visible lines
+    const firstLine = doc.lineAt(from).number;
+    const lastLine = doc.lineAt(to).number;
+    for (let ln = firstLine; ln <= lastLine; ln++) {
+      if (decoratedLines.has(ln)) continue;
+      decoratedLines.add(ln);
+      const guides = getGuidesForLine(analysis.scopes, ln - 1, activeScope);
+      if (guides.length > 0) {
+        const st = buildDashedGuideStyle(guides, CM_LINE_LEFT_PAD_PX);
+        if (st) {
+          const lineObj = doc.line(ln);
+          const styleAttr = `background-image:${st.backgroundImage};background-position:${st.backgroundPosition};background-size:${st.backgroundSize};background-repeat:${st.backgroundRepeat};`;
+          items.push({
+            from: lineObj.from,
+            to: lineObj.from,
+            deco: Decoration.line({ attributes: { style: styleAttr } }),
+            order: 0,
+          });
+        }
+      }
+    }
+
+    // 2. Rainbow brackets & active matching pair marks inside visible range
+    // Binary-search first bracket >= from
+    const arr = analysis.brackets;
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid].pos < from) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < arr.length; i++) {
+      const b = arr[i];
+      if (b.pos >= to) break;
+      const isActive = activePair !== null && (b.pos === activePair.a || b.pos === activePair.b);
+      const cls = b.unmatched
+        ? "emde-rb-unmatched"
+        : isActive
+          ? `emde-rb-${b.depth} emde-rb-active`
+          : `emde-rb-${b.depth}`;
+      items.push({
+        from: b.pos,
+        to: b.pos + 1,
+        deco: Decoration.mark({ class: cls }),
+        order: 1,
+      });
+    }
+  }
+
+  items.sort((x, y) => x.from - y.from || x.order - y.order || x.to - y.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const it of items) {
+    builder.add(it.from, it.to, it.deco);
+  }
+  return builder.finish();
+}
+
+/**
+ * CodeMirror 6 extension adding Rainbow Brackets (`()`, `{}`, `[]`), active bracket pair highlight,
+ * and subtle dashed vertical scope guides (`虚竖线配对`) aligned to 4-space monospace columns.
+ */
+export function createBracketGuidesExtension(): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      analysis: BracketGuideAnalysis;
+      decorations: DecorationSet;
+
+      constructor(view: EditorView) {
+        this.analysis = scanBracketGuides(view.state.doc.toString());
+        this.decorations = buildDecorations(view, this.analysis);
+      }
+
+      update(update: ViewUpdate) {
+        if (update.docChanged) {
+          this.analysis = scanBracketGuides(update.state.doc.toString());
+        }
+        if (
+          update.docChanged ||
+          update.viewportChanged ||
+          update.selectionSet ||
+          update.focusChanged
+        ) {
+          this.decorations = buildDecorations(update.view, this.analysis);
+        }
+      }
+    },
+    {
+      decorations: (v) => v.decorations,
+    }
+  );
+}

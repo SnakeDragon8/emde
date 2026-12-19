@@ -1,0 +1,557 @@
+import { fileLanguage } from "@/services/fileLanguage";
+import { isCLikeLang } from "@/codeblock/treeSitterPlugin";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  documentReferences,
+  scanReferences,
+  identifierAt,
+  markdownPath,
+  type FindReferences,
+  type ReferenceHit,
+  type ReferenceQuery,
+  type ReferenceResults,
+} from "@/services/references";
+import { bridge } from "@/services/bridge";
+import type { ContextHistoryState, RightPanelTab } from "@/layout/RightInspector";
+import type {
+  AbiSpec,
+  ClangdStatus,
+  InspectorSelection,
+  MacroEvalResult,
+  OpenTab,
+  StructLayout,
+  SymbolLocation,
+  SymbolSummary,
+  ToastItem,
+  TreeNode,
+  ViewMode,
+} from "@/types/emde";
+
+interface UseSymbolInspectorOptions {
+  viewMode: ViewMode;
+  selection: InspectorSelection;
+  sourceFile: OpenTab | null;
+  setSelection: React.Dispatch<React.SetStateAction<InspectorSelection>>;
+  rightPanelTab: RightPanelTab;
+  engineStatus: ClangdStatus | null;
+  tabsRef: React.MutableRefObject<OpenTab[]>;
+  treeRef: React.MutableRefObject<TreeNode[]>;
+  setViewMode: (mode: ViewMode) => void;
+  setRightPanelTab: (tab: RightPanelTab) => void;
+  setRightSidebarOpen: (open: boolean) => void;
+  onChangeViewMode: (mode: ViewMode) => void;
+  refreshEngineStatus: () => Promise<void>;
+  pushToast: (
+    message: string,
+    opts?: { tone?: ToastItem["tone"]; actionLabel?: string; onAction?: () => void }
+  ) => void;
+}
+
+export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
+  const {
+    viewMode,
+    selection,
+    sourceFile,
+    setSelection,
+    rightPanelTab,
+    engineStatus,
+    tabsRef,
+    treeRef,
+    setViewMode,
+    setRightPanelTab,
+    setRightSidebarOpen,
+    onChangeViewMode,
+    refreshEngineStatus,
+    pushToast,
+  } = opts;
+
+  const [references, setReferences] = useState<ReferenceResults | null>(null);
+  const referencesRef = useRef<ReferenceResults | null>(null);
+  referencesRef.current = references;
+  const referenceRequest = useRef(0);
+  const openReferenceRequest = useRef(0);
+
+  const [contextHistory, setContextHistory] = useState<ContextHistoryState>({
+    entries: [],
+    index: -1,
+  });
+  const [structLayouts, setStructLayouts] = useState<StructLayout[]>([]);
+  const [structSourceLabel, setStructSourceLabel] = useState<string>("");
+  const [structSourcePref, setStructSourcePref] = useState<"selection" | "context">("selection");
+  const [activeAbi, setActiveAbi] = useState<AbiSpec>({
+    pointerBits: 32,
+    endian: "little",
+    pack: null,
+  });
+
+  const currentCtxEntry =
+    contextHistory.index >= 0 && contextHistory.index < contextHistory.entries.length
+      ? contextHistory.entries[contextHistory.index]
+      : null;
+
+  const ctxCodeForStruct = useMemo(() => {
+    if (!currentCtxEntry) return null;
+    const rel = currentCtxEntry.location.relPath.toLowerCase();
+    const isCLikePath = rel === "当前代码块" || /\.(c|h|cpp|hpp|cc|hh|cxx)$/.test(rel);
+    if (!isCLikePath) return null;
+    const joined = currentCtxEntry.location.contextLines.map((l) => l.text).join("\n");
+    return joined.includes("struct") ? joined : null;
+  }, [currentCtxEntry]);
+
+  const ctxFocusTarget = useMemo<{ structName: string; fieldName?: string } | null>(() => {
+    if (!currentCtxEntry) return null;
+    const parts = currentCtxEntry.location.name.split(".");
+    return parts[0] ? { structName: parts[0], fieldName: parts[1] } : null;
+  }, [currentCtxEntry]);
+
+  useEffect(() => {
+    if (sourceFile) setStructSourcePref("selection");
+  }, [sourceFile?.relPath]);
+
+  // Compute C struct memory layouts from BOTH the selected Markdown C/C++ code block
+  // AND the active Right Context Window file
+  useEffect(() => {
+    if (viewMode === "write") {
+      setStructLayouts([]);
+      setStructSourceLabel("");
+      return;
+    }
+    const selAnchorFile =
+      selection.kind === "code" && selection.sourceAnchor
+        ? selection.sourceAnchor.match(/emde:src="([^"]+)"/)?.[1] || ""
+        : "";
+    const language = sourceFile && fileLanguage(sourceFile.relPath);
+    const selCode = sourceFile
+      ? language && isCLikeLang(language) && sourceFile.content.includes("struct")
+        ? { code: sourceFile.content, language, label: sourceFile.relPath }
+        : null
+      : selection.kind === "code" &&
+      ["c", "cpp", "c++", "h", "hpp"].includes(selection.language.toLowerCase()) &&
+      selection.code.includes("struct")
+        ? {
+            code: selection.code,
+            language: selection.language,
+            fromContext: false,
+            label: selAnchorFile || "当前代码块",
+          }
+        : null;
+    const ctxSource = ctxCodeForStruct
+      ? {
+          code: ctxCodeForStruct,
+          language: "c",
+          fromContext: true,
+          label: currentCtxEntry?.location.relPath || "当前代码块",
+        }
+      : null;
+    const chosen =
+      structSourcePref === "context" ? (ctxSource ?? selCode) : (selCode ?? ctxSource);
+
+    if (!chosen) {
+      setStructLayouts([]);
+      setStructSourceLabel("");
+      return;
+    }
+    let cancelled = false;
+    const analyze = () => bridge
+      .analyzeCodeSemantics({
+        code: chosen.code,
+        language: chosen.language,
+        relPath: sourceFile && chosen === selCode ? sourceFile.relPath : undefined,
+        abi: activeAbi,
+        allowClangd: false,
+      }, () => !cancelled)
+      .then((res) => {
+        if (cancelled) return;
+        const layouts = res.structLayouts;
+        setStructLayouts(layouts);
+        setStructSourceLabel(layouts.length > 0 ? chosen.label : "");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setStructLayouts([]);
+          setStructSourceLabel("");
+        }
+      });
+    const timer = window.setTimeout(analyze, sourceFile ? 100 : 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    selection,
+    sourceFile,
+    ctxCodeForStruct,
+    currentCtxEntry?.location.relPath,
+    structSourcePref,
+    activeAbi,
+    viewMode,
+  ]);
+
+  const handleOpenSymbolContext = useCallback(
+    (location: SymbolLocation, macroEval: MacroEvalResult | null) => {
+      setRightPanelTab("context");
+      setRightSidebarOpen(true);
+      if (viewMode === "write") setViewMode("read");
+      if (location.sourceEngine === "clangd" || engineStatus?.mode !== "clangd") {
+        void refreshEngineStatus();
+      }
+      if (location.contextLines.some((l) => l.text.includes("struct"))) {
+        setStructSourcePref("context");
+      }
+      setContextHistory((prev) => {
+        const nextSeq = (prev.focusSeq ?? 0) + 1;
+        const cur = prev.index >= 0 ? prev.entries[prev.index] : null;
+        if (
+          cur &&
+          location.kind !== "reference" &&
+          cur.location.name === location.name &&
+          cur.location.relPath === location.relPath &&
+          cur.location.startLine === location.startLine
+        ) {
+          return { ...prev, focusSeq: nextSeq };
+        }
+        const SAME_SCREEN_LINE_THRESHOLD = 25;
+        if (
+          cur &&
+          cur.location.relPath === location.relPath &&
+          Math.abs(cur.location.startLine - location.startLine) < SAME_SCREEN_LINE_THRESHOLD
+        ) {
+          const nextEntries = prev.entries.slice();
+          nextEntries[prev.index] = { location, macroEval };
+          return { entries: nextEntries, index: prev.index, focusSeq: nextSeq };
+        }
+        if (
+          prev.index > 0 &&
+          prev.entries[prev.index - 1].location.relPath === location.relPath &&
+          Math.abs(prev.entries[prev.index - 1].location.startLine - location.startLine) <
+            SAME_SCREEN_LINE_THRESHOLD
+        ) {
+          const nextEntries = prev.entries.slice();
+          nextEntries[prev.index - 1] = { location, macroEval };
+          return { entries: nextEntries, index: prev.index - 1, focusSeq: nextSeq };
+        }
+        const base = prev.index >= 0 ? prev.entries.slice(0, prev.index + 1) : [];
+        const nextEntries = [...base, { location, macroEval }].slice(-16);
+        return { entries: nextEntries, index: nextEntries.length - 1, focusSeq: nextSeq };
+      });
+    },
+    [viewMode, engineStatus?.mode, refreshEngineStatus, setRightPanelTab, setRightSidebarOpen, setViewMode]
+  );
+
+  const extractContextReferenceQuery = useCallback(
+    (location: SymbolLocation): ReferenceQuery | null => {
+      if (location.kind === "region" || location.kind === "lines" || location.kind === "header") return null;
+      const rawName = location.name.includes(".")
+        ? location.name.split(".").pop()?.trim() || ""
+        : location.name.trim();
+      const id = identifierAt(rawName, 0);
+      if (!id || id.symbol !== rawName) return null;
+
+      const relPath = location.relPath;
+      const isRealCodeFile =
+        Boolean(relPath) &&
+        relPath.includes(".") &&
+        !markdownPath.test(relPath) &&
+        relPath !== "当前代码块" &&
+        relPath !== "宏定义" &&
+        relPath !== "workspace / IDE -D" &&
+        relPath !== "编译参数 (-D)";
+
+      let origin: ReferenceQuery["origin"];
+      if (isRealCodeFile) {
+        const symRe = new RegExp(`\\b${rawName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+        const candidates = location.contextLines.filter(
+          (ln) => ln.lineNo >= location.startLine && ln.lineNo <= location.endLine
+        );
+        for (const ln of candidates) {
+          const m = symRe.exec(ln.text);
+          if (m) {
+            origin = { path: relPath, line: ln.lineNo, col: m.index + 1 };
+            break;
+          }
+        }
+        if (!origin) {
+          const startEntry = location.contextLines.find((ln) => ln.lineNo === location.startLine);
+          const m = startEntry ? symRe.exec(startEntry.text) : null;
+          if (startEntry && m) {
+            origin = { path: relPath, line: startEntry.lineNo, col: m.index + 1 };
+          }
+        }
+      }
+
+      return { symbol: rawName, origin };
+    },
+    []
+  );
+
+  const runReferenceQuery = useCallback(
+    async (query: ReferenceQuery, runOpts: { activateTab: boolean }) => {
+      if (viewMode === "write") return;
+      const request = ++referenceRequest.current;
+      const { symbol } = query;
+      if (runOpts.activateTab) {
+        if (viewMode === "proofread") onChangeViewMode("read");
+        setRightPanelTab("references");
+        setRightSidebarOpen(true);
+      }
+      setReferences({ symbol, hits: [], status: "查找中…" });
+      const open = new Map(tabsRef.current.map((tab) => [tab.relPath, tab.content]));
+      const [code, docs] = await Promise.all([
+        bridge.findCodeReferences(query).catch(() => null),
+        documentReferences(symbol, treeRef.current, open, (path) => bridge.readMarkdownFile(path)),
+      ]);
+      if (request !== referenceRequest.current) return;
+      // Edited buffers replace stale disk coordinates, never append duplicate hits.
+      const dirty = new Map(tabsRef.current.filter(tab => tab.dirty && isCLikeLang(fileLanguage(tab.relPath)))
+        .map(tab => [tab.relPath, tab.content]));
+      const hits = [
+        ...(code ?? []).filter(hit => !dirty.has(hit.relPath)),
+        ...[...dirty].flatMap(([path, text]) => scanReferences(path, text, symbol)),
+        ...docs,
+      ].sort(
+        (a, b) => a.relPath.localeCompare(b.relPath) || a.line - b.line || a.col - b.col
+      );
+      setReferences({ symbol, hits, status: !code ? "工程查询失败" : undefined });
+    },
+    [viewMode, onChangeViewMode, setRightPanelTab, setRightSidebarOpen, tabsRef, treeRef]
+  );
+
+  const findReferences: FindReferences = useCallback(
+    (query) => {
+      void runReferenceQuery(query, { activateTab: true });
+    },
+    [runReferenceQuery]
+  );
+
+  // Auto-appear & auto-sync the `引用` tab whenever `源码上下文` jumps to a C symbol
+  useEffect(() => {
+    if (viewMode === "write" || !currentCtxEntry) return;
+    const query = extractContextReferenceQuery(currentCtxEntry.location);
+    if (!query) {
+      if (referencesRef.current && rightPanelTab !== "references") {
+        setReferences(null);
+      }
+      return;
+    }
+    if (
+      referencesRef.current?.symbol === query.symbol &&
+      referencesRef.current.status !== "工程查询失败"
+    ) {
+      return;
+    }
+    void runReferenceQuery(query, { activateTab: false });
+  }, [currentCtxEntry, viewMode, rightPanelTab, extractContextReferenceQuery, runReferenceQuery]);
+
+  const openReference = useCallback(
+    async (hit: ReferenceHit) => {
+      if (!referencesRef.current || viewMode === "write") return;
+      const activeSymbol = referencesRef.current.symbol;
+      const request = ++openReferenceRequest.current;
+      const { relPath, line, text } = hit;
+      try {
+        const source =
+          tabsRef.current.find((tab) => tab.relPath === relPath)?.content ??
+          (await bridge.readMarkdownFile(relPath));
+        if (request !== openReferenceRequest.current) return;
+        const lines = source.split(/\r?\n/);
+        if (lines[line - 1] !== text) {
+          pushToast("引用位置已变化", { tone: "info" });
+          return;
+        }
+        handleOpenSymbolContext(
+          {
+            name: activeSymbol,
+            kind: "reference",
+            filePath: relPath,
+            relPath,
+            startLine: line,
+            endLine: line,
+            signature: text.trim(),
+            sourceEngine: hit.semantic ? "clangd" : "tree-sitter",
+            contextLines: lines.map((lineText, i) => ({
+              text: lineText,
+              lineNo: i + 1,
+              highlight: i + 1 === line,
+            })),
+          },
+          null
+        );
+      } catch {
+        pushToast("无法读取引用文件", { tone: "warning" });
+      }
+    },
+    [viewMode, tabsRef, handleOpenSymbolContext, pushToast]
+  );
+
+  const handleTrackSymbol = useCallback(
+    async (
+      symbolName: string,
+      contextCode?: string,
+      origin?: { anchorSrc?: string; line?: number; col?: number }
+    ) => {
+      const activeCode =
+        contextCode !== undefined ? contextCode : selection.kind === "code" ? selection.code : "";
+      const activeLang = selection.kind === "code" ? selection.language : "c";
+      const res = await bridge.lookupCodeSymbol({
+        symbolName,
+        code: activeCode,
+        language: activeLang,
+        line: origin?.line,
+        col: origin?.col,
+        anchorSrc: origin?.anchorSrc ?? null,
+        anchorStartLine: origin?.anchorSrc ? 1 : null,
+        allowClangd: viewMode !== "write",
+      });
+      if (viewMode !== "write" && engineStatus?.mode !== "clangd") {
+        void refreshEngineStatus();
+      }
+      if (res.definition) {
+        handleOpenSymbolContext(res.definition, res.macroEval);
+      } else if (res.macroEval) {
+        const isCliMacro =
+          res.macroEval.sourceFile === "workspace / IDE -D" || res.macroEval.sourceLine == null;
+        const displayRel =
+          res.macroEval.sourceFile === "workspace / IDE -D"
+            ? "编译参数 (-D)"
+            : res.macroEval.sourceFile || "宏定义";
+        const lineNo = isCliMacro ? 0 : (res.macroEval.sourceLine ?? 1);
+        handleOpenSymbolContext(
+          {
+            name: res.macroEval.name,
+            kind: "macro",
+            filePath: res.macroEval.sourceFile || "workspace",
+            relPath: displayRel,
+            startLine: lineNo,
+            endLine: lineNo,
+            signature: `#define ${res.macroEval.name} ${res.macroEval.rawBody}`,
+            contextLines: [
+              {
+                lineNo,
+                text: `#define ${res.macroEval.name} ${res.macroEval.rawBody}`,
+                highlight: true,
+              },
+            ],
+            sourceEngine: "tree-sitter",
+          },
+          res.macroEval
+        );
+      }
+    },
+    [selection, viewMode, engineStatus?.mode, refreshEngineStatus, handleOpenSymbolContext]
+  );
+
+  const handleTrackSymbolStable = useCallback(
+    (
+      sym: string,
+      contextCode?: string,
+      origin?: { anchorSrc?: string; line?: number; col?: number }
+    ) => {
+      void handleTrackSymbol(sym, contextCode, origin);
+    },
+    [handleTrackSymbol]
+  );
+
+  const handleSelectPaletteSymbol = useCallback(
+    (sym: SymbolSummary) => {
+      void handleTrackSymbol(sym.name);
+    },
+    [handleTrackSymbol]
+  );
+
+  const handleContextBack = useCallback(() => {
+    setStructSourcePref("context");
+    setContextHistory((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev));
+  }, []);
+
+  const handleContextForward = useCallback(() => {
+    setStructSourcePref("context");
+    setContextHistory((prev) =>
+      prev.index >= 0 && prev.index < prev.entries.length - 1
+        ? { ...prev, index: prev.index + 1 }
+        : prev
+    );
+  }, []);
+
+  const handleContextJumpIndex = useCallback((targetIdx: number) => {
+    setStructSourcePref("context");
+    setContextHistory((prev) =>
+      targetIdx >= 0 && targetIdx < prev.entries.length ? { ...prev, index: targetIdx } : prev
+    );
+  }, []);
+
+  const handleClearContext = useCallback(() => {
+    setContextHistory((prev) => {
+      const cur = prev.index >= 0 ? prev.entries[prev.index] : null;
+      if (!cur) return { entries: [], index: -1, focusSeq: prev.focusSeq };
+      return { entries: [cur], index: 0, focusSeq: prev.focusSeq };
+    });
+  }, []);
+
+  const handleSelectInspector = useCallback(
+    (next: InspectorSelection) => {
+      setSelection((prev) => {
+        if (prev.kind === "none" && next.kind === "none") return prev;
+        if (
+          prev.kind === "code" &&
+          next.kind === "code" &&
+          prev.pos === next.pos &&
+          prev.sourceAnchor === next.sourceAnchor
+        ) {
+          return prev;
+        }
+        if (
+          next.kind === "code" &&
+          ["c", "cpp", "c++", "h", "hpp"].includes(next.language.toLowerCase()) &&
+          next.code.includes("struct")
+        ) {
+          setStructSourcePref("selection");
+        }
+        if (prev.kind === "diagram" && next.kind === "diagram" && prev.pos === next.pos) {
+          return prev;
+        }
+        return next;
+      });
+    },
+    [setSelection]
+  );
+
+  const handleOpenStructLayout = useCallback(
+    (sel: InspectorSelection) => {
+      setStructSourcePref("selection");
+      handleSelectInspector(sel);
+      setRightPanelTab("struct");
+      setRightSidebarOpen(true);
+      if (viewMode === "write") setViewMode("read");
+    },
+    [handleSelectInspector, viewMode, setRightPanelTab, setRightSidebarOpen, setViewMode]
+  );
+
+  const resetForWorkspaceSwitch = useCallback(() => {
+    referenceRequest.current++;
+    setReferences(null);
+    setContextHistory({ entries: [], index: -1 });
+  }, []);
+
+  return {
+    references,
+    contextHistory,
+    structLayouts,
+    structSourceLabel,
+    structSourcePref,
+    ctxFocusTarget,
+    activeAbi,
+    setActiveAbi,
+    handleSelectInspector,
+    handleOpenSymbolContext,
+    findReferences,
+    openReference,
+    handleTrackSymbolStable,
+    handleSelectPaletteSymbol,
+    handleContextBack,
+    handleContextForward,
+    handleContextJumpIndex,
+    handleClearContext,
+    handleOpenStructLayout,
+    resetForWorkspaceSwitch,
+  };
+}

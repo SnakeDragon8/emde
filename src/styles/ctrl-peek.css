@@ -1,0 +1,193 @@
+/* Unified Ctrl+Hover Micro-Dot Pure-Code Inspector Card */
+.emde-ctrl-peek {
+  position: fixed;
+  z-index: 44;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: max-content;
+  min-width: 140px;
+  max-width: min(680px, calc(100vw - 24px));
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(16px) saturate(1.28);
+  box-shadow: var(--emde-shadow-popover);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: 13px;
+  line-height: 1.4;
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease) both;
+}
+
+.emde-ctrl-peek-eyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  line-height: 1.25;
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctrl-peek-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-ctrl-peek-scope-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-ctrl-peek-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--emde-fg-muted);
+}
+
+.emde-ctrl-peek-dot.kind-local { background: var(--ts-variable); }
+.emde-ctrl-peek-dot.kind-param { background: var(--ts-parameter); }
+.emde-ctrl-peek-dot.kind-global { background: var(--ts-global); }
+.emde-ctrl-peek-dot.kind-field { background: var(--ts-property); }
+.emde-ctrl-peek-dot.kind-struct { background: var(--ts-type); }
+.emde-ctrl-peek-dot.kind-fn { background: var(--ts-function); }
+.emde-ctrl-peek-dot.kind-macro { background: var(--ts-preproc); }
+.emde-ctrl-peek-dot.kind-enum { background: var(--ts-preproc); }
+.emde-ctrl-peek-dot.kind-typedef { background: var(--emde-green); }
+.emde-ctrl-peek-dot.kind-number { background: var(--ts-number); }
+.emde-ctrl-peek-dot.kind-header { background: var(--ts-string); }
+
+.emde-ctrl-peek-meta {
+  flex-shrink: 0;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.emde-ctrl-peek-meta.tone-muted {
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctrl-peek-meta.tone-accent {
+  color: var(--emde-blue);
+}
+
+.emde-ctrl-peek-meta.tone-warn {
+  color: var(--emde-amber);
+}
+
+.emde-ctrl-peek-hero {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.emde-ctrl-peek-sig {
+  font-family: var(--emde-font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--emde-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.emde-peek-ptr {
+  color: var(--emde-blue);
+  font-weight: 500;
+}
+
+.emde-ctrl-peek .emde-peek-volatile {
+  color: var(--emde-amber);
+}
+
+.emde-ctrl-peek-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--emde-border);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctrl-peek-sub-arrow {
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.emde-ctrl-peek-sub-code {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--emde-fg-secondary);
+}
+
+.emde-ctrl-peek-doc {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--ts-comment);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.emde-ctrl-peek-doc-inline {
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--ts-comment);
+}
+
+.emde-ctrl-peek-radices {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 2px;
+}
+
+.emde-ctrl-peek-radices.has-top-divider {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--emde-border);
+}
+
+.emde-ctrl-peek-radix-row {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+.emde-ctrl-peek-radix-row.kind-bin {
+  align-items: start;
+}
+
+.emde-ctrl-peek-radix-row.kind-bin .emde-nh-key {
+  margin-top: 1px;
+}
+
+.emde-ctrl-peek-radix-row .emde-nh-val {
+  font-size: 12.5px;
+}
+
+.emde-ctrl-peek-radix-row .emde-nh-val.kind-bin {
+  line-height: 1.45;
+}

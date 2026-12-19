@@ -1,0 +1,1339 @@
+use super::ast_scope::is_builtin_c_type;
+use super::{extract_declarator_ident, node_text, SymbolLocation, SymbolPeekInfo};
+use crate::cache::{scan_project_files, CachedFile};
+use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
+use crate::macros::{MacroDef, MacroEvalResult};
+use crate::{with_parser, SupportedLang};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use tree_sitter::Node;
+
+fn collapse_spaces(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_decl_initializer(sig: &str) -> String {
+    let mut s = sig.trim();
+    if let Some(idx) = s.find("//") {
+        s = &s[..idx];
+    }
+    if let Some(idx) = s.find("/*") {
+        s = &s[..idx];
+    }
+    if let Some(idx) = s.find('=') {
+        s = &s[..idx];
+    }
+    collapse_spaces(s.trim().trim_end_matches(';').trim_end_matches(',').trim())
+}
+
+/// Extract the exact matching parameter declaration when `sig` is a full function header
+/// (e.g. `void FOC_StepCurrentLoop(MotorState_t *motor, const FocMotorConfig_t *cfg) {`).
+fn extract_param_decl(sig: &str, param_name: &str) -> Option<String> {
+    let open = sig.find('(')?;
+    let close = sig.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let inside = &sig[open + 1..close];
+    for part in inside.split(',') {
+        let cleaned = collapse_spaces(part.trim());
+        let has_word = cleaned
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == param_name);
+        if has_word {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+pub(super) struct ParsedClangdHover {
+    pub(super) kind: String,
+    pub(super) signature: String,
+    pub(super) owner: Option<String>,
+    pub(super) aka_type: Option<String>,
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
+fn short_filename(rel_path: &str) -> Option<String> {
+    let t = rel_path.trim();
+    if t.is_empty()
+        || t == "当前代码块"
+        || t == "<current-snippet>"
+        || t == "宏定义"
+        || t == "workspace / IDE -D"
+    {
+        return None;
+    }
+    let norm = t.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or(&norm).trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+fn strip_comments_only(sig: &str) -> String {
+    let mut s = sig.trim();
+    if let Some(idx) = s.find("//") {
+        s = &s[..idx];
+    }
+    if let Some(idx) = s.find("/*") {
+        s = &s[..idx];
+    }
+    collapse_spaces(s.trim().trim_end_matches(';').trim_end_matches(',').trim())
+}
+
+/// Format a C declaration while preserving its full initializer (`= ...`),
+/// only clamping absurdly large multi-line table initializers (> 240 chars).
+fn format_decl_preserving_init(raw: &str) -> String {
+    let cleaned = strip_comments_only(raw);
+    if let Some((lhs, rhs)) = cleaned.split_once('=') {
+        let lhs_t = lhs.trim();
+        let rhs_t = rhs.trim();
+        if rhs_t.is_empty() {
+            lhs_t.to_string()
+        } else {
+            let rhs_full = truncate_chars(rhs_t, 240);
+            format!("{lhs_t} = {rhs_full}")
+        }
+    } else {
+        cleaned
+    }
+}
+
+pub(super) fn is_section_banner_comment(s: &str) -> bool {
+    // Reject decorative section dividers such as `/* === 磁编码器与 CAN1 通信 === */` or `// --- Config ---`
+    s.contains("===")
+        || s.contains("---")
+        || s.contains("***")
+        || s.contains("###")
+        || s.contains("~~~")
+        || s.contains("___")
+        || s.contains("───")
+        || s.contains("━━━")
+        || s.contains("═══")
+}
+
+pub(super) fn clean_comment_line(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in ["///<", "//!<", "///", "//!", "//", "/**<", "/*!<", "/**", "/*!", "/*"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix("*/") {
+        s = rest.trim();
+    }
+    s = s.trim_start_matches('*').trim();
+    for tag in ["@brief", "\\brief", "@details", "\\details"] {
+        if let Some(rest) = s.strip_prefix(tag) {
+            s = rest.trim();
+        }
+    }
+    if s.is_empty()
+        || s.starts_with('@')
+        || s.starts_with('\\')
+        || s.starts_with("In ")
+        || is_section_banner_comment(s)
+        || s.chars().all(|c| matches!(c, '=' | '-' | '*' | '/' | '#' | '_' | ' '))
+    {
+        return None;
+    }
+    let collapsed = collapse_spaces(s);
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&collapsed, 240))
+    }
+}
+
+/// Extract a concise single-line doc/unit comment directly on or immediately above `decl_line_1based`.
+pub(super) fn extract_decl_doc_comment(source: &str, decl_line_1based: usize) -> Option<String> {
+    if decl_line_1based == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let idx = decl_line_1based - 1;
+    if idx >= lines.len() {
+        return None;
+    }
+
+    // 1. Trailing inline comment on the declaration line itself (e.g. `uint16_t vbus_mv; /* 母线电压 (mV) */`)
+    let cur_line = lines[idx];
+    let bytes = cur_line.as_bytes();
+    let mut in_str: Option<u8> = None;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+            if let Some(doc) = clean_comment_line(&cur_line[i..]) {
+                return Some(doc);
+            }
+            break;
+        }
+        i += 1;
+    }
+
+    // 2. Immediately preceding comment line / block comment ending on `decl_line_1based - 1`
+    if idx == 0 {
+        return None;
+    }
+    let prev = lines[idx - 1].trim();
+    // If this line starts a tightly-packed `#define` cluster (next line is also `#define`),
+    // a plain `/* ... */` or `// ...` comment above it is a group heading for all macros, NOT just the first one.
+    let is_macro_cluster_head = cur_line.trim_start().starts_with("#define")
+        && lines
+            .get(idx + 1)
+            .is_some_and(|next| next.trim_start().starts_with("#define"));
+    let is_explicit_doc_comment = prev.starts_with("///")
+        || prev.starts_with("//!")
+        || prev.starts_with("/**")
+        || prev.starts_with("/*!");
+    if is_macro_cluster_head && !is_explicit_doc_comment {
+        return None;
+    }
+    if prev.starts_with("//") {
+        // Walk up contiguous `//` lines to grab the first meaningful line (often `@brief` or summary)
+        let mut start = idx - 1;
+        while start > 0 && lines[start - 1].trim().starts_with("//") && (idx - start) < 6 {
+            start -= 1;
+        }
+        for line in &lines[start..idx] {
+            if let Some(doc) = clean_comment_line(line) {
+                return Some(doc);
+            }
+        }
+    } else if prev.ends_with("*/") {
+        if prev.starts_with("/*") {
+            return clean_comment_line(prev);
+        }
+        let mut start = idx - 1;
+        while start > 0 && !lines[start].contains("/*") && (idx - start) < 8 {
+            start -= 1;
+        }
+        for line in &lines[start..idx] {
+            if let Some(doc) = clean_comment_line(line) {
+                return Some(doc);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+struct VarDeclAstDetails {
+    enclosing_fn: Option<String>,
+    is_param: bool,
+    is_global: bool,
+    is_static_or_extern: bool,
+    has_initializer: bool,
+    full_decl: Option<String>,
+    decl_line: Option<usize>,
+}
+
+fn extract_fn_name_from_def(fn_node: Node, source: &[u8]) -> Option<String> {
+    let decl = fn_node.child_by_field_name("declarator")?;
+    extract_declarator_ident(decl, source).map(|s| s.to_string())
+}
+
+fn decl_has_storage_class(decl_node: Node, source: &[u8]) -> bool {
+    let mut cur = decl_node.walk();
+    for ch in decl_node.children(&mut cur) {
+        if ch.kind() == "storage_class_specifier" {
+            let txt = node_text(ch, source).trim();
+            if matches!(txt, "static" | "extern") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn decl_has_initializer_for(decl_node: Node, source: &[u8], target_name: &str) -> bool {
+    let mut cur = decl_node.walk();
+    for ch in decl_node.children(&mut cur) {
+        if ch.kind() == "init_declarator" && extract_declarator_ident(ch, source) == Some(target_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect exact AST declaration metadata at `decl_line_1based` (enclosing function, global/local/param,
+/// initializer presence & full declaration text with initializer preserved).
+fn inspect_var_decl_ast(source: &str, symbol_name: &str, decl_line_1based: usize) -> VarDeclAstDetails {
+    let mut out = VarDeclAstDetails::default();
+    if decl_line_1based == 0 {
+        return out;
+    }
+    let Some(tree) = with_parser(SupportedLang::C, |parser| parser.parse(source, None)).flatten() else {
+        return out;
+    };
+    let bytes = source.as_bytes();
+    let target_row = decl_line_1based - 1;
+    let line_text = source.lines().nth(target_row).unwrap_or("");
+    let col_idx = line_text.find(symbol_name).unwrap_or(0);
+    let pt = tree_sitter::Point { row: target_row, column: col_idx };
+    let Some(mut cur) = tree.root_node().descendant_for_point_range(pt, pt) else {
+        return out;
+    };
+
+    loop {
+        match cur.kind() {
+            "parameter_declaration" => {
+                out.is_param = true;
+                out.decl_line = Some(cur.start_position().row + 1);
+                out.full_decl = Some(strip_decl_initializer(node_text(cur, bytes)));
+                let mut anc = cur.parent();
+                while let Some(a) = anc {
+                    if a.kind() == "function_definition" {
+                        out.enclosing_fn = extract_fn_name_from_def(a, bytes);
+                        break;
+                    }
+                    anc = a.parent();
+                }
+                return out;
+            }
+            "declaration" => {
+                let is_top = cur.parent().map_or(false, |p| {
+                    matches!(p.kind(), "translation_unit" | "preproc_if" | "preproc_ifdef" | "preproc_else")
+                });
+                out.is_global = is_top;
+                out.is_static_or_extern = decl_has_storage_class(cur, bytes);
+                out.has_initializer = decl_has_initializer_for(cur, bytes, symbol_name);
+                out.decl_line = Some(cur.start_position().row + 1);
+                out.full_decl = Some(format_decl_preserving_init(node_text(cur, bytes)));
+                if !is_top {
+                    let mut anc = cur.parent();
+                    while let Some(a) = anc {
+                        if a.kind() == "function_definition" {
+                            out.enclosing_fn = extract_fn_name_from_def(a, bytes);
+                            break;
+                        }
+                        anc = a.parent();
+                    }
+                }
+                return out;
+            }
+            _ => {}
+        }
+        let Some(p) = cur.parent() else { break };
+        cur = p;
+    }
+    out
+}
+
+fn extract_enclosing_enum_name(source: &str, decl_line_1based: usize) -> Option<String> {
+    if decl_line_1based == 0 {
+        return None;
+    }
+    let tree = with_parser(SupportedLang::C, |parser| parser.parse(source, None)).flatten()?;
+    let bytes = source.as_bytes();
+    let pt = tree_sitter::Point {
+        row: decl_line_1based - 1,
+        column: source
+            .lines()
+            .nth(decl_line_1based - 1)
+            .map(|l| l.len() - l.trim_start().len())
+            .unwrap_or(0),
+    };
+    let mut cur = tree.root_node().descendant_for_point_range(pt, pt)?;
+    loop {
+        if cur.kind() == "enum_specifier" {
+            if let Some(p) = cur.parent() {
+                if p.kind() == "type_definition" {
+                    if let Some(d) = p.child_by_field_name("declarator") {
+                        if let Some(id) = extract_declarator_ident(d, bytes) {
+                            return Some(id.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(n) = cur.child_by_field_name("name") {
+                let txt = node_text(n, bytes).trim();
+                if !txt.is_empty() {
+                    return Some(txt.to_string());
+                }
+            }
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn is_obvious_fixed_scalar(
+    type_name: &str,
+    is_pointer: bool,
+    array_len: Option<usize>,
+    bit_width: Option<usize>,
+) -> bool {
+    if is_pointer || array_len.is_some() || bit_width.is_some() {
+        return false;
+    }
+    let cleaned = type_name
+        .replace("const", "")
+        .replace("volatile", "")
+        .replace("__IO", "")
+        .replace("__I", "")
+        .replace("__O", "");
+    let norm = collapse_spaces(&cleaned);
+    matches!(
+        norm.as_str(),
+        "bool"
+            | "_Bool"
+            | "char"
+            | "signed char"
+            | "unsigned char"
+            | "int8_t"
+            | "uint8_t"
+            | "u8"
+            | "i8"
+            | "short"
+            | "unsigned short"
+            | "int16_t"
+            | "uint16_t"
+            | "u16"
+            | "i16"
+            | "int"
+            | "unsigned"
+            | "unsigned int"
+            | "int32_t"
+            | "uint32_t"
+            | "u32"
+            | "i32"
+            | "float"
+            | "int64_t"
+            | "uint64_t"
+            | "u64"
+            | "i64"
+            | "double"
+    )
+}
+
+fn abi_non_default_tag(abi: &AbiSpec) -> Option<String> {
+    if let Some(p) = abi.pack {
+        Some(format!("pack({p})"))
+    } else if abi.pointer_bits >= 64 {
+        Some("64b".to_string())
+    } else {
+        None
+    }
+}
+
+fn format_hex_compact(val: i64) -> String {
+    if val >= 0 {
+        let u = val as u64;
+        if u <= 0xFF {
+            format!("0x{u:02X}")
+        } else {
+            format!("0x{u:X}")
+        }
+    } else {
+        format!("-0x{:X}", val.unsigned_abs())
+    }
+}
+
+fn strip_c_int_suffix(s: &str) -> &str {
+    s.trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'))
+}
+
+/// Embedded-first bitmask / numeric meta formatter:
+/// - Single-bit shift/hex masks (`(1U << 13)`, `0x2000U`) -> `bit[13] · 0x2000`
+/// - Contiguous multi-bit masks (`0x3FFFU`, `0x3U << 6`) -> `bits[13:0] · 0x3FFF` / `bits[7:6] · 0xC0`
+/// - Pure decimal literals (`24000U`) -> `0x5DC0` only (omitted for small `< 16` literals — zero repetition!)
+/// - Expression macros (`(24U * 1000U)`) -> `24000 · 0x5DC0`
+/// - Enum constants -> `= 1` / `= 2` (or bitmask / `= 24000 · 0x5DC0` for larger/mask enums)
+fn format_macro_or_enum_meta(
+    raw_body: &str,
+    expanded: &str,
+    numeric_value: Option<i64>,
+    is_enum: bool,
+) -> Option<String> {
+    let Some(val) = numeric_value else {
+        if !expanded.is_empty() && expanded != raw_body {
+            return Some(truncate_chars(expanded, 160));
+        }
+        return None;
+    };
+
+    let hex = format_hex_compact(val);
+    let looks_bitmask_expr = raw_body.contains("<<")
+        || expanded.contains("<<")
+        || raw_body.contains("0x")
+        || raw_body.contains("0X")
+        || raw_body.contains("0b")
+        || raw_body.contains("0B")
+        || raw_body.contains('|');
+
+    if val > 0 && looks_bitmask_expr {
+        let u = val as u64;
+        let lo = u.trailing_zeros();
+        let shifted = u >> lo;
+        if shifted == 1 {
+            return Some(if is_enum {
+                format!("bit[{lo}] · {hex}")
+            } else {
+                format!("bit[{lo}] · {hex}")
+            });
+        }
+        if (shifted & (shifted + 1)) == 0 {
+            let hi = 63 - u.leading_zeros();
+            if hi > lo {
+                return Some(format!("bits[{hi}:{lo}] · {hex}"));
+            }
+        }
+        return Some(format!("{hex} · {val}"));
+    }
+
+    if is_enum {
+        if val.unsigned_abs() >= 16 {
+            return Some(format!("= {val} · {hex}"));
+        }
+        return Some(format!("= {val}"));
+    }
+
+    // Pure numeric literal macro (e.g. `#define VBUS_LIMIT_MV 24000U` or `#define POLE_PAIRS 7U`)
+    let stripped_body = strip_c_int_suffix(raw_body);
+    if stripped_body == val.to_string() {
+        if val.unsigned_abs() >= 16 {
+            return Some(hex);
+        }
+        return None;
+    }
+
+    if val.unsigned_abs() >= 16 {
+        Some(format!("{val} · {hex}"))
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn extract_hidden_pointer_typedefs(src: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if !src.contains("typedef") {
+        return map;
+    }
+    for line in src.lines() {
+        let t = line.trim();
+        if t.starts_with("typedef ") && t.contains('*') {
+            let body = t
+                .strip_prefix("typedef ")
+                .unwrap_or(t)
+                .trim()
+                .trim_end_matches(';');
+            if let Some(alias) = body
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .find(|s| !s.is_empty())
+            {
+                if let Some(pos) = body.rfind(alias) {
+                    let underlying = collapse_spaces(body[..pos].trim());
+                    if underlying.contains('*') {
+                        map.entry(alias.to_string()).or_insert(underlying);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn cached_hidden_typedefs(file: &CachedFile) -> &Arc<HashMap<String, String>> {
+    file.hidden_typedefs
+        .get_or_init(|| Arc::new(extract_hidden_pointer_typedefs(&file.content)))
+}
+
+/// Extract an underlying pointer / function-pointer type hidden behind a typedef (e.g. `MotorHandle_t` -> `MotorState_t *`).
+fn resolve_hidden_typedef_sub_type(
+    clangd_aka: Option<&str>,
+    signature: &str,
+    symbol_name: &str,
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    current_code: Option<&str>,
+) -> Option<String> {
+    // If the signature itself already visibly contains `*`, pointer indirection is NOT hidden!
+    if signature.contains('*') {
+        return None;
+    }
+    if let Some(aka) = clangd_aka {
+        let clean = collapse_spaces(aka.trim());
+        if clean.contains('*') {
+            return Some(clean);
+        }
+    }
+    // Tree-sitter fallback: check if custom type is `typedef ... *CustomType_t;`
+    let ty = extract_custom_type_from_decl(signature, symbol_name)?;
+    if let Some(code) = current_code {
+        if code.contains("typedef") && code.contains(&ty) {
+            if let Some(hit) = extract_hidden_pointer_typedefs(code).remove(&ty) {
+                return Some(hit);
+            }
+        }
+    }
+    let search_root = project_root.unwrap_or(workspace_root);
+    let scanned = scan_project_files(search_root, 120);
+    for cf in scanned.files.iter() {
+        if !cf.has_typedef {
+            continue;
+        }
+        if cf.hidden_typedefs.get().is_none() && !cf.content.contains(&ty) {
+            continue;
+        }
+        if let Some(hit) = cached_hidden_typedefs(cf).get(&ty) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+/// Parse clangd's native LSP `textDocument/hover` markdown payload directly (standard VS Code / Zed
+/// format: `### param \`motor\`` + `Type: ...` + fenced code block `// In FOC_StepCurrentLoop\nMotorState_t *motor`).
+/// Note: NEVER scrape prose/doc_comment from clangd's generated markdown (which injects boilerplate like
+/// `Parameters:`, `- \`MotorState_t * motor\``, `Passed as motor`, etc.); real comments ONLY come from
+/// the actual source file via `extract_decl_doc_comment`.
+pub(super) fn parse_clangd_hover(hover_text: &str) -> Option<ParsedClangdHover> {
+    let mut header_kind: Option<String> = None;
+    let mut owner: Option<String> = None;
+    let mut aka_type: Option<String> = None;
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for raw in hover_text.lines() {
+        let t = raw.trim();
+        if t.starts_with("### ") && header_kind.is_none() {
+            let first_word = t.trim_start_matches("### ").split_whitespace().next().unwrap_or("");
+            header_kind = Some(
+                match first_word {
+                    "param" | "parameter" => "param",
+                    "variable" | "local" | "global-variable" => "variable",
+                    "field" | "member" => "field",
+                    "function" | "method" => "fn",
+                    "macro" => "macro",
+                    "enum-constant" | "enumerator" => "enum",
+                    "struct" | "class" => "struct",
+                    "union" => "union",
+                    "enum" => "enum",
+                    "type-alias" | "typedef" => "typedef",
+                    _ => first_word,
+                }
+                .to_string(),
+            );
+            continue;
+        }
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            if let Some(rest) = t.strip_prefix("// In ") {
+                let o = rest.trim();
+                if !o.is_empty() && !o.starts_with('(') {
+                    owner = Some(o.to_string());
+                }
+            } else if !t.is_empty() && !t.starts_with("//") {
+                let cleaned = t
+                    .strip_prefix("public:")
+                    .or_else(|| t.strip_prefix("private:"))
+                    .or_else(|| t.strip_prefix("protected:"))
+                    .unwrap_or(t)
+                    .trim();
+                if !cleaned.is_empty() {
+                    code_lines.push(cleaned.to_string());
+                }
+            }
+        } else if t.starts_with("Type:") {
+            if let Some(aka_pos) = t.find("(aka `") {
+                let rest = &t[aka_pos + 6..];
+                if let Some(end) = rest.find('`') {
+                    let aka = rest[..end].trim();
+                    if !aka.is_empty() {
+                        aka_type = Some(aka.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_kind = header_kind?;
+    let kind = if raw_kind == "variable" {
+        if owner.is_some() {
+            "local".to_string()
+        } else {
+            "global".to_string()
+        }
+    } else {
+        raw_kind
+    };
+
+    let joined = collapse_spaces(&code_lines.join(" "));
+    let sig = if kind == "fn" {
+        collapse_spaces(joined.trim_end_matches('{').trim())
+    } else if kind == "local" || kind == "global" {
+        format_decl_preserving_init(&joined)
+    } else {
+        strip_decl_initializer(&joined)
+    };
+    if sig.is_empty() {
+        return None;
+    }
+    Some(ParsedClangdHover {
+        kind,
+        signature: sig,
+        owner,
+        aka_type,
+    })
+}
+
+fn extract_custom_type_from_decl(decl: &str, var_name: &str) -> Option<String> {
+    let before = decl.rsplit_once(var_name).map(|(l, _)| l).unwrap_or(decl);
+    for tok in before.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if tok.is_empty() {
+            continue;
+        }
+        if matches!(
+            tok,
+            "const" | "volatile" | "static" | "extern" | "register" | "struct" | "union" | "enum" | "unsigned" | "signed" | "__IO" | "__I" | "__O"
+        ) || is_builtin_c_type(tok)
+        {
+            continue;
+        }
+        return Some(tok.to_string());
+    }
+    None
+}
+
+fn format_struct_meta(st: &StructLayout, abi: &AbiSpec) -> String {
+    let mut parts: Vec<String> = vec![format!("{} B", st.total_size)];
+    if st.padding_bytes > 0 {
+        parts.push(format!("{} B pad", st.padding_bytes));
+    } else if st.packed_detected && abi.pack.is_none() {
+        parts.push("packed".to_string());
+    }
+    if let Some(abi_tag) = abi_non_default_tag(abi) {
+        parts.push(abi_tag);
+    }
+    parts.join(" · ")
+}
+
+fn format_field_meta(f: &crate::layout::StructFieldLayout, abi: &AbiSpec) -> String {
+    let mut head = format!("+0x{:02X}", f.offset);
+    if let (Some(bw), Some(bo)) = (f.bit_width, f.bit_offset) {
+        if bw <= 1 {
+            head.push_str(&format!(" [{bo}]"));
+        } else {
+            head.push_str(&format!(" [{}:{}]", bo + bw - 1, bo));
+        }
+    }
+    let mut parts: Vec<String> = vec![head];
+    let is_ptr = f.type_name.contains('*');
+    if f.bit_width.is_none()
+        && !is_obvious_fixed_scalar(&f.type_name, is_ptr, f.array_len, f.bit_width)
+    {
+        parts.push(format!("{} B", f.size));
+    }
+    if let Some(abi_tag) = abi_non_default_tag(abi) {
+        parts.push(abi_tag);
+    }
+    parts.join(" · ")
+}
+
+fn find_struct_layout_in_project(
+    struct_name: &str,
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    abi: &AbiSpec,
+    defines: &HashMap<String, MacroDef>,
+    extra_code: Option<&str>,
+) -> Option<StructLayout> {
+    if let Some(code) = extra_code {
+        if code.contains(struct_name) && code.contains("struct") {
+            if let Some(hit) = compute_struct_layouts(code, abi, defines)
+                .into_iter()
+                .find(|s| s.name == struct_name)
+            {
+                return Some(hit);
+            }
+        }
+    }
+    let search_root = project_root.unwrap_or(workspace_root);
+    let scanned = scan_project_files(search_root, 180);
+    for cf in scanned.files.iter() {
+        if !cf.has_struct_or_union || !cf.content.contains(struct_name) {
+            continue;
+        }
+        if let Some(hit) = compute_struct_layouts(&cf.content, abi, defines)
+            .into_iter()
+            .find(|s| s.name == struct_name)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Build concise, embedded-first Ctrl+Hover peek metadata (micro-dot pure-code card):
+/// - Prioritizes native `clangd` LSP `textDocument/hover`, enriched with AST initializer/uninit detection,
+///   active-ABI struct sizes & field/bitfield offsets, bitmask `bit[N]` / `bits[M:N]` macro analysis,
+///   typedef-hidden pointer desugaring, and single-line declaration doc/unit comments.
+/// - Strictly layered by symbol intent: NEVER attaches struct size/padding to variable pointers, and
+///   NEVER repeats obvious fixed-width scalar sizes (`uint16_t` -> no `2 B`, `uint32_t` -> no `4 B`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_symbol_peek_info(
+    symbol_name: &str,
+    definition: Option<&SymbolLocation>,
+    macro_eval: Option<&MacroEvalResult>,
+    hover_text: Option<&str>,
+    abi: &AbiSpec,
+    defines: &HashMap<String, MacroDef>,
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    current_code: Option<&str>,
+) -> Option<SymbolPeekInfo> {
+    let (def_text_owned, def_rel_line) = match definition {
+        Some(def) if !def.context_lines.is_empty() => {
+            let base = def.context_lines.first().map(|l| l.line_no).unwrap_or(1);
+            let txt = def
+                .context_lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let rel_ln = def.start_line.saturating_sub(base) + 1;
+            (Some(txt), Some(rel_ln))
+        }
+        Some(def) => (fs::read_to_string(&def.file_path).ok(), Some(def.start_line)),
+        None => (None, None),
+    };
+
+    let def_doc_comment = def_text_owned
+        .as_deref()
+        .zip(def_rel_line)
+        .and_then(|(txt, ln)| extract_decl_doc_comment(txt, ln));
+    let def_file_short = definition.and_then(|d| short_filename(&d.rel_path));
+
+    // 1. Macro or C enum constant
+    if let Some(me) = macro_eval {
+        let is_enum = definition.map_or(false, |d| d.kind == "enum_value");
+        let kind = if is_enum { "enum" } else { "macro" }.to_string();
+        let meta_right = format_macro_or_enum_meta(&me.raw_body, &me.expanded, me.numeric_value, is_enum);
+        let meta_tone = meta_right.as_ref().map(|_| "accent".to_string());
+
+        let scope_label = if is_enum {
+            let enum_name = def_text_owned
+                .as_deref()
+                .zip(def_rel_line)
+                .and_then(|(txt, ln)| extract_enclosing_enum_name(txt, ln));
+            Some(match enum_name {
+                Some(en) => format!("enum {en}"),
+                None => "enum".to_string(),
+            })
+        } else {
+            Some("#define".to_string())
+        };
+
+        let sig = if is_enum {
+            me.name.clone()
+        } else if me.raw_body.is_empty() {
+            me.name.clone()
+        } else {
+            format!("{}  {}", me.name, truncate_chars(me.raw_body.trim(), 240))
+        };
+
+        // Resolve doc comment from definition or macro source file
+        let doc_comment = def_doc_comment.or_else(|| {
+            let src_file = me.source_file.as_deref()?;
+            let src_ln = me.source_line?;
+            let path = Path::new(src_file);
+            let full = if path.is_absolute() {
+                fs::read_to_string(path).ok()?
+            } else {
+                fs::read_to_string(workspace_root.join(src_file)).ok()?
+            };
+            extract_decl_doc_comment(&full, src_ln)
+        });
+
+        let raw_trimmed = me.raw_body.trim();
+        return Some(SymbolPeekInfo {
+            kind,
+            signature: sig,
+            scope_label,
+            meta_right,
+            meta_tone,
+            sub_type: None,
+            doc_comment,
+            numeric_value: me.numeric_value,
+            numeric_raw: if raw_trimmed.is_empty() {
+                None
+            } else {
+                Some(raw_trimmed.to_string())
+            },
+        });
+    }
+
+    // 2. Native clangd LSP hover (compiler-exact type, kind, owner & typedef aka!)
+    if let Some(parsed) = hover_text.and_then(parse_clangd_hover) {
+        let doc_comment = def_doc_comment.clone();
+
+        if parsed.kind == "typedef" || parsed.kind == "struct" || parsed.kind == "union" {
+            if let Some(st) = def_text_owned
+                .as_deref()
+                .and_then(|txt| {
+                    compute_struct_layouts(txt, abi, defines)
+                        .into_iter()
+                        .find(|s| s.name == symbol_name)
+                })
+                .or_else(|| {
+                    find_struct_layout_in_project(
+                        symbol_name,
+                        workspace_root,
+                        project_root,
+                        abi,
+                        defines,
+                        current_code,
+                    )
+                })
+            {
+                let kw = if parsed.kind == "union" { "union" } else { "struct" };
+                let is_typedef = parsed.kind == "typedef"
+                    || def_text_owned
+                        .as_deref()
+                        .zip(def_rel_line)
+                        .and_then(|(txt, ln)| txt.lines().nth(ln.saturating_sub(1)))
+                        .map_or(false, |l| l.trim_start().starts_with("typedef"));
+                let sig = if is_typedef {
+                    format!("typedef {kw} {}", st.name)
+                } else {
+                    format!("{kw} {}", st.name)
+                };
+                return Some(SymbolPeekInfo {
+                    kind: kw.to_string(),
+                    signature: sig,
+                    scope_label: def_file_short,
+                    meta_right: Some(format_struct_meta(&st, abi)),
+                    meta_tone: Some("accent".to_string()),
+                    sub_type: None,
+                    doc_comment,
+                    ..Default::default()
+                });
+            }
+            if parsed.kind == "typedef" {
+                return Some(SymbolPeekInfo {
+                    kind: "typedef".to_string(),
+                    signature: parsed.signature,
+                    scope_label: def_file_short,
+                    meta_right: None,
+                    meta_tone: None,
+                    sub_type: None,
+                    doc_comment,
+                    ..Default::default()
+                });
+            }
+        }
+
+        if parsed.kind == "field" {
+            let struct_name = definition
+                .and_then(|d| d.name.split_once('.').map(|(s, _)| s.to_string()))
+                .or(parsed.owner.clone())
+                .unwrap_or_default();
+            let meta_right = if !struct_name.is_empty() {
+                def_text_owned
+                    .as_deref()
+                    .and_then(|txt| {
+                        compute_struct_layouts(txt, abi, defines)
+                            .into_iter()
+                            .find(|s| s.name == struct_name)
+                    })
+                    .or_else(|| {
+                        find_struct_layout_in_project(
+                            &struct_name,
+                            workspace_root,
+                            project_root,
+                            abi,
+                            defines,
+                            current_code,
+                        )
+                    })
+                    .and_then(|st| {
+                        st.fields
+                            .into_iter()
+                            .find(|f| !f.is_padding && f.name == symbol_name)
+                    })
+                    .map(|f| format_field_meta(&f, abi))
+            } else {
+                None
+            };
+            let sub_type = resolve_hidden_typedef_sub_type(
+                parsed.aka_type.as_deref(),
+                &parsed.signature,
+                symbol_name,
+                workspace_root,
+                project_root,
+                current_code,
+            );
+            return Some(SymbolPeekInfo {
+                kind: "field".to_string(),
+                signature: parsed.signature,
+                scope_label: if struct_name.is_empty() { None } else { Some(struct_name) },
+                meta_tone: meta_right.as_ref().map(|_| "accent".to_string()),
+                meta_right,
+                sub_type,
+                doc_comment,
+                ..Default::default()
+            });
+        }
+
+        if matches!(parsed.kind.as_str(), "param" | "local" | "global") {
+            let ast_details = def_text_owned
+                .as_deref()
+                .zip(def_rel_line)
+                .map(|(txt, ln)| inspect_var_decl_ast(txt, symbol_name, ln))
+                .unwrap_or_default();
+
+            let signature = if matches!(parsed.kind.as_str(), "local" | "global")
+                && !parsed.signature.contains('=')
+                && ast_details.full_decl.as_deref().map_or(false, |d| d.contains('='))
+            {
+                ast_details.full_decl.unwrap()
+            } else {
+                parsed.signature.clone()
+            };
+
+            let enclosing_fn = parsed.owner.clone().or(ast_details.enclosing_fn);
+            let sub_type = resolve_hidden_typedef_sub_type(
+                parsed.aka_type.as_deref(),
+                &signature,
+                symbol_name,
+                workspace_root,
+                project_root,
+                current_code,
+            );
+
+            match parsed.kind.as_str() {
+                "param" => {
+                    return Some(SymbolPeekInfo {
+                        kind: "param".to_string(),
+                        signature,
+                        scope_label: enclosing_fn.map(|f| format!("{f}(…)")),
+                        meta_right: None,
+                        meta_tone: None,
+                        sub_type,
+                        doc_comment,
+                        ..Default::default()
+                    });
+                }
+                "local" => {
+                    let is_static_or_extern = ast_details.is_static_or_extern
+                        || signature.starts_with("static ")
+                        || signature.starts_with("extern ");
+                    let has_init = ast_details.has_initializer || signature.contains('=');
+                    let uninit = !has_init && !is_static_or_extern && ast_details.decl_line.is_some();
+                    return Some(SymbolPeekInfo {
+                        kind: "local".to_string(),
+                        signature,
+                        scope_label: enclosing_fn.map(|f| format!("{f} {{ }}")),
+                        meta_right: if uninit { Some("uninit".to_string()) } else { None },
+                        meta_tone: if uninit { Some("warn".to_string()) } else { None },
+                        sub_type,
+                        doc_comment,
+                        ..Default::default()
+                    });
+                }
+                _ => {
+                    // File-scope global / static global
+                    let scope_label = def_file_short.clone().or_else(|| Some("global".to_string()));
+                    let meta_right = if def_file_short.is_some() {
+                        Some("global".to_string())
+                    } else {
+                        None
+                    };
+                    return Some(SymbolPeekInfo {
+                        kind: "global".to_string(),
+                        signature,
+                        scope_label,
+                        meta_tone: meta_right.as_ref().map(|_| "muted".to_string()),
+                        meta_right,
+                        sub_type,
+                        doc_comment,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        if parsed.kind == "fn" {
+            return Some(SymbolPeekInfo {
+                kind: "fn".to_string(),
+                signature: parsed.signature,
+                scope_label: def_file_short,
+                meta_right: None,
+                meta_tone: None,
+                sub_type: None,
+                doc_comment,
+                ..Default::default()
+            });
+        }
+    }
+
+    // 3. Tree-sitter AST fallback (for free unanchored snippets or when clangd is unavailable)
+    let def = definition?;
+    match def.kind.as_str() {
+        "struct" | "union" => {
+            let layout = def_text_owned
+                .as_deref()
+                .and_then(|txt| {
+                    compute_struct_layouts(txt, abi, defines)
+                        .into_iter()
+                        .find(|s| s.name == def.name)
+                })
+                .or_else(|| {
+                    find_struct_layout_in_project(
+                        &def.name,
+                        workspace_root,
+                        project_root,
+                        abi,
+                        defines,
+                        current_code,
+                    )
+                });
+            let is_typedef = def.signature.trim_start().starts_with("typedef");
+            let sig = if is_typedef {
+                format!("typedef {} {}", def.kind, def.name)
+            } else {
+                format!("{} {}", def.kind, def.name)
+            };
+            let meta_right = layout.as_ref().map(|st| format_struct_meta(st, abi));
+            Some(SymbolPeekInfo {
+                kind: def.kind.clone(),
+                signature: sig,
+                scope_label: def_file_short,
+                meta_tone: meta_right.as_ref().map(|_| "accent".to_string()),
+                meta_right,
+                sub_type: None,
+                doc_comment: def_doc_comment,
+                ..Default::default()
+            })
+        }
+        "field" => {
+            let (struct_name, field_name) = def
+                .name
+                .split_once('.')
+                .unwrap_or(("", symbol_name));
+            let sig = strip_decl_initializer(&def.signature);
+            let sig = if sig.is_empty() { def.name.clone() } else { sig };
+            let meta_right = if !struct_name.is_empty() {
+                def_text_owned
+                    .as_deref()
+                    .and_then(|txt| {
+                        compute_struct_layouts(txt, abi, defines)
+                            .into_iter()
+                            .find(|s| s.name == struct_name)
+                    })
+                    .or_else(|| {
+                        find_struct_layout_in_project(
+                            struct_name,
+                            workspace_root,
+                            project_root,
+                            abi,
+                            defines,
+                            current_code,
+                        )
+                    })
+                    .and_then(|st| {
+                        st.fields
+                            .into_iter()
+                            .find(|f| !f.is_padding && f.name == field_name)
+                    })
+                    .map(|f| format_field_meta(&f, abi))
+            } else {
+                None
+            };
+            let sub_type = resolve_hidden_typedef_sub_type(
+                None,
+                &sig,
+                field_name,
+                workspace_root,
+                project_root,
+                current_code,
+            );
+            Some(SymbolPeekInfo {
+                kind: "field".to_string(),
+                signature: sig,
+                scope_label: if struct_name.is_empty() {
+                    None
+                } else {
+                    Some(struct_name.to_string())
+                },
+                meta_tone: meta_right.as_ref().map(|_| "accent".to_string()),
+                meta_right,
+                sub_type,
+                doc_comment: def_doc_comment,
+                ..Default::default()
+            })
+        }
+        "local" | "parameter" | "variable" => {
+            let ast_details = def_text_owned
+                .as_deref()
+                .zip(def_rel_line)
+                .map(|(txt, ln)| inspect_var_decl_ast(txt, &def.name, ln))
+                .unwrap_or_default();
+
+            let is_param = def.kind == "parameter" || ast_details.is_param;
+            let is_global = !is_param && (def.kind == "variable" || ast_details.is_global);
+
+            let sig = if is_param {
+                ast_details
+                    .full_decl
+                    .or_else(|| extract_param_decl(&def.signature, &def.name))
+                    .unwrap_or_else(|| strip_decl_initializer(&def.signature))
+            } else {
+                ast_details
+                    .full_decl
+                    .unwrap_or_else(|| format_decl_preserving_init(&def.signature))
+            };
+            let sig = if sig.is_empty() { def.name.clone() } else { sig };
+            let sub_type = resolve_hidden_typedef_sub_type(
+                None,
+                &sig,
+                &def.name,
+                workspace_root,
+                project_root,
+                current_code,
+            );
+
+            if is_param {
+                Some(SymbolPeekInfo {
+                    kind: "param".to_string(),
+                    signature: sig,
+                    scope_label: ast_details.enclosing_fn.map(|f| format!("{f}(…)")),
+                    meta_right: None,
+                    meta_tone: None,
+                    sub_type,
+                    doc_comment: def_doc_comment,
+                    ..Default::default()
+                })
+            } else if is_global {
+                let scope_label = def_file_short.clone().or_else(|| Some("global".to_string()));
+                let meta_right = if def_file_short.is_some() {
+                    Some("global".to_string())
+                } else {
+                    None
+                };
+                Some(SymbolPeekInfo {
+                    kind: "global".to_string(),
+                    signature: sig,
+                    scope_label,
+                    meta_tone: meta_right.as_ref().map(|_| "muted".to_string()),
+                    meta_right,
+                    sub_type,
+                    doc_comment: def_doc_comment,
+                    ..Default::default()
+                })
+            } else {
+                let is_static_or_extern = ast_details.is_static_or_extern
+                    || sig.starts_with("static ")
+                    || sig.starts_with("extern ");
+                let has_init = ast_details.has_initializer || sig.contains('=');
+                let uninit = !has_init && !is_static_or_extern;
+                Some(SymbolPeekInfo {
+                    kind: "local".to_string(),
+                    signature: sig,
+                    scope_label: ast_details.enclosing_fn.map(|f| format!("{f} {{ }}")),
+                    meta_right: if uninit { Some("uninit".to_string()) } else { None },
+                    meta_tone: if uninit { Some("warn".to_string()) } else { None },
+                    sub_type,
+                    doc_comment: def_doc_comment,
+                    ..Default::default()
+                })
+            }
+        }
+        "function" | "declaration" => {
+            let sig = collapse_spaces(
+                def.signature
+                    .trim()
+                    .trim_end_matches('{')
+                    .trim_end_matches(';')
+                    .trim(),
+            );
+            Some(SymbolPeekInfo {
+                kind: "fn".to_string(),
+                signature: if sig.is_empty() { def.name.clone() } else { sig },
+                scope_label: def_file_short,
+                meta_right: None,
+                meta_tone: None,
+                sub_type: None,
+                doc_comment: def_doc_comment,
+                ..Default::default()
+            })
+        }
+        "enum" => Some(SymbolPeekInfo {
+            kind: "enum".to_string(),
+            signature: format!("enum {}", def.name),
+            scope_label: def_file_short,
+            meta_right: None,
+            meta_tone: None,
+            sub_type: None,
+            doc_comment: def_doc_comment,
+            ..Default::default()
+        }),
+        "typedef" => {
+            let sig = strip_comments_only(&def.signature);
+            Some(SymbolPeekInfo {
+                kind: "typedef".to_string(),
+                signature: if sig.is_empty() { def.name.clone() } else { sig },
+                scope_label: def_file_short,
+                meta_right: None,
+                meta_tone: None,
+                sub_type: None,
+                doc_comment: def_doc_comment,
+                ..Default::default()
+            })
+        }
+        _ => {
+            let sig = strip_decl_initializer(&def.signature);
+            Some(SymbolPeekInfo {
+                kind: def.kind.clone(),
+                signature: if sig.is_empty() { def.name.clone() } else { sig },
+                scope_label: def_file_short,
+                meta_right: None,
+                meta_tone: None,
+                sub_type: None,
+                doc_comment: def_doc_comment,
+                ..Default::default()
+            })
+        }
+    }
+}

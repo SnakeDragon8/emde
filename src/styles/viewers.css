@@ -1,0 +1,379 @@
+/* ==================== HTML Sandbox & Scroll Passthrough ==================== */
+.emde-scroll-passthrough {
+  position: relative;
+  border-radius: var(--emde-radius-md);
+  overflow: hidden;
+  border: 1.5px solid transparent;
+  transition: border-color 0.15s;
+}
+
+.emde-scroll-passthrough[data-sandbox-active="true"] {
+  border-color: var(--emde-accent);
+}
+
+.emde-sandbox-iframe {
+  width: 100%;
+  border: none;
+  display: block;
+  background: transparent;
+  opacity: 0;
+  transition:
+    opacity var(--emde-motion-duration) var(--emde-motion-ease),
+    height var(--emde-motion-expand) var(--emde-motion-ease);
+}
+
+.emde-sandbox-iframe.is-ready {
+  opacity: 1;
+}
+
+.emde-passthrough-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  cursor: pointer;
+  background: transparent;
+}
+
+.emde-lazy-skeleton {
+  height: 160px;
+  border-radius: var(--emde-radius-md);
+  background: linear-gradient(
+    90deg,
+    var(--emde-bg-code) 25%,
+    var(--emde-bg-hover) 50%,
+    var(--emde-bg-code) 75%
+  );
+  background-size: 200% 100%;
+  opacity: 0.55;
+}
+
+.emde-diagram-fallback img {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto;
+}
+
+/* Mermaid & Math */
+.emde-mermaid-box {
+  padding: 18px;
+  display: flex;
+  justify-content: center;
+  background: var(--emde-bg);
+  border-radius: var(--emde-radius-md);
+  overflow-x: auto;
+}
+
+.emde-mermaid-err {
+  color: var(--emde-danger);
+  font-size: 12px;
+  font-family: var(--emde-font-mono);
+}
+
+/* ==================== KaTeX Engineering Math Typography (IBM Plex Sans ss01) ==================== */
+/* Unified IBM Plex Sans Regular + Italic across the whole equation:
+   - Identical stroke weight between italic variables (f, a, x, y) and upright text/digits (BaudRate, PCLK2, 16)
+     -> zero "bold/darker f" mismatch!
+   - Authentic single-storey handwritten 'a' in BOTH italic variables AND upright text via OpenType "ss01" 1.
+   - Authentic curved italic 'f' with lower descender hook naturally balancing compact engineering subscripts. */
+.emde-pm-surface .katex {
+  font-family: var(--emde-font-math);
+  font-size: 1.08em;
+  font-weight: 400;
+  color: var(--emde-fg);
+  font-feature-settings: "ss01" 1;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.emde-math-block .katex {
+  font-size: 1.22em;
+}
+
+.emde-pm-surface .katex .mord.text,
+.emde-pm-surface .katex .mord.text *,
+.emde-pm-surface .katex .mathrm,
+.emde-pm-surface .katex .mathnormal,
+.emde-pm-surface .katex .mathit {
+  font-family: var(--emde-font-math) !important;
+  font-weight: 400;
+  font-feature-settings: "ss01" 1;
+}
+
+.emde-pm-surface .katex .mathnormal,
+.emde-pm-surface .katex .mathit {
+  font-style: italic;
+}
+
+/* Compact optical scaling + weight-500 optical compensation so small subscripts (e.g. f_PCLK2)
+   keep the exact same visual ink darkness as normal-size f and USARTDIV */
+.emde-pm-surface .katex .msupsub {
+  font-size: 0.88em;
+  font-weight: 500;
+}
+
+.emde-pm-surface .katex .msupsub .mord.text,
+.emde-pm-surface .katex .msupsub .mord.text *,
+.emde-pm-surface .katex .msupsub .mathrm {
+  font-size: 0.86em;
+  font-weight: 500;
+  letter-spacing: 0.015em;
+}
+
+.emde-pm-surface .katex .mfrac .frac-line {
+  min-height: 1px;
+  border-bottom-width: 1px;
+}
+
+/* Override ProseMirror's .ProseMirror-hideselection (*::selection { background: transparent })
+   so text drag-selection inside math & frontmatter editors is always clearly visible */
+.ProseMirror-hideselection .emde-math-editor-block::selection,
+.ProseMirror-hideselection .emde-math-editor-inline::selection,
+.emde-math-editor-block::selection,
+.emde-math-editor-inline::selection {
+  background: var(--emde-selection-bg) !important;
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+}
+
+.ProseMirror-hideselection .emde-fm-editor textarea::selection,
+.emde-fm-editor textarea::selection {
+  background: var(--emde-selection-bg) !important;
+  color: inherit !important;
+}
+
+.emde-math-block {
+  position: relative;
+  margin: 18px 0;
+  padding: 12px 16px;
+  text-align: center;
+  border-radius: var(--emde-radius-md);
+  cursor: pointer;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.emde-math-block-actions {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.emde-math-block:not(.is-editing):not(.is-range-selected):hover .emde-math-block-actions,
+.emde-math-block.emde-chip-selected:not(.is-editing) .emde-math-block-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.emde-math-inline {
+  display: inline-block;
+  vertical-align: baseline;
+  line-height: 1.35;
+  padding: 0 3px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+/* Override ProseMirror's default #8cf rectangular outline; unified chip ring handles selection */
+.emde-math-block.ProseMirror-selectednode,
+.emde-math-inline.ProseMirror-selectednode {
+  outline: none !important;
+}
+
+/* Subtle translucent alpha hover ONLY when not inside a text selection and not chip-selected */
+.emde-math-block:not(.is-range-selected):not(.emde-chip-selected):not(.is-editing):hover,
+.emde-math-inline:not(.is-range-selected):not(.emde-chip-selected):not(.is-editing):hover {
+  background: var(--emde-inline-hover-bg);
+}
+
+/* Never punch an opaque hole through the continuous text selection ribbon on hover */
+.emde-math-inline.is-range-selected,
+.emde-math-inline.is-range-selected:hover,
+.emde-math-block.is-range-selected,
+.emde-math-block.is-range-selected:hover {
+  background: transparent !important;
+}
+
+/* Unified 2-stage Chip Selection:
+   Stage 1 (single-click): crisp blue rounded ring, clean interior (unaffected by hover/leave)
+   Stage 2 (after Ctrl+C / Right-click Copy): keeps blue ring + calm translucent fill */
+.emde-math-inline.emde-chip-selected,
+.emde-math-inline.emde-chip-selected:hover,
+.emde-math-block.emde-chip-selected,
+.emde-math-block.emde-chip-selected:hover {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+  background: transparent;
+}
+
+.emde-math-inline.emde-chip-selected.emde-chip-copied,
+.emde-math-inline.emde-chip-selected.emde-chip-copied:hover,
+.emde-math-block.emde-chip-selected.emde-chip-copied,
+.emde-math-block.emde-chip-selected.emde-chip-copied:hover {
+  box-shadow: 0 0 0 2px var(--emde-chip-ring);
+  background: var(--emde-chip-copied-bg);
+}
+
+/* Unified Editing state: clean un-tinted interior (blue fill is strictly reserved for Stage 2 "Copied"),
+   framed with the exact calm outer focus halo used by Frontmatter & Source Anchor editors */
+.emde-math-block.is-editing,
+.emde-math-inline.is-editing {
+  outline: none !important;
+  background: transparent !important;
+  box-shadow: 0 0 0 1.5px var(--emde-accent), 0 0 0 4px var(--emde-accent-soft) !important;
+}
+
+.has-math-preview {
+  position: relative;
+}
+
+.has-math-preview > :not(.emde-math-live) {
+  visibility: hidden;
+}
+
+.emde-math-live {
+  visibility: visible;
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  scrollbar-width: none;
+}
+
+.emde-math-inline .emde-math-live {
+  padding-inline: 3px;
+  white-space: nowrap;
+}
+
+.emde-math-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.emde-math-hl-clip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  box-sizing: border-box;
+}
+
+.emde-math-input-wrap.is-inline {
+  align-items: center;
+}
+
+.emde-math-input-wrap.is-inline .emde-math-hl-clip {
+  top: 50%;
+  bottom: auto;
+  height: 28px;
+  transform: translateY(-50%);
+}
+
+.emde-math-hl-content,
+.emde-math-editor-inline,
+.emde-math-editor-block {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-base);
+  font-weight: 500;
+  line-height: 1.65;
+  padding: 3px 4px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  tab-size: 4;
+  box-sizing: border-box;
+}
+
+.emde-math-hl-content {
+  width: 100%;
+  color: var(--emde-fg);
+  will-change: transform;
+  user-select: none;
+}
+
+.emde-math-input-wrap.is-block .emde-math-hl-content,
+.emde-math-editor-block {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.emde-math-input-wrap.is-inline .emde-math-hl-content {
+  width: auto;
+  min-width: 100%;
+  white-space: pre;
+}
+
+.emde-math-editor-inline,
+.emde-math-editor-block {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: none;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--emde-caret-color);
+  resize: none;
+  overscroll-behavior: contain;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.emde-math-editor-inline {
+  height: 28px;
+  align-self: center;
+}
+
+.emde-math-editor-inline::placeholder,
+.emde-math-editor-block::placeholder {
+  color: var(--emde-fg-muted);
+  -webkit-text-fill-color: var(--emde-fg-muted);
+  opacity: 0.65;
+}
+
+/* LaTeX syntax highlight palette (color-only tokens; identical weight guarantees 0px caret/wrap drift) */
+.emde-latex-env-cmd { color: var(--ts-keyword); }
+.emde-latex-env-name { color: var(--ts-type); }
+.emde-latex-cmd { color: var(--ts-function); }
+.emde-latex-struct { color: var(--ts-preproc); }
+.emde-latex-script { color: var(--ts-builtin-type); }
+.emde-latex-number { color: var(--ts-number); }
+.emde-latex-text { color: var(--ts-string); }
+.emde-latex-op { color: var(--ts-operator); }
+.emde-latex-comment { color: var(--ts-comment); }
+
+.emde-math-done-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  border: 0;
+  background: transparent;
+  color: var(--emde-accent);
+  border-radius: 6px;
+  padding: 0 9px;
+  font-family: var(--emde-font-ui);
+  font-size: var(--emde-ui-font-sm);
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.emde-math-done-btn:hover {
+  background: var(--emde-accent-soft);
+}

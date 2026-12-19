@@ -1,0 +1,1004 @@
+use crate::{with_parser, SupportedLang};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use tree_sitter::Node;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    /// "keyword" | "type" | "builtin-type" | "string" | "number" | "comment" | "function"
+    /// | "preproc" | "operator" | "property" | "variable" | "parameter" | "global"
+    pub kind: String,
+}
+
+#[derive(Default)]
+struct ScopeContext<'a> {
+    params: HashSet<&'a str>,
+    locals: HashSet<&'a str>,
+}
+
+/// Run Tree-sitter static syntax highlighting on a code snippet.
+/// Returns sorted non-overlapping byte-offset spans; gracefully handles truncated/incomplete code.
+pub fn highlight_code(language: &str, code: &str) -> Vec<HighlightSpan> {
+    highlight_code_with_anchor(language, code, None, None)
+}
+
+/// Run Tree-sitter static syntax highlighting on a code snippet, optionally inheriting real
+/// file-level globals and enclosing-function parameter/local scopes from `anchor_source`
+/// (e.g. when highlighting an `<!-- emde:src="..." region="..." -->` excerpt).
+pub fn highlight_code_with_anchor(
+    language: &str,
+    code: &str,
+    anchor_source: Option<&str>,
+    anchor_start_line: Option<usize>,
+) -> Vec<HighlightSpan> {
+    if code.is_empty() {
+        return Vec::new();
+    }
+    let Some(lang) = SupportedLang::from_alias(language) else {
+        return Vec::new();
+    };
+    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+        return Vec::new();
+    };
+
+    let bytes = code.as_bytes();
+    let mut globals: HashSet<&str> = HashSet::new();
+    let mut scope = ScopeContext::default();
+    if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+        let mut inside_anchor_fn = false;
+        if let Some(full_src) = anchor_source {
+            if let Some(anchor_tree) = with_parser(lang, |parser| parser.parse(full_src, None)).flatten() {
+                let anchor_bytes = full_src.as_bytes();
+                if !is_function_body_fragment(anchor_tree.root_node()) {
+                    collect_file_globals(anchor_tree.root_node(), anchor_bytes, &mut globals);
+                }
+                if let Some(target_row) = locate_snippet_row_in_source(code, full_src, anchor_start_line) {
+                    if let Some(fn_node) = find_enclosing_function(anchor_tree.root_node(), target_row) {
+                        collect_function_scopes(
+                            fn_node,
+                            anchor_bytes,
+                            &mut scope.params,
+                            &mut scope.locals,
+                        );
+                        inside_anchor_fn = true;
+                    }
+                }
+            }
+        }
+
+        let is_fragment = inside_anchor_fn || is_function_body_fragment(tree.root_node());
+        if is_fragment {
+            collect_top_level_decls(tree.root_node(), bytes, &mut scope.locals);
+        } else {
+            collect_file_globals(tree.root_node(), bytes, &mut globals);
+        }
+        if tree.root_node().has_error() {
+            collect_error_fallback_params(tree.root_node(), bytes, &mut scope.params);
+        }
+    }
+
+    let mut spans = Vec::with_capacity(code.len() / 6);
+    collect_spans(tree.root_node(), lang, bytes, &globals, &mut scope, &mut spans);
+    spans.sort_by_key(|s| (s.start_byte, s.end_byte));
+
+    // Deduplicate overlapping spans (keep outer/first)
+    let mut cleaned: Vec<HighlightSpan> = Vec::with_capacity(spans.len());
+    let mut last_end = 0;
+    for span in spans {
+        if span.start_byte >= last_end && span.end_byte > span.start_byte {
+            last_end = span.end_byte;
+            cleaned.push(span);
+        }
+    }
+    cleaned
+}
+
+fn is_function_body_fragment(root: Node) -> bool {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "if_statement"
+            | "for_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "return_statement"
+            | "expression_statement"
+            | "break_statement"
+            | "continue_statement"
+            | "goto_statement"
+            | "compound_statement"
+            | "labeled_statement" => return true,
+            "preproc_if" | "preproc_ifdef" | "preproc_ifndef" | "preproc_else" | "preproc_elif" => {
+                if is_function_body_fragment(child) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn locate_snippet_row_in_source(
+    snippet: &str,
+    full_src: &str,
+    anchor_start_line: Option<usize>,
+) -> Option<usize> {
+    if let Some(line1) = anchor_start_line {
+        if line1 >= 1 {
+            return Some(line1 - 1);
+        }
+    }
+    let probes: Vec<&str> = snippet
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("//")
+                && !l.starts_with("/*")
+                && !l.starts_with('*')
+                && *l != "{"
+                && *l != "}"
+        })
+        .take(6)
+        .collect();
+    if probes.is_empty() {
+        return None;
+    }
+    for probe in &probes {
+        if let Some(idx) = full_src.lines().position(|l| l.trim() == *probe) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn find_enclosing_function(node: Node, target_row: usize) -> Option<Node> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let start = child.start_position().row;
+        let end = child.end_position().row;
+        if target_row < start || target_row > end {
+            continue;
+        }
+        if child.kind() == "function_definition" {
+            return Some(child);
+        }
+        if matches!(
+            child.kind(),
+            "preproc_if"
+                | "preproc_ifdef"
+                | "preproc_ifndef"
+                | "preproc_else"
+                | "preproc_elif"
+                | "linkage_specification"
+                | "namespace_definition"
+                | "declaration_list"
+        ) {
+            if let Some(found) = find_enclosing_function(child, target_row) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn collect_top_level_decls<'a>(root: Node<'_>, source: &'a [u8], out: &mut HashSet<&'a str>) {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "declaration" => collect_decl_names(child, source, out),
+            "preproc_if" | "preproc_ifdef" | "preproc_ifndef" | "preproc_else" | "preproc_elif" => {
+                collect_top_level_decls(child, source, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_declarator_ident<'a>(mut node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    loop {
+        match node.kind() {
+            "identifier" | "field_identifier" => return node.utf8_text(source).ok(),
+            "function_declarator" => return None,
+            "init_declarator"
+            | "pointer_declarator"
+            | "array_declarator"
+            | "parenthesized_declarator"
+            | "reference_declarator" => {
+                node = node.child_by_field_name("declarator")?;
+            }
+            _ => {
+                if let Some(d) = node.child_by_field_name("declarator") {
+                    node = d;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn collect_decl_names<'a>(decl: Node<'_>, source: &'a [u8], out: &mut HashSet<&'a str>) {
+    let mut cursor = decl.walk();
+    for child in decl.children_by_field_name("declarator", &mut cursor) {
+        if let Some(name) = extract_declarator_ident(child, source) {
+            out.insert(name);
+        }
+    }
+}
+
+fn collect_error_fallback_params<'a>(
+    node: Node<'_>,
+    source: &'a [u8],
+    params: &mut HashSet<&'a str>,
+) {
+    if node.kind() == "parameter_declaration" {
+        collect_decl_names(node, source, params);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_error_fallback_params(child, source, params);
+    }
+}
+
+fn collect_file_globals<'a>(root: Node<'_>, source: &'a [u8], globals: &mut HashSet<&'a str>) {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "declaration" => collect_decl_names(child, source, globals),
+            "preproc_if" | "preproc_ifdef" | "preproc_ifndef" | "preproc_else" | "preproc_elif" => {
+                collect_file_globals(child, source, globals);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_function_scopes<'a>(
+    fn_node: Node<'_>,
+    source: &'a [u8],
+    params: &mut HashSet<&'a str>,
+    locals: &mut HashSet<&'a str>,
+) {
+    // 1. Collect parameter names from parameter_list
+    fn walk_params<'a>(node: Node<'_>, source: &'a [u8], params: &mut HashSet<&'a str>) {
+        if node.kind() == "parameter_declaration" {
+            collect_decl_names(node, source, params);
+            return;
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            walk_params(ch, source, params);
+        }
+    }
+    if let Some(decl) = fn_node.child_by_field_name("declarator") {
+        walk_params(decl, source, params);
+    }
+
+    // 2. Collect local variable names inside function body
+    fn walk_locals<'a>(node: Node<'_>, source: &'a [u8], locals: &mut HashSet<&'a str>) {
+        if node.kind() == "declaration" {
+            collect_decl_names(node, source, locals);
+        }
+        let mut c = node.walk();
+        for ch in node.children(&mut c) {
+            walk_locals(ch, source, locals);
+        }
+    }
+    if let Some(body) = fn_node.child_by_field_name("body") {
+        walk_locals(body, source, locals);
+    }
+}
+
+fn is_c_operator_or_punct(text: &str) -> bool {
+    matches!(
+        text,
+        "(" | ")"
+            | "["
+            | "]"
+            | "{"
+            | "}"
+            | ";"
+            | ","
+            | "."
+            | "->"
+            | "::"
+            | "="
+            | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "&"
+            | "&&"
+            | "|"
+            | "||"
+            | "^"
+            | "~"
+            | "!"
+            | "?"
+            | ":"
+            | "<<"
+            | ">>"
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+            | "++"
+            | "--"
+            | "..."
+    )
+}
+
+#[inline]
+fn is_upper_macro_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return false;
+    }
+    if bytes[0].is_ascii_uppercase() {
+        return bytes.len() >= 3;
+    }
+    if bytes.starts_with(b"__") {
+        return bytes.len() >= 3 && bytes[2].is_ascii_uppercase();
+    }
+    bytes[0] == b'_' && bytes.len() >= 4 && bytes[1].is_ascii_uppercase()
+}
+
+fn is_embedded_global_name(text: &str) -> bool {
+    text.len() >= 3
+        && text.starts_with("g_")
+        && text.as_bytes()[2].is_ascii_alphanumeric()
+}
+
+fn collect_spans<'a>(
+    node: Node<'a>,
+    lang: SupportedLang,
+    source: &'a [u8],
+    globals: &HashSet<&'a str>,
+    scope: &mut ScopeContext<'a>,
+    out: &mut Vec<HighlightSpan>,
+) {
+    let kind = node.kind();
+
+    // Enter function scope for C/C++ parameter & local variable coloring
+    if matches!(lang, SupportedLang::C | SupportedLang::Cpp) && kind == "function_definition" {
+        let mut fn_scope = ScopeContext::default();
+        collect_function_scopes(node, source, &mut fn_scope.params, &mut fn_scope.locals);
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect_spans(child, lang, source, globals, &mut fn_scope, out);
+        }
+        return;
+    }
+
+    // Atomic/leaf highlight categories
+    if let Some(token_kind) = classify_node(node, lang, source, globals, scope) {
+        out.push(HighlightSpan {
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            kind: token_kind.to_string(),
+        });
+        // Do not descend into comments or string literals
+        if matches!(token_kind, "comment" | "string" | "number") {
+            return;
+        }
+    }
+
+    // Recurse into children unless leaf
+    if node.child_count() == 0 {
+        // Unnamed keyword, operator, and punctuation literals
+        if !node.is_named() {
+            if let Ok(text) = node.utf8_text(source) {
+                if is_keyword(lang, text) {
+                    out.push(HighlightSpan {
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        kind: "keyword".to_string(),
+                    });
+                } else if !matches!(lang, SupportedLang::Json | SupportedLang::Bash)
+                    && is_c_operator_or_punct(text)
+                {
+                    out.push(HighlightSpan {
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        kind: "operator".to_string(),
+                    });
+                }
+            }
+        }
+        return;
+    }
+
+    // Avoid re-traversing already classified simple leaf wrappers
+    if matches!(
+        kind,
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "string_literal"
+            | "string"
+            | "raw_string_literal"
+            | "char_literal"
+    ) {
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_spans(child, lang, source, globals, scope, out);
+    }
+}
+
+fn is_c_builtin_type(text: &str) -> bool {
+    matches!(
+        text,
+        "bool"
+            | "_Bool"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "unsigned"
+            | "signed"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint_least8_t"
+            | "uint_least16_t"
+            | "uint_least32_t"
+            | "uint_least64_t"
+            | "int_least8_t"
+            | "int_least16_t"
+            | "int_least32_t"
+            | "int_least64_t"
+            | "uint_fast8_t"
+            | "uint_fast16_t"
+            | "uint_fast32_t"
+            | "uint_fast64_t"
+            | "int_fast8_t"
+            | "int_fast16_t"
+            | "int_fast32_t"
+            | "int_fast64_t"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "usize"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "str"
+    )
+}
+
+fn is_inside_parameter_declaration(mut node: Node) -> bool {
+    while let Some(p) = node.parent() {
+        match p.kind() {
+            "parameter_declaration" => return true,
+            "compound_statement" | "function_definition" | "translation_unit" => return false,
+            _ => node = p,
+        }
+    }
+    false
+}
+
+fn classify_node<'a>(
+    node: Node<'a>,
+    lang: SupportedLang,
+    source: &'a [u8],
+    globals: &HashSet<&'a str>,
+    scope: &ScopeContext<'a>,
+) -> Option<&'static str> {
+    let kind = node.kind();
+    match kind {
+        "comment" | "line_comment" | "block_comment" => Some("comment"),
+        "string_literal" | "string" | "raw_string_literal" | "char_literal" | "system_lib_string" => {
+            Some("string")
+        }
+        "number_literal" | "integer_literal" | "float_literal" | "integer" | "float" | "number" => {
+            Some("number")
+        }
+        "primitive_type" => {
+            if matches!(lang, SupportedLang::C | SupportedLang::Cpp)
+                && node.utf8_text(source).ok() == Some("void")
+            {
+                Some("keyword")
+            } else {
+                Some("builtin-type")
+            }
+        }
+        "sized_type_specifier" => Some("builtin-type"),
+        "type_identifier" => {
+            if let Ok(text) = node.utf8_text(source) {
+                if matches!(lang, SupportedLang::C | SupportedLang::Cpp) && is_keyword(lang, text) {
+                    return Some("keyword");
+                }
+                if is_c_builtin_type(text) {
+                    return Some("builtin-type");
+                }
+                if matches!(lang, SupportedLang::C | SupportedLang::Cpp)
+                    && is_upper_macro_name(text)
+                {
+                    return Some("preproc");
+                }
+            }
+            Some("type")
+        }
+        "preproc_include" | "preproc_def" | "preproc_ifdef" | "preproc_ifndef" | "preproc_if"
+        | "preproc_else" | "preproc_endif" | "preproc_directive" | "#include" | "#define"
+        | "#ifdef" | "#ifndef" | "#if" | "#endif" | "#else" | "#pragma" => {
+            if node.child_count() == 0 {
+                Some("preproc")
+            } else {
+                None
+            }
+        }
+        "field_identifier" | "property_identifier" => Some("property"),
+        "true" | "false" | "null" | "none" | "boolean" => Some("keyword"),
+        "identifier" => {
+            if let Some(parent) = node.parent() {
+                match parent.kind() {
+                    "call_expression" | "function_declarator" | "function_item"
+                    | "function_definition" | "call" => {
+                        if parent.child_by_field_name("function") == Some(node)
+                            || parent.child_by_field_name("declarator") == Some(node)
+                            || parent.child_by_field_name("name") == Some(node)
+                        {
+                            return Some("function");
+                        }
+                    }
+                    "preproc_def" | "preproc_function_def" | "preproc_ifdef" | "preproc_ifndef" => {
+                        if parent.child_by_field_name("name") == Some(node) {
+                            return Some("preproc");
+                        }
+                    }
+                    "enumerator" => {
+                        if parent.child_by_field_name("name") == Some(node) {
+                            return Some("preproc");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(text) = node.utf8_text(source) {
+                if is_keyword(lang, text) {
+                    return Some("keyword");
+                }
+                if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+                    // Built-in / stdint primitive types vs user-defined structs/classes/typedefs
+                    if is_c_builtin_type(text) {
+                        return Some("builtin-type");
+                    }
+                    if text.ends_with("_t") || text.ends_with("_TypeDef") {
+                        return Some("type");
+                    }
+                    // Consistent UPPER_SNAKE_CASE macro/constant coloring in C/C++ (including __INT32_TYPE__, __IO, _WIN32)
+                    if is_upper_macro_name(text) {
+                        return Some("preproc");
+                    }
+                    // Scheme B semantic variable coloring: parameter > local > global > variable
+                    if is_inside_parameter_declaration(node) || scope.params.contains(text) {
+                        return Some("parameter");
+                    }
+                    if scope.locals.contains(text) {
+                        return Some("variable");
+                    }
+                    if globals.contains(text) || is_embedded_global_name(text) {
+                        return Some("global");
+                    }
+                    return Some("variable");
+                }
+                if matches!(lang, SupportedLang::Rust | SupportedLang::Python) {
+                    return Some("variable");
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_keyword(lang: SupportedLang, text: &str) -> bool {
+    match lang {
+        SupportedLang::C | SupportedLang::Cpp => matches!(
+            text,
+            "void"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "return"
+                | "goto"
+                | "struct"
+                | "union"
+                | "enum"
+                | "typedef"
+                | "const"
+                | "volatile"
+                | "static"
+                | "extern"
+                | "inline"
+                | "register"
+                | "auto"
+                | "sizeof"
+                | "restrict"
+                | "class"
+                | "namespace"
+                | "template"
+                | "typename"
+                | "public"
+                | "private"
+                | "protected"
+                | "virtual"
+                | "override"
+                | "constexpr"
+                | "nullptr"
+                | "true"
+                | "false"
+                | "new"
+                | "delete"
+                | "using"
+                | "try"
+                | "catch"
+                | "throw"
+                | "asm"
+                | "typeof"
+                | "alignas"
+                | "alignof"
+                | "static_assert"
+                | "thread_local"
+                | "noexcept"
+                | "decltype"
+                | "_Alignas"
+                | "_Alignof"
+                | "_Static_assert"
+                | "_Atomic"
+                | "_Noreturn"
+                | "_Thread_local"
+                | "__attribute__"
+                | "__attribute"
+                | "__packed"
+                | "__weak"
+                | "__inline"
+                | "__inline__"
+                | "__forceinline"
+                | "__asm"
+                | "__asm__"
+                | "__volatile__"
+                | "__const__"
+                | "__restrict"
+                | "__restrict__"
+                | "__typeof"
+                | "__typeof__"
+                | "__alignof"
+                | "__alignof__"
+                | "__extension__"
+                | "__declspec"
+                | "__noreturn"
+                | "__align"
+        ),
+        SupportedLang::Rust => matches!(
+            text,
+            "fn" | "let"
+                | "mut"
+                | "const"
+                | "static"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "for"
+                | "in"
+                | "while"
+                | "loop"
+                | "if"
+                | "else"
+                | "match"
+                | "return"
+                | "break"
+                | "continue"
+                | "pub"
+                | "use"
+                | "mod"
+                | "crate"
+                | "super"
+                | "self"
+                | "Self"
+                | "as"
+                | "where"
+                | "async"
+                | "await"
+                | "move"
+                | "unsafe"
+                | "type"
+                | "ref"
+                | "true"
+                | "false"
+        ),
+        SupportedLang::Python => matches!(
+            text,
+            "def"
+                | "class"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "in"
+                | "return"
+                | "yield"
+                | "import"
+                | "from"
+                | "as"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "with"
+                | "lambda"
+                | "pass"
+                | "break"
+                | "continue"
+                | "and"
+                | "or"
+                | "not"
+                | "is"
+                | "None"
+                | "True"
+                | "False"
+                | "async"
+                | "await"
+        ),
+        SupportedLang::Bash => matches!(
+            text,
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "while"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+                | "in"
+                | "function"
+                | "export"
+                | "local"
+                | "return"
+                | "exit"
+        ),
+        SupportedLang::Json => matches!(text, "true" | "false" | "null"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_embedded_c_code() {
+        let code = r#"
+// UART init
+typedef struct {
+    uint32_t baudrate;
+    uint16_t flags;
+} UartConfig_t;
+
+volatile uint32_t g_uart_errors = 0;
+
+void UART_Init(UartConfig_t *cfg) {
+    uint32_t local_mask = 0x1C200;
+    if (cfg->baudrate == local_mask) {
+        g_uart_errors++;
+        return;
+    }
+}
+"#;
+        let spans = highlight_code("c", code);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().any(|s| s.kind == "comment"));
+        assert!(spans.iter().any(|s| s.kind == "keyword"));
+        assert!(spans.iter().any(|s| s.kind == "type"));
+        assert!(spans.iter().any(|s| s.kind == "number"));
+        assert!(spans.iter().any(|s| s.kind == "function"));
+        assert!(spans.iter().any(|s| s.kind == "operator"));
+
+        let kind_of = |needle: &str| {
+            let start = code.rfind(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+        assert_eq!(kind_of("cfg"), Some("parameter"));
+        assert_eq!(kind_of("local_mask"), Some("variable"));
+        assert_eq!(kind_of("g_uart_errors"), Some("global"));
+    }
+
+    #[test]
+    fn tolerates_truncated_c_snippet_without_panic() {
+        let broken = "void foo(uint32_t a {\n  if (a == 0xFF) {\n";
+        let spans = highlight_code("c", broken);
+        assert!(spans.iter().any(|s| s.kind == "number"));
+    }
+
+    #[test]
+    fn distinguishes_foc_params_locals_macros_and_globals() {
+        let code = r#"
+void FOC_StepCurrentLoop(MotorState_t *motor, const FocMotorConfig_t *cfg) {
+    uint16_t ccr_abc[3] = { 2100U, 2100U, 2100U };
+    uint32_t reg_snapshot = 0x000000A1U;
+    if (motor->vbus_mv > VBUS_LIMIT_MV) {
+        FOC_ApplyFaultPolicy(motor, FAULT_OVER_VOLTAGE);
+        g_tim1_bdtr_shadow &= ~reg_snapshot;
+    }
+#ifdef FOC_ENABLE_FIELD_WEAKENING
+    (void)cfg->pole_pairs;
+    (void)ccr_abc;
+#endif
+}
+"#;
+        let spans = highlight_code("c", code);
+        let kind_of = |needle: &str| {
+            let start = code.rfind(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+        assert_eq!(kind_of("motor"), Some("parameter"));
+        assert_eq!(kind_of("cfg"), Some("parameter"));
+        assert_eq!(kind_of("reg_snapshot"), Some("variable"));
+        assert_eq!(kind_of("ccr_abc"), Some("variable"));
+        assert_eq!(kind_of("VBUS_LIMIT_MV"), Some("preproc"));
+        assert_eq!(kind_of("FAULT_OVER_VOLTAGE"), Some("preproc"));
+        assert_eq!(kind_of("FOC_ENABLE_FIELD_WEAKENING"), Some("preproc"));
+        assert_eq!(kind_of("g_tim1_bdtr_shadow"), Some("global"));
+        assert_eq!(kind_of("pole_pairs"), Some("property"));
+        assert_eq!(kind_of("void"), Some("keyword"));
+        assert_eq!(kind_of("uint32_t"), Some("builtin-type"));
+        assert_eq!(kind_of("MotorState_t"), Some("type"));
+        assert_eq!(kind_of("FocMotorConfig_t"), Some("type"));
+    }
+
+    #[test]
+    fn highlights_embedded_compiler_extension_keywords_as_keyword() {
+        let code = r#"
+typedef struct __attribute__((packed)) {
+    uint8_t node_id;
+    int16_t iq_ma;
+} CanTelemetryFrame_t;
+
+__weak __inline void HAL_Tick(void) {
+    __asm__ __volatile__("nop");
+}
+
+#ifdef __INT32_TYPE__
+typedef __INT32_TYPE__ int32_t;
+#endif
+"#;
+        let spans = highlight_code("c", code);
+        let kind_of = |needle: &str| {
+            let start = code.rfind(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+        assert_eq!(kind_of("__attribute__"), Some("keyword"));
+        assert_eq!(kind_of("__weak"), Some("keyword"));
+        assert_eq!(kind_of("__inline"), Some("keyword"));
+        assert_eq!(kind_of("__asm__"), Some("keyword"));
+        assert_eq!(kind_of("__volatile__"), Some("keyword"));
+        assert_eq!(kind_of("__INT32_TYPE__"), Some("preproc"));
+        assert_eq!(kind_of("int32_t"), Some("builtin-type"));
+        assert_eq!(kind_of("CanTelemetryFrame_t"), Some("type"));
+        assert_ne!(kind_of("packed"), Some("type"));
+    }
+
+    #[test]
+    fn region_fragment_never_miscolors_locals_as_globals_and_inherits_anchor_scopes() {
+        let full_file = r#"
+volatile uint32_t g_tim1_bdtr_shadow = 0;
+
+uint8_t FOC_ComputeSvpwmSector(int32_t v_alpha, int32_t v_beta, uint16_t *ccr_abc) {
+    const int32_t sqrt3_q10 = 1774;
+    int32_t u1 = v_beta;
+    int32_t u2 = ((sqrt3_q10 * v_alpha) >> 10);
+    if (u1 > 0) {
+        g_tim1_bdtr_shadow |= 1U;
+    }
+    ccr_abc[0] = (uint16_t)u2;
+    return 1U;
+}
+"#;
+        // Drifted region excerpt (1773 instead of 1774, no function header)
+        let region_snippet = r#"const int32_t sqrt3_q10 = 1773;
+int32_t u1 = v_beta;
+int32_t u2 = ((sqrt3_q10 * v_alpha) >> 10);
+if (u1 > 0) {
+    g_tim1_bdtr_shadow |= 1U;
+}
+ccr_abc[0] = (uint16_t)u2;
+return 1U;"#;
+
+        // 1. Even WITHOUT anchor file, function-body fragment treats sqrt3_q10/u1 as local variable, NOT global
+        let standalone = highlight_code("c", region_snippet);
+        let standalone_kind = |needle: &str| {
+            let start = region_snippet.rfind(needle).unwrap();
+            standalone
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+        assert_eq!(standalone_kind("sqrt3_q10"), Some("variable"));
+        assert_eq!(standalone_kind("u1"), Some("variable"));
+        assert_eq!(standalone_kind("g_tim1_bdtr_shadow"), Some("global"));
+
+        // 2. WITH anchor file, region excerpt also inherits real enclosing function params & file globals
+        let anchored = highlight_code_with_anchor("c", region_snippet, Some(full_file), None);
+        let anchored_kind = |needle: &str| {
+            let start = region_snippet.rfind(needle).unwrap();
+            anchored
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+        assert_eq!(anchored_kind("sqrt3_q10"), Some("variable"));
+        assert_eq!(anchored_kind("v_alpha"), Some("parameter"));
+        assert_eq!(anchored_kind("v_beta"), Some("parameter"));
+        assert_eq!(anchored_kind("ccr_abc"), Some("parameter"));
+        assert_eq!(anchored_kind("g_tim1_bdtr_shadow"), Some("global"));
+    }
+}

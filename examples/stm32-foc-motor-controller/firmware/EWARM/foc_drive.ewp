@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <configuration>
+    <name>Release_STM32F407</name>
+    <settings>
+      <name>ICCARM</name>
+      <data>
+        <option>
+          <name>CCDefines</name>
+          <state>USE_HAL_DRIVER</state>
+          <state>STM32F407xx</state>
+          <state>FOC_ENABLE_FIELD_WEAKENING=1</state>
+          <state>CAN_TELEMETRY_ENABLE=1</state>
+        </option>
+        <option>
+          <name>CCIncludePath2</name>
+          <state>$PROJ_DIR$/../Core/Inc</state>
+        </option>
+      </data>
+    </settings>
+  </configuration>
+  <group>
+    <name>Core</name>
+    <file><name>$PROJ_DIR$/../Core/Src/foc_core.c</name></file>
+    <file><name>$PROJ_DIR$/../Core/Src/can_proto.c</name></file>
+    <file><name>$PROJ_DIR$/../Core/Src/encoder_spi.c</name></file>
+  </group>
+</project>

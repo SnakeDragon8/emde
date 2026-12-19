@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Targets>
+    <Target>
+      <TargetName>STM32F407_FOC_DRIVE</TargetName>
+      <TargetOption>
+        <TargetCommonOption>
+          <Device>STM32F407VGTx</Device>
+        </TargetCommonOption>
+        <TargetArmAds>
+          <Cads>
+            <VariousControls>
+              <Define>USE_HAL_DRIVER, STM32F407xx, FOC_ENABLE_FIELD_WEAKENING=1, CAN_TELEMETRY_ENABLE=1</Define>
+              <IncludePath>../Core/Inc</IncludePath>
+            </VariousControls>
+          </Cads>
+        </TargetArmAds>
+      </TargetOption>
+      <Groups>
+        <Group>
+          <GroupName>Application/FOC</GroupName>
+          <Files>
+            <File><FilePath>../Core/Src/foc_core.c</FilePath></File>
+            <File><FilePath>../Core/Src/can_proto.c</FilePath></File>
+            <File><FilePath>../Core/Src/encoder_spi.c</FilePath></File>
+          </Files>
+        </Group>
+      </Groups>
+    </Target>
+  </Targets>
+</Project>

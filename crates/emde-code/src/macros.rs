@@ -1,0 +1,1510 @@
+use crate::cache::{
+    get_cached_project_defines, hash_cli_defines, put_cached_project_defines, scan_project_files,
+    CachedEnumFileIndex, CachedEnumerator, CachedFile, CachedMacroDef,
+};
+use crate::{with_parser, SupportedLang};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use tree_sitter::Node;
+
+#[derive(Debug, Clone)]
+pub struct MacroDef {
+    pub name: String,
+    pub params: Option<Vec<String>>,
+    pub body: String,
+    pub source_file: Option<String>,
+    pub source_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroEvalResult {
+    pub name: String,
+    pub raw_body: String,
+    pub expanded: String,
+    pub numeric_value: Option<i64>,
+    pub hex_value: Option<String>,
+    pub source_file: Option<String>,
+    pub source_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InactiveRegion {
+    pub start_line: usize, // 1-based inclusive
+    pub end_line: usize,   // 1-based inclusive
+    pub condition: String,
+}
+
+fn define_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?(?:\s+(.*))?$").unwrap()
+    })
+}
+
+fn defined_paren_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bdefined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)").unwrap())
+}
+
+fn defined_bare_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bdefined\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap())
+}
+
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+#[inline]
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn parse_cached_defines_from_str(source: &str) -> Vec<CachedMacroDef> {
+    if !source.contains("#define") && !source.contains("#") {
+        return Vec::new();
+    }
+    let def_re = define_re();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed_start = lines[i].trim_start();
+        if !trimmed_start.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let line_no = i + 1;
+        let has_cont = lines[i].trim_end().ends_with('\\');
+        let owned_combined;
+        let line_ref: &str = if has_cont {
+            let mut combined = lines[i].to_string();
+            while combined.trim_end().ends_with('\\') && i + 1 < lines.len() {
+                combined = combined.trim_end().trim_end_matches('\\').to_string();
+                i += 1;
+                combined.push(' ');
+                combined.push_str(lines[i].trim());
+            }
+            owned_combined = combined;
+            &owned_combined
+        } else {
+            lines[i]
+        };
+
+        if let Some(caps) = def_re.captures(line_ref) {
+            let name = caps.get(1).unwrap().as_str().to_string();
+            let params = caps.get(2).map(|m| {
+                let inner = m.as_str().trim_start_matches('(').trim_end_matches(')');
+                inner
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            });
+            let raw_body = caps
+                .get(3)
+                .map(|m| strip_line_comment(m.as_str()).trim().to_string())
+                .unwrap_or_default();
+
+            out.push(CachedMacroDef {
+                name,
+                params,
+                body: raw_body,
+                source_line: line_no,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+fn cached_defines_for_file(file: &CachedFile) -> &Arc<Vec<CachedMacroDef>> {
+    file.defines
+        .get_or_init(|| Arc::new(parse_cached_defines_from_str(&file.content)))
+}
+
+/// Extract `#define` definitions from C/C++ text (supporting backslash line continuations).
+pub fn parse_defines_from_source(
+    source: &str,
+    rel_path: Option<&str>,
+    out: &mut HashMap<String, MacroDef>,
+) {
+    for item in parse_cached_defines_from_str(source) {
+        out.insert(
+            item.name.clone(),
+            MacroDef {
+                name: item.name,
+                params: item.params,
+                body: item.body,
+                source_file: rel_path.map(String::from),
+                source_line: Some(item.source_line),
+            },
+        );
+    }
+}
+
+fn strip_line_comment(s: &str) -> &str {
+    let s = s.split("//").next().unwrap_or(s);
+    if let Some(idx) = s.find("/*") {
+        &s[..idx]
+    } else {
+        s
+    }
+}
+
+/// Shared, cache-backed macro collection avoiding unnecessary `HashMap` cloning on warm hits
+/// when `current_code` introduces no `#define` directives.
+pub fn collect_project_defines_shared(
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    cli_defines: &[(String, String)],
+    current_code: Option<&str>,
+) -> Arc<HashMap<String, MacroDef>> {
+    let search_root = project_root.unwrap_or(workspace_root);
+    let scanned = scan_project_files(search_root, 180);
+    let loaded_files = &scanned.files;
+
+    let cli_hash = hash_cli_defines(cli_defines);
+    let fingerprint = scanned.files_fingerprint;
+
+    let base_map = if let Some(hit) =
+        get_cached_project_defines(workspace_root, search_root, cli_hash, fingerprint)
+    {
+        hit
+    } else {
+        let mut map = HashMap::new();
+        for cf in loaded_files.iter() {
+            if !cf.has_define {
+                continue;
+            }
+            let rel = cf
+                .path
+                .strip_prefix(workspace_root)
+                .or_else(|_| cf.path.strip_prefix(search_root))
+                .unwrap_or(&cf.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for item in cached_defines_for_file(cf).iter() {
+                map.insert(
+                    item.name.clone(),
+                    MacroDef {
+                        name: item.name.clone(),
+                        params: item.params.clone(),
+                        body: item.body.clone(),
+                        source_file: Some(rel.clone()),
+                        source_line: Some(item.source_line),
+                    },
+                );
+            }
+        }
+        for (k, v) in cli_defines {
+            map.insert(
+                k.clone(),
+                MacroDef {
+                    name: k.clone(),
+                    params: None,
+                    body: v.clone(),
+                    source_file: Some("workspace / IDE -D".to_string()),
+                    source_line: None,
+                },
+            );
+        }
+        let shared = Arc::new(map);
+        put_cached_project_defines(
+            workspace_root,
+            search_root,
+            cli_hash,
+            fingerprint,
+            Arc::clone(&shared),
+        );
+        shared
+    };
+
+    if let Some(code) = current_code {
+        if code.contains("#define") {
+            let mut merged = (*base_map).clone();
+            parse_defines_from_source(code, Some("当前代码块"), &mut merged);
+            return Arc::new(merged);
+        }
+    }
+
+    base_map
+}
+
+/// Collect macros from project defines (`-D`), project `.h`/`.c` files, and the active code block.
+pub fn collect_project_defines(
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    cli_defines: &[(String, String)],
+    current_code: Option<&str>,
+) -> HashMap<String, MacroDef> {
+    let shared = collect_project_defines_shared(workspace_root, project_root, cli_defines, current_code);
+    Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone())
+}
+
+fn substitute_macro_params(body: &str, params: &[String], args: &[String]) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut prev_is_word = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !prev_is_word && is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &body[start..i];
+            if let Some(pos) = params.iter().position(|p| p == ident) {
+                out.push_str(&body[last..start]);
+                out.push('(');
+                out.push_str(&args[pos]);
+                out.push(')');
+                last = i;
+            }
+            prev_is_word = true;
+        } else {
+            prev_is_word = is_ident_continue(b);
+            i += 1;
+        }
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+trait MacroLookup {
+    fn get_macro(&self, name: &str) -> Option<&MacroDef>;
+    fn has_macro(&self, name: &str) -> bool {
+        self.get_macro(name).is_some()
+    }
+}
+
+impl MacroLookup for HashMap<String, MacroDef> {
+    #[inline]
+    fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+        self.get(name)
+    }
+}
+
+struct CombinedLookup<'a> {
+    primary: &'a HashMap<String, MacroDef>,
+    fallback: &'a HashMap<String, MacroDef>,
+}
+
+impl<'a> MacroLookup for CombinedLookup<'a> {
+    #[inline]
+    fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+        self.primary.get(name).or_else(|| self.fallback.get(name))
+    }
+}
+
+struct OverlayLookup<'a> {
+    base: &'a HashMap<String, MacroDef>,
+    overrides: &'a HashMap<String, Option<MacroDef>>,
+}
+
+impl<'a> MacroLookup for OverlayLookup<'a> {
+    #[inline]
+    fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+        match self.overrides.get(name) {
+            Some(opt) => opt.as_ref(),
+            None => self.base.get(name),
+        }
+    }
+}
+
+fn expand_macro_expr_lookup<L: MacroLookup>(
+    expr: &str,
+    defines: &L,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+) -> String {
+    if depth >= 16 {
+        return expr.to_string();
+    }
+    let bytes = expr.as_bytes();
+    let mut result = String::with_capacity(expr.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut prev_is_word = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !prev_is_word && is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let end = i;
+            let name = &expr[start..end];
+            prev_is_word = true;
+
+            if !visiting.contains(name) {
+                if let Some(def) = defines.get_macro(name) {
+                    if let Some(ref params) = def.params {
+                        let mut p = end;
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p < bytes.len() && bytes[p] == b'(' {
+                            if let Some((args, close_end)) = parse_macro_call_args(expr, p) {
+                                if args.len() == params.len() {
+                                    let substituted = substitute_macro_params(&def.body, params, &args);
+                                    visiting.insert(name.to_string());
+                                    let expanded = expand_macro_expr_lookup(
+                                        &substituted,
+                                        defines,
+                                        depth + 1,
+                                        visiting,
+                                    );
+                                    visiting.remove(name);
+                                    result.push_str(&expr[last..start]);
+                                    result.push_str(&expanded);
+                                    last = close_end;
+                                    i = close_end;
+                                    prev_is_word = false;
+                                    continue;
+                                }
+                            }
+                        }
+                    } else if !def.body.is_empty() {
+                        visiting.insert(name.to_string());
+                        let expanded =
+                            expand_macro_expr_lookup(&def.body, defines, depth + 1, visiting);
+                        visiting.remove(name);
+                        result.push_str(&expr[last..start]);
+                        result.push_str(&expanded);
+                        last = end;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            prev_is_word = is_ident_continue(b);
+            i += 1;
+        }
+    }
+
+    if last == 0 {
+        expr.to_string()
+    } else {
+        result.push_str(&expr[last..]);
+        result
+    }
+}
+
+/// Expand object-like and simple function-like macros recursively with cycle guard.
+pub fn expand_macro_expr(
+    expr: &str,
+    defines: &HashMap<String, MacroDef>,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+) -> String {
+    expand_macro_expr_lookup(expr, defines, depth, visiting)
+}
+
+fn parse_macro_call_args(src: &str, open_paren: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut args = Vec::new();
+    let mut cur_start = open_paren + 1;
+    let mut i = open_paren;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let slice = src[cur_start..i].trim();
+                    if !slice.is_empty() || !args.is_empty() {
+                        args.push(slice.to_string());
+                    }
+                    return Some((args, i + 1));
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(src[cur_start..i].trim().to_string());
+                cur_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Evaluate a macro name (or short expression) into expanded text + optional constant integer value.
+pub fn evaluate_macro(
+    name: &str,
+    defines: &HashMap<String, MacroDef>,
+) -> Option<MacroEvalResult> {
+    let def = defines.get(name)?;
+    let mut visiting = HashSet::new();
+    visiting.insert(name.to_string());
+    let expanded = if def.params.is_some() {
+        def.body.clone()
+    } else if def.body.is_empty() {
+        "1 (flag)".to_string()
+    } else {
+        expand_macro_expr(&def.body, defines, 0, &mut visiting)
+    };
+
+    let numeric_value = if def.params.is_some() {
+        None
+    } else if def.body.is_empty() {
+        Some(1)
+    } else {
+        eval_c_const_expr(&expanded).and_then(|v| i64::try_from(v).ok())
+    };
+
+    let hex_value = numeric_value.map(|v| {
+        if v >= 0 {
+            format!("0x{:X}", v as u64)
+        } else {
+            format!("-0x{:X}", v.unsigned_abs())
+        }
+    });
+
+    Some(MacroEvalResult {
+        name: def.name.clone(),
+        raw_body: if let Some(ref p) = def.params {
+            format!("({}) {}", p.join(", "), def.body)
+        } else {
+            def.body.clone()
+        },
+        expanded,
+        numeric_value,
+        hex_value,
+        source_file: def.source_file.clone(),
+        source_line: def.source_line,
+    })
+}
+
+fn extract_raw_enums_from_source(source: &str) -> CachedEnumFileIndex {
+    let mut groups = Vec::new();
+    let mut names = HashSet::new();
+    if !source.contains("enum") {
+        return CachedEnumFileIndex { groups, names };
+    }
+    let Some(tree) = with_parser(SupportedLang::C, |parser| parser.parse(source, None)).flatten() else {
+        return CachedEnumFileIndex { groups, names };
+    };
+    let bytes = source.as_bytes();
+
+    fn walk_enums(
+        node: Node,
+        bytes: &[u8],
+        groups: &mut Vec<Vec<CachedEnumerator>>,
+        names: &mut HashSet<String>,
+    ) {
+        if node.kind() == "enum_specifier" {
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut group = Vec::new();
+                let mut cur = body.walk();
+                for child in body.children(&mut cur) {
+                    if child.kind() != "enumerator" {
+                        continue;
+                    }
+                    let Some(name_node) = child.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let Ok(name_raw) = name_node.utf8_text(bytes) else {
+                        continue;
+                    };
+                    let name = name_raw.trim().to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let line_no = child.start_position().row + 1;
+                    let raw_expr = child
+                        .child_by_field_name("value")
+                        .and_then(|v| v.utf8_text(bytes).ok())
+                        .map(|s| strip_line_comment(s).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    names.insert(name.clone());
+                    group.push(CachedEnumerator {
+                        name,
+                        raw_expr,
+                        line_no,
+                    });
+                }
+                if !group.is_empty() {
+                    groups.push(group);
+                }
+            }
+            return;
+        }
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            walk_enums(ch, bytes, groups, names);
+        }
+    }
+
+    walk_enums(tree.root_node(), bytes, &mut groups, &mut names);
+    CachedEnumFileIndex { groups, names }
+}
+
+fn cached_enums_for_file(file: &CachedFile) -> &Arc<CachedEnumFileIndex> {
+    file.enums
+        .get_or_init(|| Arc::new(extract_raw_enums_from_source(&file.content)))
+}
+
+fn materialize_enum_groups(
+    groups: &[Vec<CachedEnumerator>],
+    rel_path: Option<&str>,
+    defines: &HashMap<String, MacroDef>,
+    out: &mut HashMap<String, MacroDef>,
+) {
+    for group in groups {
+        let mut next_val: i128 = 0;
+        for item in group {
+            let (val_opt, body_str) = if let Some(ref expr) = item.raw_expr {
+                let lookup = CombinedLookup {
+                    primary: defines,
+                    fallback: out,
+                };
+                let mut visiting = HashSet::new();
+                visiting.insert(item.name.clone());
+                let expanded = expand_macro_expr_lookup(expr, &lookup, 0, &mut visiting);
+                let evaluated = eval_c_const_expr(&expanded);
+                (evaluated, expr.clone())
+            } else {
+                (Some(next_val), next_val.to_string())
+            };
+
+            if let Some(v) = val_opt {
+                next_val = v.saturating_add(1);
+            } else {
+                next_val = next_val.saturating_add(1);
+            }
+
+            out.insert(
+                item.name.clone(),
+                MacroDef {
+                    name: item.name.clone(),
+                    params: None,
+                    body: body_str,
+                    source_file: rel_path.map(String::from),
+                    source_line: Some(item.line_no),
+                },
+            );
+        }
+    }
+}
+
+/// Extract C/C++ `enum` enumerators (including explicit expressions & implicit auto-incrementing
+/// values) using Tree-sitter AST so selecting enum constants (e.g. `FOC_MODE_OPEN_LOOP`) surfaces
+/// the unified HEX / DEC / BIN + Bit Inspector dashboard without polluting `#ifdef` macros.
+pub fn parse_enum_constants_from_source(
+    source: &str,
+    rel_path: Option<&str>,
+    defines: &HashMap<String, MacroDef>,
+    out: &mut HashMap<String, MacroDef>,
+) {
+    if !source.contains("enum") {
+        return;
+    }
+    let idx = extract_raw_enums_from_source(source);
+    materialize_enum_groups(&idx.groups, rel_path, defines, out);
+}
+
+fn evaluate_macro_lookup<L: MacroLookup>(name: &str, defines: &L) -> Option<MacroEvalResult> {
+    let def = defines.get_macro(name)?;
+    let mut visiting = HashSet::new();
+    visiting.insert(name.to_string());
+    let expanded = if def.params.is_some() {
+        def.body.clone()
+    } else if def.body.is_empty() {
+        "1 (flag)".to_string()
+    } else {
+        expand_macro_expr_lookup(&def.body, defines, 0, &mut visiting)
+    };
+
+    let numeric_value = if def.params.is_some() {
+        None
+    } else if def.body.is_empty() {
+        Some(1)
+    } else {
+        eval_c_const_expr(&expanded).and_then(|v| i64::try_from(v).ok())
+    };
+
+    let hex_value = numeric_value.map(|v| {
+        if v >= 0 {
+            format!("0x{:X}", v as u64)
+        } else {
+            format!("-0x{:X}", v.unsigned_abs())
+        }
+    });
+
+    Some(MacroEvalResult {
+        name: def.name.clone(),
+        raw_body: if let Some(ref p) = def.params {
+            format!("({}) {}", p.join(", "), def.body)
+        } else {
+            def.body.clone()
+        },
+        expanded,
+        numeric_value,
+        hex_value,
+        source_file: def.source_file.clone(),
+        source_line: def.source_line,
+    })
+}
+
+/// Evaluate a C `enum` constant across project headers/sources and active code block.
+pub fn evaluate_enum_constant(
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    name: &str,
+    defines: &HashMap<String, MacroDef>,
+    current_code: Option<&str>,
+) -> Option<MacroEvalResult> {
+    let search_root = project_root.unwrap_or(workspace_root);
+    let scanned = scan_project_files(search_root, 180);
+
+    // Check current_code first if it declares `enum` and contains `name` (highest precedence)
+    let mut snippet_idx: Option<CachedEnumFileIndex> = None;
+    let mut found_anywhere = false;
+    if let Some(code) = current_code {
+        if code.contains("enum") && code.contains(name) {
+            let idx = extract_raw_enums_from_source(code);
+            if idx.names.contains(name) {
+                found_anywhere = true;
+            }
+            snippet_idx = Some(idx);
+        }
+    }
+
+    // Scan cached file enum indices; only Tree-sitter parse files that contain both "enum" and `name`
+    // (or have already been indexed), returning `None` in microseconds for non-enum hovers!
+    let mut matched_files: Vec<(Arc<CachedFile>, Arc<CachedEnumFileIndex>)> = Vec::new();
+    for cf in scanned.files.iter() {
+        if !cf.has_enum {
+            continue;
+        }
+        if cf.enums.get().is_none() && !cf.content.contains(name) {
+            continue;
+        }
+        let idx = Arc::clone(cached_enums_for_file(cf));
+        if idx.names.contains(name) {
+            found_anywhere = true;
+            matched_files.push((Arc::clone(cf), idx));
+        }
+    }
+
+    if !found_anywhere {
+        return None;
+    }
+
+    let mut enums: HashMap<String, MacroDef> = HashMap::new();
+    for (cf, idx) in &matched_files {
+        let rel = cf
+            .path
+            .strip_prefix(workspace_root)
+            .or_else(|_| cf.path.strip_prefix(search_root))
+            .unwrap_or(&cf.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        materialize_enum_groups(&idx.groups, Some(&rel), defines, &mut enums);
+    }
+    if let Some(ref idx) = snippet_idx {
+        materialize_enum_groups(&idx.groups, Some("当前代码块"), defines, &mut enums);
+    }
+
+    if !enums.contains_key(name) {
+        return None;
+    }
+    let lookup = CombinedLookup {
+        primary: &enums,
+        fallback: defines,
+    };
+    let result = evaluate_macro_lookup(name, &lookup);
+    if result.as_ref().is_some_and(|r| r.numeric_value.is_some()) {
+        return result;
+    }
+    // Cross-file enum dependency fallback: if this enumerator's expression referenced an enum
+    // declared in another project header, materialize the remaining enum files and re-evaluate.
+    let mut all_enums = HashMap::new();
+    for cf in scanned.files.iter() {
+        if !cf.has_enum {
+            continue;
+        }
+        let idx = cached_enums_for_file(cf);
+        let rel = cf
+            .path
+            .strip_prefix(workspace_root)
+            .or_else(|_| cf.path.strip_prefix(search_root))
+            .unwrap_or(&cf.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        materialize_enum_groups(&idx.groups, Some(&rel), defines, &mut all_enums);
+    }
+    if let Some(idx) = snippet_idx {
+        materialize_enum_groups(&idx.groups, Some("当前代码块"), defines, &mut all_enums);
+    }
+    let full_lookup = CombinedLookup {
+        primary: &all_enums,
+        fallback: defines,
+    };
+    evaluate_macro_lookup(name, &full_lookup).or(result)
+}
+
+/// Start a translation unit with external macros only. The directive scanner
+/// applies the open buffer's defines in order, including its own header guard.
+pub fn file_predefines(
+    project: Arc<HashMap<String, MacroDef>>,
+    path: &str,
+) -> Arc<HashMap<String, MacroDef>> {
+    if !project.values().any(|def| def.source_file.as_deref() == Some(path)) {
+        return project;
+    }
+    let mut external = project;
+    Arc::make_mut(&mut external).retain(|_, def| def.source_file.as_deref() != Some(path));
+    external
+}
+
+/// Analyze `#if` / `#ifdef` / `#ifndef` / `#elif` / `#else` / `#endif` directives in `code`
+/// and return 1-based inactive line ranges for CodeMirror dimming.
+pub fn find_inactive_regions(
+    code: &str,
+    project_defines: &HashMap<String, MacroDef>,
+) -> Vec<InactiveRegion> {
+    if !code.contains('#') {
+        return Vec::new();
+    }
+
+    #[derive(Debug, Clone)]
+    struct Frame {
+        parent_active: bool,
+        branch_taken: bool,
+        currently_active: bool,
+        inactive_start: Option<usize>,
+        condition: String,
+    }
+
+    let mut local_overrides: HashMap<String, Option<MacroDef>> = HashMap::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut regions: Vec<InactiveRegion> = Vec::new();
+
+    let is_active = |st: &[Frame]| st.last().map(|f| f.currently_active).unwrap_or(true);
+
+    for (idx, raw_line) in code.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+
+        if !trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = trimmed.trim_start_matches('#').trim();
+        let (directive, arg) = match rest.find(char::is_whitespace) {
+            Some(pos) => (&rest[..pos], strip_line_comment(&rest[pos..]).trim()),
+            None => (rest, ""),
+        };
+
+        match directive {
+            "ifdef" | "ifndef" | "if" => {
+                let parent_active = is_active(&stack);
+                let cond_true = if !parent_active {
+                    false
+                } else {
+                    let lookup = OverlayLookup {
+                        base: project_defines,
+                        overrides: &local_overrides,
+                    };
+                    match directive {
+                        "ifdef" => lookup.has_macro(arg.split_whitespace().next().unwrap_or("")),
+                        "ifndef" => !lookup.has_macro(arg.split_whitespace().next().unwrap_or("")),
+                        "if" => eval_preproc_condition(arg, &lookup),
+                        _ => true,
+                    }
+                };
+                let cur_active = parent_active && cond_true;
+                stack.push(Frame {
+                    parent_active,
+                    branch_taken: cond_true,
+                    currently_active: cur_active,
+                    inactive_start: if parent_active && !cur_active {
+                        Some(line_no + 1)
+                    } else {
+                        None
+                    },
+                    condition: format!("#{directive} {arg}").trim().to_string(),
+                });
+            }
+            "elif" => {
+                if let Some(frame) = stack.last_mut() {
+                    if let Some(s) = frame.inactive_start.take() {
+                        if line_no > s {
+                            regions.push(InactiveRegion {
+                                start_line: s,
+                                end_line: line_no - 1,
+                                condition: frame.condition.clone(),
+                            });
+                        }
+                    }
+                    let lookup = OverlayLookup {
+                        base: project_defines,
+                        overrides: &local_overrides,
+                    };
+                    let cond_true = frame.parent_active
+                        && !frame.branch_taken
+                        && eval_preproc_condition(arg, &lookup);
+                    if cond_true {
+                        frame.branch_taken = true;
+                    }
+                    frame.currently_active = cond_true;
+                    frame.condition = format!("#elif {arg}");
+                    if frame.parent_active && !frame.currently_active {
+                        frame.inactive_start = Some(line_no + 1);
+                    }
+                }
+            }
+            "else" => {
+                if let Some(frame) = stack.last_mut() {
+                    if let Some(s) = frame.inactive_start.take() {
+                        if line_no > s {
+                            regions.push(InactiveRegion {
+                                start_line: s,
+                                end_line: line_no - 1,
+                                condition: frame.condition.clone(),
+                            });
+                        }
+                    }
+                    frame.currently_active = frame.parent_active && !frame.branch_taken;
+                    frame.branch_taken = true;
+                    frame.condition = format!("#else ({})", frame.condition);
+                    if frame.parent_active && !frame.currently_active {
+                        frame.inactive_start = Some(line_no + 1);
+                    }
+                }
+            }
+            "endif" => {
+                if let Some(frame) = stack.pop() {
+                    if let Some(s) = frame.inactive_start {
+                        if line_no > s {
+                            regions.push(InactiveRegion {
+                                start_line: s,
+                                end_line: line_no - 1,
+                                condition: frame.condition,
+                            });
+                        }
+                    }
+                }
+            }
+            "define" if is_active(&stack) => {
+                for item in parse_cached_defines_from_str(raw_line) {
+                    local_overrides.insert(
+                        item.name.clone(),
+                        Some(MacroDef {
+                            name: item.name,
+                            params: item.params,
+                            body: item.body,
+                            source_file: Some("当前代码块".to_string()),
+                            source_line: Some(line_no),
+                        }),
+                    );
+                }
+            }
+            "undef" if is_active(&stack) => {
+                let sym = arg.split_whitespace().next().unwrap_or("");
+                if !sym.is_empty() {
+                    local_overrides.insert(sym.to_string(), None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    regions.sort_by_key(|r| (r.start_line, r.end_line));
+    regions
+}
+
+fn replace_undef_idents_for_if(expanded: &str) -> String {
+    let bytes = expanded.as_bytes();
+    let mut out = String::with_capacity(expanded.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut prev_is_word = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !prev_is_word && is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let ident = &expanded[start..i];
+            out.push_str(&expanded[last..start]);
+            out.push_str(match ident {
+                "true" => "1",
+                "false" => "0",
+                _ => "0",
+            });
+            last = i;
+            prev_is_word = true;
+        } else {
+            prev_is_word = is_ident_continue(b);
+            i += 1;
+        }
+    }
+    if last == 0 {
+        expanded.to_string()
+    } else {
+        out.push_str(&expanded[last..]);
+        out
+    }
+}
+
+fn eval_preproc_condition<L: MacroLookup>(expr: &str, defines: &L) -> bool {
+    let resolved_defined: std::borrow::Cow<'_, str> = if expr.contains("defined") {
+        let step1 = defined_paren_re().replace_all(expr, |caps: &regex::Captures| {
+            if defines.has_macro(&caps[1]) {
+                "1"
+            } else {
+                "0"
+            }
+        });
+        let step2 = defined_bare_re().replace_all(&step1, |caps: &regex::Captures| {
+            if defines.has_macro(&caps[1]) {
+                "1"
+            } else {
+                "0"
+            }
+        });
+        std::borrow::Cow::Owned(step2.into_owned())
+    } else {
+        std::borrow::Cow::Borrowed(expr)
+    };
+
+    let mut visiting = HashSet::new();
+    let expanded = expand_macro_expr_lookup(&resolved_defined, defines, 0, &mut visiting);
+    let numeric_ready = replace_undef_idents_for_if(&expanded);
+
+    eval_c_const_expr(&numeric_ready).map(|v| v != 0).unwrap_or(true)
+}
+
+// ==================== Recursive-Descent C Constant Integer Expression Evaluator ====================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Num(i128),
+    LParen,
+    RParen,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Tilde,
+    Bang,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    AndAnd,
+    OrOr,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Question,
+    Colon,
+}
+
+fn tokenize_c_expr(input: &str) -> Option<Vec<Tok>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Skip simple C integer casts like `(uint32_t)` or `(int)`
+        if c == b'(' {
+            let rem = &input[i + 1..];
+            if let Some(close) = rem.find(')') {
+                let inner = rem[..close].trim();
+                if matches!(
+                    inner,
+                    "uint8_t"
+                        | "uint16_t"
+                        | "uint32_t"
+                        | "uint64_t"
+                        | "int8_t"
+                        | "int16_t"
+                        | "int32_t"
+                        | "int64_t"
+                        | "unsigned"
+                        | "unsigned int"
+                        | "unsigned long"
+                        | "int"
+                        | "long"
+                ) {
+                    i += close + 2;
+                    continue;
+                }
+            }
+            out.push(Tok::LParen);
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            if c == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let digits = input[start + 2..i].replace('_', "");
+                let val = i128::from_str_radix(&digits, 16).ok()?;
+                while i < bytes.len() && matches!(bytes[i], b'u' | b'U' | b'l' | b'L') {
+                    i += 1;
+                }
+                out.push(Tok::Num(val));
+                continue;
+            }
+            if c == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'b' | b'B') {
+                i += 2;
+                while i < bytes.len() && matches!(bytes[i], b'0' | b'1' | b'_') {
+                    i += 1;
+                }
+                let digits = input[start + 2..i].replace('_', "");
+                let val = i128::from_str_radix(&digits, 2).ok()?;
+                while i < bytes.len() && matches!(bytes[i], b'u' | b'U' | b'l' | b'L') {
+                    i += 1;
+                }
+                out.push(Tok::Num(val));
+                continue;
+            }
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let digits = input[start..i].replace('_', "");
+            let val = if digits.starts_with('0') && digits.len() > 1 {
+                i128::from_str_radix(&digits[1..], 8).ok()?
+            } else {
+                digits.parse::<i128>().ok()?
+            };
+            while i < bytes.len() && matches!(bytes[i], b'u' | b'U' | b'l' | b'L') {
+                i += 1;
+            }
+            out.push(Tok::Num(val));
+            continue;
+        }
+        // Two-char operators
+        let two = if i + 1 < bytes.len() {
+            Some(&bytes[i..i + 2])
+        } else {
+            None
+        };
+        if let Some(pair) = two {
+            let tok = match pair {
+                b"<<" => Some(Tok::Shl),
+                b">>" => Some(Tok::Shr),
+                b"&&" => Some(Tok::AndAnd),
+                b"||" => Some(Tok::OrOr),
+                b"==" => Some(Tok::EqEq),
+                b"!=" => Some(Tok::NotEq),
+                b"<=" => Some(Tok::Le),
+                b">=" => Some(Tok::Ge),
+                _ => None,
+            };
+            if let Some(t) = tok {
+                out.push(t);
+                i += 2;
+                continue;
+            }
+        }
+        let tok = match c {
+            b')' => Tok::RParen,
+            b'+' => Tok::Plus,
+            b'-' => Tok::Minus,
+            b'*' => Tok::Star,
+            b'/' => Tok::Slash,
+            b'%' => Tok::Percent,
+            b'~' => Tok::Tilde,
+            b'!' => Tok::Bang,
+            b'&' => Tok::Amp,
+            b'|' => Tok::Pipe,
+            b'^' => Tok::Caret,
+            b'<' => Tok::Lt,
+            b'>' => Tok::Gt,
+            b'?' => Tok::Question,
+            b':' => Tok::Colon,
+            _ => return None,
+        };
+        out.push(tok);
+        i += 1;
+    }
+
+    Some(out)
+}
+
+struct ExprParser<'a> {
+    toks: &'a [Tok],
+    pos: usize,
+}
+
+impl<'a> ExprParser<'a> {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+    fn next(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos)?.clone();
+        self.pos += 1;
+        Some(t)
+    }
+
+    fn parse_ternary(&mut self) -> Option<i128> {
+        let cond = self.parse_or_or()?;
+        if matches!(self.peek(), Some(Tok::Question)) {
+            self.next();
+            let then_v = self.parse_ternary()?;
+            if !matches!(self.next(), Some(Tok::Colon)) {
+                return None;
+            }
+            let else_v = self.parse_ternary()?;
+            return Some(if cond != 0 { then_v } else { else_v });
+        }
+        Some(cond)
+    }
+
+    fn parse_or_or(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_and_and()?;
+        while matches!(self.peek(), Some(Tok::OrOr)) {
+            self.next();
+            let rhs = self.parse_and_and()?;
+            lhs = if lhs != 0 || rhs != 0 { 1 } else { 0 };
+        }
+        Some(lhs)
+    }
+
+    fn parse_and_and(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_bitor()?;
+        while matches!(self.peek(), Some(Tok::AndAnd)) {
+            self.next();
+            let rhs = self.parse_bitor()?;
+            lhs = if lhs != 0 && rhs != 0 { 1 } else { 0 };
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_bitxor()?;
+        while matches!(self.peek(), Some(Tok::Pipe)) {
+            self.next();
+            lhs |= self.parse_bitxor()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek(), Some(Tok::Caret)) {
+            self.next();
+            lhs ^= self.parse_bitand()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_eq()?;
+        while matches!(self.peek(), Some(Tok::Amp)) {
+            self.next();
+            lhs &= self.parse_eq()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_eq(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_rel()?;
+        loop {
+            match self.peek() {
+                Some(Tok::EqEq) => {
+                    self.next();
+                    lhs = i128::from(lhs == self.parse_rel()?);
+                }
+                Some(Tok::NotEq) => {
+                    self.next();
+                    lhs = i128::from(lhs != self.parse_rel()?);
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_rel(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Lt) => {
+                    self.next();
+                    lhs = i128::from(lhs < self.parse_shift()?);
+                }
+                Some(Tok::Le) => {
+                    self.next();
+                    lhs = i128::from(lhs <= self.parse_shift()?);
+                }
+                Some(Tok::Gt) => {
+                    self.next();
+                    lhs = i128::from(lhs > self.parse_shift()?);
+                }
+                Some(Tok::Ge) => {
+                    self.next();
+                    lhs = i128::from(lhs >= self.parse_shift()?);
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Shl) => {
+                    self.next();
+                    let r = self.parse_add()?;
+                    if !(0..=63).contains(&r) {
+                        return None;
+                    }
+                    lhs = lhs.wrapping_shl(r as u32);
+                }
+                Some(Tok::Shr) => {
+                    self.next();
+                    let r = self.parse_add()?;
+                    if !(0..=63).contains(&r) {
+                        return None;
+                    }
+                    lhs = lhs.wrapping_shr(r as u32);
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_add(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Plus) => {
+                    self.next();
+                    lhs = lhs.checked_add(self.parse_mul()?)?;
+                }
+                Some(Tok::Minus) => {
+                    self.next();
+                    lhs = lhs.checked_sub(self.parse_mul()?)?;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<i128> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            match self.peek() {
+                Some(Tok::Star) => {
+                    self.next();
+                    lhs = lhs.checked_mul(self.parse_unary()?)?;
+                }
+                Some(Tok::Slash) => {
+                    self.next();
+                    let r = self.parse_unary()?;
+                    if r == 0 {
+                        return None;
+                    }
+                    lhs = lhs.checked_div(r)?;
+                }
+                Some(Tok::Percent) => {
+                    self.next();
+                    let r = self.parse_unary()?;
+                    if r == 0 {
+                        return None;
+                    }
+                    lhs = lhs.checked_rem(r)?;
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<i128> {
+        match self.peek() {
+            Some(Tok::Plus) => {
+                self.next();
+                self.parse_unary()
+            }
+            Some(Tok::Minus) => {
+                self.next();
+                Some(-self.parse_unary()?)
+            }
+            Some(Tok::Tilde) => {
+                self.next();
+                Some(!(self.parse_unary()?) & 0xFFFF_FFFF)
+            }
+            Some(Tok::Bang) => {
+                self.next();
+                Some(if self.parse_unary()? == 0 { 1 } else { 0 })
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<i128> {
+        match self.next()? {
+            Tok::Num(n) => Some(n),
+            Tok::LParen => {
+                let v = self.parse_ternary()?;
+                if !matches!(self.next(), Some(Tok::RParen)) {
+                    return None;
+                }
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn eval_c_const_expr(expr: &str) -> Option<i128> {
+    let toks = tokenize_c_expr(expr)?;
+    if toks.is_empty() {
+        return None;
+    }
+    let mut parser = ExprParser { toks: &toks, pos: 0 };
+    let val = parser.parse_ternary()?;
+    if parser.pos != toks.len() {
+        return None;
+    }
+    Some(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_nested_macros_and_evaluates_bitmasks() {
+        let src = r#"
+#define APB2_CLK_HZ    84000000U
+#define UART_BAUD_DEF  115200U
+#define USART_CR1_UE   (1U << 13)
+#define USART_CR1_TE   (1U << 3)
+#define USART_CR1_RE   (1U << 2)
+#define USART_CR1_INIT (USART_CR1_UE | USART_CR1_TE | USART_CR1_RE)
+"#;
+        let mut defs = HashMap::new();
+        parse_defines_from_source(src, Some("uart.h"), &mut defs);
+
+        let res = evaluate_macro("USART_CR1_INIT", &defs).unwrap();
+        assert_eq!(res.numeric_value, Some(0x200C));
+        assert_eq!(res.hex_value.as_deref(), Some("0x200C"));
+    }
+
+    #[test]
+    fn evaluates_c_enum_constants_with_explicit_and_implicit_values() {
+        let src = r#"
+#define FLAG_BASE (1U << 3)
+typedef enum {
+    FOC_MODE_IDLE = 0,
+    FOC_MODE_CALIB_OFFSET,
+    FOC_MODE_OPEN_LOOP,
+    FOC_MODE_FLAG = (FLAG_BASE | 0x02),
+    FOC_MODE_AFTER_FLAG
+} FocMode_t;
+"#;
+        let mut defs = HashMap::new();
+        parse_defines_from_source(src, Some("foc_types.h"), &mut defs);
+        let mut enums = HashMap::new();
+        parse_enum_constants_from_source(src, Some("foc_types.h"), &defs, &mut enums);
+
+        let mut combined = defs.clone();
+        for (k, v) in enums {
+            combined.insert(k, v);
+        }
+        let open_loop = evaluate_macro("FOC_MODE_OPEN_LOOP", &combined).unwrap();
+        assert_eq!(open_loop.numeric_value, Some(2));
+        assert_eq!(open_loop.hex_value.as_deref(), Some("0x2"));
+        assert_eq!(open_loop.source_line, Some(6));
+
+        let flag = evaluate_macro("FOC_MODE_FLAG", &combined).unwrap();
+        assert_eq!(flag.numeric_value, Some(0x0A));
+        let after = evaluate_macro("FOC_MODE_AFTER_FLAG", &combined).unwrap();
+        assert_eq!(after.numeric_value, Some(0x0B));
+    }
+
+    #[test]
+    fn header_guard_is_not_predefined_by_its_own_cached_file() {
+        let path = "inc/pins.h";
+        let code = "#ifndef PINS_H\n#define PINS_H\n#if 0\nint off;\n#endif\nint on;\n#endif\n";
+        let mut defs = HashMap::new();
+        parse_defines_from_source(code, Some(path), &mut defs);
+        parse_defines_from_source("#define CLOCK 1", Some("board.h"), &mut defs);
+        let cached = Arc::new(defs);
+        let external = file_predefines(Arc::clone(&cached), path);
+        assert!(external.contains_key("CLOCK"));
+        assert!(cached.contains_key("PINS_H"));
+        let regions = find_inactive_regions(code, &external);
+        assert_eq!(regions.len(), 1);
+        assert_eq!((regions[0].start_line, regions[0].end_line), (4, 4));
+    }
+
+    #[test]
+    fn detects_inactive_conditional_compilation_regions() {
+        let mut defs = HashMap::new();
+        defs.insert(
+            "USE_HAL_DRIVER".to_string(),
+            MacroDef {
+                name: "USE_HAL_DRIVER".to_string(),
+                params: None,
+                body: "1".to_string(),
+                source_file: None,
+                source_line: None,
+            },
+        );
+
+        let code = r#"void init(void) {
+#if 0
+    legacy_polling_rx();
+#endif
+#ifdef USE_HAL_DRIVER
+    hal_dma_start();
+#else
+    bare_metal_rx();
+#endif
+}
+"#;
+        let inactive = find_inactive_regions(code, &defs);
+        assert_eq!(inactive.len(), 2);
+        assert_eq!(inactive[0].start_line, 3);
+        assert_eq!(inactive[0].end_line, 3);
+        assert_eq!(inactive[1].start_line, 8);
+        assert_eq!(inactive[1].end_line, 8);
+    }
+}

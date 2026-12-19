@@ -1,0 +1,60 @@
+:root[data-theme="sepia"] {
+  /* Warm Paper (Bear / Typora inspired low-glare reading theme) */
+  --emde-bg: #f8f4ec;
+  --emde-bg-elevated: #fdfaf3;
+  --emde-bg-subtle: #f1ebe0;
+  --emde-bg-chrome: #ede6d9;
+  --emde-bg-hover: #e3dac8;
+  --emde-bg-code: #f0e9dc;
+  --emde-inline-code-bg: rgba(110, 92, 68, 0.11);
+  --emde-code-font-weight: 400;
+  --emde-code-kw-weight: 500;
+  --emde-fg: #2c261f;
+  --emde-fg-secondary: #4e453a;
+  --emde-fg-muted: #665b4e;
+  --emde-on-accent: #fff;
+  --emde-blue: #224e79;
+  --emde-green: #275936;
+  --emde-violet: #623f80;
+  --emde-amber: #813c08;
+  --emde-rose: #952540;
+  --emde-cyan: #175960;
+  --emde-border: #e2d9c8;
+  --emde-border-strong: #cec3ae;
+  --emde-accent: #2c5d8f;
+  --emde-accent-soft: rgba(44, 93, 143, 0.12);
+  --emde-selection-bg: rgba(44, 93, 143, 0.19);
+  --emde-chip-ring: rgba(44, 93, 143, 0.56);
+  --emde-chip-copied-bg: rgba(44, 93, 143, 0.2);
+  --emde-inline-hover-bg: rgba(44, 38, 31, 0.055);
+  --emde-surface-glass: rgba(253, 250, 243, 0.94);
+  --emde-shadow-sm: 0 1px 2px rgba(44, 38, 31, 0.06);
+  --emde-shadow-md: 0 8px 24px rgba(44, 38, 31, 0.1);
+  --emde-shadow-popover: 0 0 0 1px rgba(44, 38, 31, 0.08), 0 4px 12px rgba(44, 38, 31, 0.08), 0 16px 34px rgba(44, 38, 31, 0.12);
+  --emde-shadow-lg: 0 20px 48px rgba(44, 38, 31, 0.16);
+  --emde-danger: #b42318;
+  --emde-warn: #b45309;
+  --emde-ok: #236c42;
+
+  /* EMDE P3-1a + C1 warm paper syntax palette (original clean surfaces, upright semantic hierarchy) */
+  --ts-keyword: #6e35bd;
+  --ts-type: #157550;
+  --ts-builtin-type: #995610;
+  --ts-string: #226928;
+  --ts-number: #127a94;
+  --ts-comment: #756b5d;
+  --ts-function: #2255b8;
+  --ts-preproc: #b3242f;
+  --ts-property: #3f4a54;
+  --ts-variable: #221d17;
+  --ts-parameter: #434696;
+  --ts-global: #a33a1e;
+  --ts-operator: #4a4237;
+
+  /* Rainbow brackets & dashed vertical scope guides */
+  --emde-rb-0: #2b5e96;
+  --emde-rb-1: #9a5b13;
+  --emde-rb-2: #1f6f66;
+  --emde-rb-3: #6d4499;
+  --emde-guide-muted: rgba(110, 92, 68, 0.22);
+}

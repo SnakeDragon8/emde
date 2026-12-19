@@ -1,0 +1,464 @@
+/* C Struct Memory Layout */
+.emde-struct-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.emde-struct-source-tag {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-struct-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.emde-struct-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.emde-struct-pill:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-struct-pill.active {
+  background: var(--emde-accent-soft);
+  border-color: var(--emde-accent);
+  color: var(--emde-accent);
+}
+
+.emde-struct-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-struct-pill-sz {
+  font-size: 11.5px;
+  opacity: 0.72;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-struct-byte.is-focused-field {
+  box-shadow: 0 0 0 1.5px var(--emde-accent);
+}
+
+.emde-struct-row.is-focused-field {
+  background: var(--emde-accent-soft);
+  box-shadow: inset 2px 0 0 var(--emde-accent);
+}
+
+.emde-struct-nested-link {
+  color: var(--emde-accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  transition: text-decoration-color 0.12s ease;
+}
+
+.emde-struct-nested-link:hover {
+  text-decoration-color: var(--emde-accent);
+}
+
+.emde-abi-switch {
+  display: inline-flex;
+  background: var(--emde-bg-hover);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.emde-abi-btn {
+  border: none;
+  background: transparent;
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  color: var(--emde-fg-muted);
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-abi-btn.active {
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-weight: 600;
+  box-shadow: var(--emde-shadow-sm);
+}
+
+.emde-struct-card {
+  container-type: inline-size;
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border);
+  border-radius: 9px;
+  padding: 10px 11px;
+  margin-bottom: 10px;
+  box-shadow: var(--emde-shadow-sm);
+}
+
+.emde-struct-card:last-child {
+  margin-bottom: 0;
+}
+
+.emde-struct-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.emde-struct-name {
+  font-family: var(--emde-font-mono);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--emde-fg);
+}
+
+.emde-struct-size {
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--emde-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-struct-abi-tag {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+  margin: 3px 0 9px;
+}
+
+/* C Struct Memory Layout: unified 6-tone palette matching diagram blocks, dots & field text */
+.struct-tone-0 { --st-fg: var(--emde-blue); }
+.struct-tone-1 { --st-fg: var(--emde-green); }
+.struct-tone-2 { --st-fg: var(--emde-violet); }
+.struct-tone-3 { --st-fg: var(--emde-amber); }
+.struct-tone-4 { --st-fg: var(--emde-rose); }
+.struct-tone-5 { --st-fg: var(--emde-cyan); }
+
+.emde-struct-byte {
+  --st-bg: color-mix(in srgb, var(--st-fg) 10%, transparent);
+  --st-bd: color-mix(in srgb, var(--st-fg) 48%, var(--emde-border));
+}
+
+.emde-struct-diagram {
+  margin-bottom: 10px;
+}
+
+.emde-struct-ruler {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+.emde-struct-addr-spacer {
+  width: 38px;
+  flex-shrink: 0;
+}
+
+.emde-struct-ruler-cols {
+  flex: 1;
+  display: grid;
+  gap: 3px;
+}
+
+.emde-struct-col-tick {
+  text-align: center;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  opacity: 0.72;
+  user-select: none;
+  transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.emde-struct-col-tick.is-col-hover {
+  color: var(--emde-fg);
+  opacity: 1;
+  font-weight: 500;
+}
+
+.emde-struct-rows-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.emde-struct-mem-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.emde-struct-row-addr {
+  width: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.emde-struct-mem-row.is-row-hover .emde-struct-row-addr {
+  color: var(--emde-fg);
+  opacity: 1;
+  font-weight: 500;
+}
+
+.emde-struct-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.emde-struct-byte {
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--st-bd, var(--emde-border));
+  background: var(--st-bg, transparent);
+  color: var(--st-fg, var(--emde-fg));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  overflow: hidden;
+  position: relative;
+  transition:
+    transform 0.12s ease,
+    opacity 0.14s ease,
+    filter 0.14s ease,
+    border-color 0.12s ease,
+    box-shadow 0.14s ease;
+}
+
+.emde-struct-byte.cont-right {
+  border-top-right-radius: 2px;
+  border-bottom-right-radius: 2px;
+  border-right-style: dashed;
+}
+
+.emde-struct-byte.cont-left {
+  border-top-left-radius: 2px;
+  border-bottom-left-radius: 2px;
+  border-left-style: dashed;
+}
+
+.emde-struct-seg-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-struct-seg-size {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  opacity: 0.76;
+  display: inline-flex;
+  align-items: center;
+}
+
+.emde-struct-byte.span-1 {
+  justify-content: center;
+  padding: 0 3px;
+}
+
+.emde-struct-byte.is-pad {
+  border-color: var(--emde-border-strong);
+  color: var(--emde-fg-muted);
+  font-weight: 500;
+  font-style: italic;
+  justify-content: center;
+  cursor: default;
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 3px,
+    var(--emde-border) 3px,
+    var(--emde-border) 6px
+  );
+}
+
+.emde-struct-diagram.has-hover .emde-struct-byte:not(.is-hover) {
+  filter: saturate(0.24);
+  background-color: var(--emde-bg-subtle);
+}
+
+.emde-struct-diagram.has-hover .emde-struct-mem-row:not(.is-row-hover) .emde-struct-row-addr {
+  opacity: 1;
+}
+
+.emde-struct-byte.is-hover {
+  opacity: 1;
+  z-index: 2;
+  transform: translateY(-1px);
+  border-color: var(--st-fg, var(--emde-fg-secondary));
+  box-shadow:
+    0 0 0 1.5px var(--st-fg, var(--emde-fg-secondary)),
+    var(--emde-shadow-md);
+  filter: saturate(1.18);
+}
+
+.emde-struct-byte.is-pad.is-hover {
+  color: var(--emde-fg);
+  border-color: var(--emde-fg-secondary);
+  box-shadow:
+    0 0 0 1.5px var(--emde-fg-secondary),
+    var(--emde-shadow-md);
+}
+
+.emde-struct-byte.is-copied .emde-struct-seg-size {
+  color: var(--emde-ok);
+  opacity: 1;
+}
+
+.emde-struct-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--emde-border);
+}
+
+.emde-struct-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.14s ease, box-shadow 0.12s ease;
+}
+
+.emde-struct-fields.has-hover .emde-struct-row:not(.is-hover) {
+  filter: saturate(0.24);
+}
+
+.emde-struct-row.is-hover,
+.emde-struct-row:hover {
+  opacity: 1;
+  background: var(--emde-bg-hover);
+  box-shadow: inset 2.5px 0 0 var(--st-fg, var(--emde-fg-secondary));
+}
+
+.emde-struct-row.is-pad {
+  color: var(--emde-fg-muted);
+  font-style: italic;
+  cursor: default;
+}
+
+.emde-struct-row.is-copied {
+  color: var(--emde-ok);
+}
+
+.emde-struct-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2.5px;
+  background: var(--st-fg, var(--emde-border-strong));
+  flex-shrink: 0;
+}
+
+.emde-struct-off {
+  color: var(--emde-fg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.emde-struct-fname {
+  color: var(--st-fg, var(--emde-fg));
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-struct-row.is-pad .emde-struct-fname {
+  color: var(--emde-fg-muted);
+  font-weight: 400;
+}
+
+.emde-struct-ftype {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--emde-fg-muted);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.emde-struct-row.is-copied .emde-struct-ftype {
+  color: var(--emde-ok);
+}
+
+/* Narrow Right Inspector container query: prevent struct field names from getting chopped to `baudr...` / `fl...` */
+@container (max-width: 288px) {
+  .emde-struct-byte.span-2 .emde-struct-seg-size {
+    display: none;
+  }
+
+  .emde-struct-row {
+    gap: 5px;
+    padding: 3px 4px;
+    font-size: 12px;
+  }
+
+  .emde-struct-off,
+  .emde-struct-ftype {
+    font-size: 11.5px;
+  }
+}

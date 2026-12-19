@@ -1,0 +1,301 @@
+/* ==================== Main Layout & Resizers ==================== */
+.emde-main-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--emde-bg-chrome);
+}
+
+.emde-resizer {
+  width: 6px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+  margin-left: -3px;
+  margin-right: -3px;
+  z-index: 8;
+  transition: background 0.15s;
+}
+
+.emde-resizer:hover {
+  background: var(--emde-accent);
+  opacity: 0.38;
+}
+
+@keyframes emdeSidebarInLeft {
+  0% {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes emdeSidebarInRight {
+  0% {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Left Sidebar: Dual-Pane Stacked Navigation (Files top + Live Outline bottom + Conditional F8 strip) */
+.emde-left-sidebar {
+  flex-shrink: 0;
+  background: var(--emde-bg-chrome);
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  min-height: 0;
+  overflow: hidden;
+  animation: emdeSidebarInLeft var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-sidebar-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.emde-sidebar-pane-head {
+  height: 33px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px 0 6px;
+  gap: 4px;
+}
+
+.emde-sidebar-pane-head.is-bordered {
+  border-top: 1px solid var(--emde-border);
+}
+
+.emde-sidebar-pane-toggle {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border: none;
+  background: transparent;
+  padding: 0 6px;
+  border-radius: var(--emde-radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--emde-fg-secondary);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.emde-sidebar-pane-toggle:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-pane-icon {
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.emde-pane-count {
+  margin-left: 2px;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--emde-fg-muted);
+  opacity: 0.88;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-sidebar-pane-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.emde-sidebar-v-resizer {
+  position: relative;
+  height: 7px;
+  flex-shrink: 0;
+  margin: -3px 0;
+  cursor: row-resize;
+  z-index: 6;
+}
+
+.emde-sidebar-v-resizer::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 3px;
+  height: 1px;
+  background: var(--emde-border);
+  transition: background 0.14s, height 0.14s;
+}
+
+.emde-sidebar-v-resizer:hover::after {
+  background: var(--emde-accent);
+  height: 2px;
+}
+
+.emde-sidebar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.emde-sidebar-action {
+  border: none;
+  background: transparent;
+  padding: 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--emde-fg-muted);
+}
+
+.emde-sidebar-action:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-sidebar-f8-strip {
+  flex-shrink: 0;
+  border-top: 1px solid var(--emde-border);
+  padding: 8px 10px 10px;
+  max-height: 124px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emde-sidebar-f8-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.emde-sidebar-f8-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--emde-fg-secondary);
+}
+
+.emde-new-file-form {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--emde-border);
+}
+
+.emde-new-file-form input {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 12px;
+  border-radius: 5px;
+  border: 1px solid var(--emde-accent);
+  background: var(--emde-bg-elevated);
+  outline: none;
+}
+
+.emde-tree-list,
+.emde-outline-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 3px 6px 8px;
+}
+
+.emde-tree-row,
+.emde-outline-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--emde-fg-secondary);
+  cursor: pointer;
+  transition: background 0.1s, color 0.1s;
+}
+
+.emde-tree-row:hover,
+.emde-outline-item:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-tree-file.active,
+.emde-outline-item.active {
+  position: relative;
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-weight: 500;
+}
+
+.emde-tree-file.active::before,
+.emde-outline-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 99px;
+  background: var(--emde-accent);
+}
+
+.emde-tree-folder-icon,
+.emde-tree-md-icon,
+.emde-tree-other-icon {
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.emde-tree-label,
+.emde-outline-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==================== On-Demand Wide Right Engineering Split ==================== */
+.emde-right-inspector {
+  flex-shrink: 0;
+  background: var(--emde-bg-chrome);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  animation: emdeSidebarInRight var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-inspector-header {
+  height: 38px;
+  flex-shrink: 0;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--emde-fg-secondary);
+}
