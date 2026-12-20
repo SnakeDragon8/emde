@@ -123,6 +123,7 @@ describe("Flagship Showcase Project (examples/stm32-foc-motor-controller)", () =
       "docs/01-foc-architecture.md",
       "docs/02-can-protocol-and-memory.md",
       "docs/03-bringup-and-proofread.md",
+      "docs/04-embedded-languages-and-sandbox.md",
     ]) {
       const raw = files.get(mdPath)!;
       const { doc, ctx } = parseMarkdownToDoc(raw);

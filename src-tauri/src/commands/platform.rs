@@ -1,4 +1,31 @@
 use serde::{Deserialize, Serialize};
+use tauri::window::Color;
+use tauri::{AppHandle, Manager};
+
+fn theme_bg_color(theme: &str) -> Color {
+    match theme {
+        "dark" => Color(20, 23, 29, 255),
+        "sepia" => Color(237, 230, 217, 255),
+        _ => Color(247, 248, 250, 255),
+    }
+}
+
+#[tauri::command]
+pub fn set_window_theme(app: AppHandle, theme: String) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_background_color(Some(theme_bg_color(&theme)));
+    }
+}
+
+#[tauri::command]
+pub fn reveal_main_window(app: AppHandle, theme: String) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_background_color(Some(theme_bg_color(&theme)));
+        if !win.is_visible().unwrap_or(false) {
+            let _ = win.show();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +118,7 @@ mod win_ime {
                 IMC_GETOPENSTATUS,
                 0,
                 SMTO_ABORTIFHUNG,
-                40,
+                15,
                 &mut open_res,
             ) != 0;
             let ok_conv = SendMessageTimeoutW(
@@ -100,7 +127,7 @@ mod win_ime {
                 IMC_GETCONVERSIONMODE,
                 0,
                 SMTO_ABORTIFHUNG,
-                40,
+                15,
                 &mut conv_res,
             ) != 0;
             if ok_open || ok_conv {
@@ -173,8 +200,8 @@ mod win_ime {
                     let candidates = [focus_hwnd, parent_hwnd, gui.hwnd_active, fg];
                     let mut fallback_res: Option<(u32, u32)> = None;
                     let mut chosen: Option<(u32, u32)> = None;
-                    for &cand in &candidates {
-                        if cand.is_null() {
+                    for (idx, &cand) in candidates.iter().enumerate() {
+                        if cand.is_null() || candidates[..idx].contains(&cand) {
                             continue;
                         }
                         if let Some((open, conv)) = query_hwnd_ime(cand) {

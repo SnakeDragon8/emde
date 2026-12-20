@@ -22,9 +22,16 @@ let loading: Promise<void> | undefined;
 const mathByView = new WeakMap<EditorView, Map<string, string>>();
 
 function loadKatex() {
-  return loading ??= import("katex").then(module => {
-    katex = module.default;
-  }).catch(() => { loading = undefined; });
+  return (loading ??= Promise.all([
+    import("katex"),
+    import("katex/dist/katex.min.css"),
+  ])
+    .then(([module]) => {
+      katex = module.default;
+    })
+    .catch(() => {
+      loading = undefined;
+    }));
 }
 
 export function prepareMath(markdown: string) {
@@ -204,7 +211,7 @@ export class MathNodeView implements NodeView {
   }
 
   private enterEdit() {
-    if (this.editing) return;
+    if (this.editing || !this.view.editable) return;
     this.editing = true;
     this.dom.draggable = false;
     this.dom.classList.remove("ProseMirror-selectednode", "emde-chip-selected", "emde-chip-copied");
@@ -325,7 +332,7 @@ export class MathNodeView implements NodeView {
     popover.append(inputWrap, tools, resize);
     if (this.isBlock) {
       const lines = rawLatex.split("\n").length;
-      popover.style.height = `${Math.max(164, Math.min(340, lines * 24 + 48))}px`;
+      popover.style.height = `${Math.max(176, Math.min(360, lines * 27 + 52))}px`;
     }
 
     // Preserve the original KaTeX box (including the inline baseline). Only

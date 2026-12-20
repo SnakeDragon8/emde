@@ -14,6 +14,8 @@ import type {
   TextDiffResult,
 } from "@/types/emde";
 
+import { isAsmLang, isAsmLocalLabel, isAsmPath, isLinkerLang, isLinkerPath } from "@/utils/asmLdShared";
+
 function normNewlines(s: string): string {
   return s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
@@ -157,12 +159,452 @@ export function applySelectedHunksFallback(
   return out.join("\n");
 }
 
-/** Extract a C function / typedef struct / macro definition from source text. */
+function stripAsmLdLineComments(source: string, isAsm: boolean): string[] {
+  const lines = normNewlines(source).split("\n");
+  const out: string[] = [];
+  let inBlock = false;
+  for (const line of lines) {
+    let clean = "";
+    let inStr: string | null = null;
+    let seenNonWs = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      const next = line[i + 1] ?? "";
+      if (inBlock) {
+        if (ch === "*" && next === "/") {
+          inBlock = false;
+          clean += "  ";
+          i++;
+        } else {
+          clean += " ";
+        }
+        continue;
+      }
+      if (inStr) {
+        clean += ch;
+        if (ch === "\\" && i + 1 < line.length) {
+          clean += line[++i];
+        } else if (ch === inStr) {
+          inStr = null;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        inBlock = true;
+        clean += "  ";
+        i++;
+        continue;
+      }
+      if (ch === "/" && next === "/") break;
+      if (ch === ";" || (isAsm && ch === "@")) break;
+      if (isAsm && ch === "#") {
+        if (!seenNonWs) {
+          const rest = line.slice(i + 1).trimStart();
+          if (!/^(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b/.test(rest)) {
+            break;
+          }
+        } else if (!next || next === " " || next === "\t" || next === "#") {
+          break;
+        }
+      }
+      if (ch === '"' || ch === "'") {
+        inStr = ch;
+        seenNonWs = true;
+        clean += ch;
+        continue;
+      }
+      if (!/\s/.test(ch)) seenNonWs = true;
+      clean += ch;
+    }
+    out.push(clean);
+  }
+  return out;
+}
+
+interface ExtractedSymFallback {
+  name: string;
+  kind: string;
+  startLine: number;
+  endLine: number;
+  signature: string;
+}
+
+const ASM_DATA_DIR_RE =
+  /^(?:\.(?:word|long|int|short|hword|[248]byte|quad|byte|ascii|asciz|string|space|zero|skip|fill|float|double)|dcd[u]?|dcw[u]?|dcb|dcq[u]?|dcfd|dcfs|space|fill|db|dw|ds)\b/i;
+
+function extractAllAsmSymbolsFallback(source: string): ExtractedSymFallback[] {
+  const rawLines = normNewlines(source).split("\n");
+  const cleanLines = stripAsmLdLineComments(source, true);
+  const explicitKinds = new Map<string, string>();
+  const sizeEnds = new Map<string, number>();
+  const thumbFuncLines = new Set<number>();
+
+  cleanLines.forEach((line, idx) => {
+    const t = line.trim();
+    const tyM = t.match(/^\.type\s+([A-Za-z_]\w*)\s*,\s*[%@](function|object)\b/i);
+    if (tyM) {
+      explicitKinds.set(tyM[1], tyM[2].toLowerCase() === "function" ? "function" : "variable");
+      return;
+    }
+    const szM = t.match(/^\.size\s+([A-Za-z_]\w*)\s*,/i);
+    if (szM) {
+      sizeEnds.set(szM[1], idx + 1);
+      return;
+    }
+    if (/^\.thumb_func(?:\s|$)/i.test(t)) {
+      for (let j = idx + 1; j < Math.min(cleanLines.length, idx + 5); j++) {
+        const nt = cleanLines[j].trim();
+        if (!nt || nt.startsWith(".")) continue;
+        thumbFuncLines.add(j);
+        break;
+      }
+    }
+  });
+
+  const boundaries: number[] = [];
+  cleanLines.forEach((line, idx) => {
+    const t = line.trim();
+    if (/^[A-Za-z_]\w*:/.test(t) || /^(?:\.section|\.text|\.data|\.bss|AREA\b)/i.test(t)) {
+      boundaries.push(idx);
+    }
+  });
+
+  const out: ExtractedSymFallback[] = [];
+  const seen = new Set<string>();
+  cleanLines.forEach((line, idx) => {
+    const t = line.trim();
+    if (!t) return;
+    const rawSig = (rawLines[idx] ?? "").trim();
+    const defM = t.match(/^#\s*define\s+([A-Za-z_]\w*)/);
+    if (defM && !seen.has(defM[1])) {
+      seen.add(defM[1]);
+      out.push({ name: defM[1], kind: "macro", startLine: idx + 1, endLine: idx + 1, signature: rawSig });
+      return;
+    }
+    const equM = t.match(/^\.(?:equ|set|equiv)\s+([A-Za-z_]\w*)\s*,/i);
+    if (equM && !seen.has(equM[1])) {
+      seen.add(equM[1]);
+      out.push({ name: equM[1], kind: "macro", startLine: idx + 1, endLine: idx + 1, signature: rawSig });
+      return;
+    }
+    const macM = t.match(/^\.macro\s+([A-Za-z_]\w*)/i);
+    if (macM && !seen.has(macM[1])) {
+      seen.add(macM[1]);
+      let endLine = idx + 1;
+      for (let j = idx + 1; j < cleanLines.length; j++) {
+        if (/^\.endm(?:\s|$)/i.test(cleanLines[j].trim())) {
+          endLine = j + 1;
+          break;
+        }
+      }
+      out.push({ name: macM[1], kind: "macro", startLine: idx + 1, endLine, signature: rawSig });
+      return;
+    }
+    const lblM = t.match(/^([A-Za-z_]\w*):(.*)$/);
+    if (lblM && !seen.has(lblM[1])) {
+      const name = lblM[1];
+      seen.add(name);
+      let kind = explicitKinds.get(name);
+      if (!kind) {
+        if (thumbFuncLines.has(idx)) {
+          kind = "function";
+        } else {
+          const after = lblM[2].trim();
+          const firstBody = after || cleanLines.slice(idx + 1).map((l) => l.trim()).find(Boolean) || "";
+          kind = ASM_DATA_DIR_RE.test(firstBody) ? "variable" : "function";
+        }
+      }
+      let endLine = sizeEnds.get(name) ?? idx + 1;
+      if (!sizeEnds.has(name)) {
+        const nextBound = boundaries.find((b) => b > idx) ?? cleanLines.length;
+        for (let j = nextBound - 1; j >= idx; j--) {
+          if (rawLines[j].trim()) {
+            endLine = j + 1;
+            break;
+          }
+        }
+      }
+      out.push({ name, kind, startLine: idx + 1, endLine, signature: rawSig });
+      return;
+    }
+    const keilM = t.match(/^([A-Za-z_]\w*)\s+(PROC|EQU|SETA|SETL|SETS|MACRO|RN|=)\b/i);
+    if (keilM && !seen.has(keilM[1])) {
+      const name = keilM[1];
+      const op = keilM[2].toUpperCase();
+      seen.add(name);
+      let endLine = idx + 1;
+      if (op === "PROC" || op === "MACRO") {
+        const closeRe = op === "PROC" ? /\bENDP\b/i : /\bMEND\b/i;
+        for (let j = idx + 1; j < cleanLines.length; j++) {
+          if (closeRe.test(cleanLines[j])) {
+            endLine = j + 1;
+            break;
+          }
+        }
+      }
+      out.push({
+        name,
+        kind: op === "PROC" ? "function" : "macro",
+        startLine: idx + 1,
+        endLine,
+        signature: rawSig,
+      });
+    }
+  });
+  return out;
+}
+
+const LD_SKIP_LHS = new Set([
+  "origin", "org", "o", "length", "len", "l", "fill", "memory", "sections", "entry",
+  "at", "align", "keep", "provide", "provide_hidden", "assert", "noload", "define", "symbol",
+  "region", "block", "place", "size", "alignment",
+]);
+
+function extractAllLinkerSymbolsFallback(source: string): ExtractedSymFallback[] {
+  const rawLines = normNewlines(source).split("\n");
+  const cleanLines = stripAsmLdLineComments(source, false);
+  const out: ExtractedSymFallback[] = [];
+  const seen = new Set<string>();
+  let inMemory = false;
+  let memDepth = 0;
+
+  cleanLines.forEach((line, idx) => {
+    const t = line.trim();
+    if (!t) return;
+    const rawSig = (rawLines[idx] ?? "").trim();
+
+    if (!inMemory && /^MEMORY(?:\s|\{|$)/i.test(t)) {
+      inMemory = true;
+      memDepth = 0;
+    }
+    if (inMemory) {
+      const opens = (t.match(/\{/g) || []).length;
+      const closes = (t.match(/\}/g) || []).length;
+      const wasInside = memDepth > 0;
+      memDepth += opens - closes;
+      if (wasInside || opens > 0) {
+        const rm = t.match(/^(?:\{\s*)?([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*:/);
+        if (rm && /\b(?:ORIGIN|ORG|LENGTH|LEN)\b/i.test(t) && !LD_SKIP_LHS.has(rm[1].toLowerCase()) && !seen.has(rm[1])) {
+          seen.add(rm[1]);
+          out.push({ name: rm[1], kind: "region", startLine: idx + 1, endLine: idx + 1, signature: rawSig });
+        }
+      }
+      if (memDepth <= 0 && (closes > 0 || (wasInside && memDepth === 0))) inMemory = false;
+      return;
+    }
+
+    const provM = t.match(/\bPROVIDE(?:_HIDDEN)?\s*\(\s*([A-Za-z_]\w*)\s*=/i);
+    if (provM && !LD_SKIP_LHS.has(provM[1].toLowerCase()) && !seen.has(provM[1])) {
+      seen.add(provM[1]);
+      out.push({ name: provM[1], kind: "variable", startLine: idx + 1, endLine: idx + 1, signature: rawSig });
+    }
+
+    const iarM = t.match(/^define\s+(?:exported\s+)?(symbol|region|block)\s+([A-Za-z_]\w*)/i);
+    if (iarM && !seen.has(iarM[2])) {
+      seen.add(iarM[2]);
+      out.push({
+        name: iarM[2],
+        kind: iarM[1].toLowerCase() === "symbol" ? "variable" : "region",
+        startLine: idx + 1,
+        endLine: idx + 1,
+        signature: rawSig,
+      });
+      return;
+    }
+
+    const sctM = t.match(/^([A-Za-z_]\w*)\s+(?:0x[0-9a-fA-F]+|\+[A-Za-z0-9_]+)[^{=]*\{$/);
+    if (sctM && !LD_SKIP_LHS.has(sctM[1].toLowerCase()) && !seen.has(sctM[1])) {
+      seen.add(sctM[1]);
+      out.push({ name: sctM[1], kind: "region", startLine: idx + 1, endLine: idx + 1, signature: rawSig });
+      return;
+    }
+
+    const assignM = t.match(/^([A-Za-z_]\w*)\s*=(?!=)/);
+    if (assignM && !LD_SKIP_LHS.has(assignM[1].toLowerCase()) && !seen.has(assignM[1])) {
+      seen.add(assignM[1]);
+      out.push({ name: assignM[1], kind: "variable", startLine: idx + 1, endLine: idx + 1, signature: rawSig });
+    }
+  });
+  return out;
+}
+
+function evalSimpleAsmLdExpr(
+  expr: string,
+  regions: Map<string, { origin: number | null; length: number | null; lengthRaw: string | null }>,
+  consts: Map<string, number>
+): number | null {
+  let s = expr.trim().replace(/;$/, "").trim();
+  if (!s) return null;
+  s = s.replace(/\b(ORIGIN|LENGTH)\s*\(\s*([A-Za-z_]\w*)\s*\)/gi, (_, fn: string, name: string) => {
+    const r = regions.get(name);
+    const v = fn.toUpperCase() === "ORIGIN" ? r?.origin : r?.length;
+    return v != null ? String(v) : "__UNDEF__";
+  });
+  s = s.replace(/\b([A-Za-z_]\w*)\b/g, (m) => {
+    if (/^0[xXbB]/.test(m)) return m;
+    const sizeM = m.match(/^(\d+)([kmg])$/i);
+    if (sizeM) {
+      const mult = sizeM[2].toLowerCase() === "k" ? 1024 : sizeM[2].toLowerCase() === "m" ? 1024 ** 2 : 1024 ** 3;
+      return String(parseInt(sizeM[1], 10) * mult);
+    }
+    const c = consts.get(m);
+    return c != null ? String(c) : "__UNDEF__";
+  });
+  s = s.replace(/\b(\d+)([kmg])\b/gi, (_, d: string, u: string) => {
+    const mult = u.toLowerCase() === "k" ? 1024 : u.toLowerCase() === "m" ? 1024 ** 2 : 1024 ** 3;
+    return String(parseInt(d, 10) * mult);
+  });
+  if (s.includes("__UNDEF__")) return null;
+  s = s.replace(/\b0x([0-9a-fA-F_]+)\b/g, (_, h: string) => String(parseInt(h.replace(/_/g, ""), 16)));
+  s = s.replace(/\b0b([01_]+)\b/g, (_, b: string) => String(parseInt(b.replace(/_/g, ""), 2)));
+  if (!/^[0-9+\-*/%&|^~<>()\s]+$/.test(s)) return null;
+  try {
+    const val = Function(`"use strict"; return (${s});`)() as unknown;
+    return typeof val === "number" && Number.isFinite(val) ? Math.trunc(val) : null;
+  } catch {
+    return null;
+  }
+}
+
+function evalLinkerSymbolInfoFallback(
+  content: string,
+  symbolName: string
+): { numericValue: number | null; numericRaw: string | null; metaRight: string | null } | null {
+  const cleanLines = stripAsmLdLineComments(content, false);
+  const regions = new Map<string, { origin: number | null; length: number | null; lengthRaw: string | null }>();
+  const consts = new Map<string, number>();
+
+  // Pass 1: Collect MEMORY { ... } and Keil scatter regions first
+  let inMemory = false;
+  let memDepth = 0;
+  for (const line of cleanLines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (!inMemory && /^MEMORY(?:\s|\{|$)/i.test(t)) {
+      inMemory = true;
+      memDepth = 0;
+    }
+    if (inMemory) {
+      const opens = (t.match(/\{/g) || []).length;
+      const closes = (t.match(/\}/g) || []).length;
+      const wasInside = memDepth > 0;
+      memDepth += opens - closes;
+      if (wasInside || opens > 0) {
+        const rm = t.match(/^(?:\{\s*)?([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*:(.*)$/);
+        if (rm) {
+          const orgM = rm[2].match(/\b(?:ORIGIN|ORG|O)\s*=\s*([^,}]+)/i);
+          const lenM = rm[2].match(/\b(?:LENGTH|LEN|L)\s*=\s*([^,}]+)/i);
+          const origin = orgM ? evalSimpleAsmLdExpr(orgM[1], regions, consts) : null;
+          const length = lenM ? evalSimpleAsmLdExpr(lenM[1], regions, consts) : null;
+          regions.set(rm[1], { origin, length, lengthRaw: lenM?.[1]?.trim() ?? null });
+        }
+      }
+      if (memDepth <= 0 && (closes > 0 || (wasInside && memDepth === 0))) inMemory = false;
+      continue;
+    }
+    const sctM = t.match(/^([A-Za-z_]\w*)\s+(0x[0-9a-fA-F]+)(?:\s+(0x[0-9a-fA-F]+))?[^{=]*\{$/);
+    if (sctM) {
+      const origin = evalSimpleAsmLdExpr(sctM[2], regions, consts);
+      const length = sctM[3] ? evalSimpleAsmLdExpr(sctM[3], regions, consts) : null;
+      regions.set(sctM[1], { origin, length, lengthRaw: sctM[3] ?? null });
+    }
+  }
+
+  // Pass 2: Evaluate symbol assignments with regions available
+  inMemory = false;
+  memDepth = 0;
+  for (const line of cleanLines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (!inMemory && /^MEMORY(?:\s|\{|$)/i.test(t)) {
+      inMemory = true;
+      memDepth = 0;
+    }
+    if (inMemory) {
+      const opens = (t.match(/\{/g) || []).length;
+      const closes = (t.match(/\}/g) || []).length;
+      const wasInside = memDepth > 0;
+      memDepth += opens - closes;
+      if (memDepth <= 0 && (closes > 0 || (wasInside && memDepth === 0))) inMemory = false;
+      continue;
+    }
+
+    const assignM =
+      t.match(/^define\s+(?:exported\s+)?symbol\s+([A-Za-z_]\w*)\s*=\s*([^;]+)/i) ||
+      t.match(/^PROVIDE(?:_HIDDEN)?\s*\(\s*([A-Za-z_]\w*)\s*=\s*([^)]+)\)/i) ||
+      t.match(/^([A-Za-z_]\w*)\s*=(?!=)\s*([^;]+)/);
+    if (assignM && !LD_SKIP_LHS.has(assignM[1].toLowerCase())) {
+      const lhs = assignM[1];
+      const rhs = assignM[2].trim();
+      const val = evalSimpleAsmLdExpr(rhs, regions, consts);
+      if (val != null) consts.set(lhs, val);
+      if (lhs === symbolName) {
+        return { numericValue: val, numericRaw: val != null ? rhs : null, metaRight: "linker" };
+      }
+    }
+  }
+
+  const reg = regions.get(symbolName);
+  if (reg) {
+    return {
+      numericValue: reg.origin,
+      numericRaw: reg.origin != null ? `0x${(reg.origin >>> 0).toString(16).toUpperCase().padStart(8, "0")}` : null,
+      metaRight: reg.lengthRaw ? `MEMORY · ${reg.lengthRaw}` : "MEMORY",
+    };
+  }
+  return null;
+}
+
+function evalAsmConstantInfoFallback(
+  content: string,
+  symbolName: string
+): { numericValue: number | null; numericRaw: string | null; metaRight: string | null } | null {
+  const cleanLines = stripAsmLdLineComments(content, true);
+  const emptyRegions = new Map<string, { origin: number | null; length: number | null; lengthRaw: string | null }>();
+  const consts = new Map<string, number>();
+  for (const line of cleanLines) {
+    const t = line.trim();
+    const m =
+      t.match(/^\.(?:equ|set|equiv)\s+([A-Za-z_]\w*)\s*,\s*(.+)$/i) ||
+      t.match(/^([A-Za-z_]\w*)\s+(?:EQU|SETA|=)\s+(.+)$/i);
+    if (m) {
+      const val = evalSimpleAsmLdExpr(m[2], emptyRegions, consts);
+      if (val != null) consts.set(m[1], val);
+      if (m[1] === symbolName) {
+        return { numericValue: val, numericRaw: m[2].trim(), metaRight: "asm" };
+      }
+    }
+  }
+  return null;
+}
+
+/** Extract a C/ASM/LD function / struct / macro / label / symbol definition from source text. */
 export function extractSymbolFallback(
   source: string,
-  symbolName: string
+  symbolName: string,
+  langOrPath?: string
 ): { startLine: number; endLine: number; snippet: string; kind: string } | null {
   const lines = normNewlines(source).split("\n");
+  if (langOrPath && (isAsmPath(langOrPath) || isAsmLang(langOrPath))) {
+    const hit = extractAllAsmSymbolsFallback(source).find((s) => s.name === symbolName);
+    if (!hit) return null;
+    return {
+      startLine: hit.startLine,
+      endLine: hit.endLine,
+      snippet: lines.slice(hit.startLine - 1, hit.endLine).join("\n"),
+      kind: hit.kind,
+    };
+  }
+  if (langOrPath && (isLinkerPath(langOrPath) || isLinkerLang(langOrPath))) {
+    const hit = extractAllLinkerSymbolsFallback(source).find((s) => s.name === symbolName);
+    if (!hit) return null;
+    return {
+      startLine: hit.startLine,
+      endLine: hit.endLine,
+      snippet: lines.slice(hit.startLine - 1, hit.endLine).join("\n"),
+      kind: hit.kind,
+    };
+  }
   const esc = symbolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   // 1. #define macro
@@ -344,7 +786,7 @@ export function checkAnchorsFallback(
           } else {
             let found: { startLine: number; endLine: number; snippet: string } | null = null;
             if (symM) {
-              const r = extractSymbolFallback(diskContent, symM[1]);
+              const r = extractSymbolFallback(diskContent, symM[1], src);
               if (r) found = r;
             } else if (regM) {
               found = extractRegionFallback(diskContent, regM[1]);
@@ -447,7 +889,7 @@ export function collectMacrosFallback(
   };
 
   for (const [k, v] of files.entries()) {
-    if (/\.(h|hpp|c|cpp)$/i.test(k)) scan(v, k);
+    if (/\.(h|hpp|c|cpp|s|asm)$/i.test(k)) scan(v, k);
   }
   for (const [k, v] of extraDefines) {
     map.set(k, { name: k, body: v, sourceFile: "workspace / IDE -D", sourceLine: null });
@@ -508,7 +950,7 @@ export function collectEnumConstantsFallback(
   };
 
   for (const [k, v] of files.entries()) {
-    if (/\.(h|hpp|c|cpp)$/i.test(k)) scan(v, k);
+    if (/\.(h|hpp|c|cpp|s|asm)$/i.test(k)) scan(v, k);
   }
   if (currentCode) scan(currentCode, "当前代码块");
   return enums;
@@ -867,10 +1309,44 @@ function inferReceiverStructFallback(code: string, fieldName: string): string | 
   return inferVarTypeFallback(code, m[1]);
 }
 
+function findAsmLocalLabelFallback(source: string, symbolName: string): ExtractedSymFallback | null {
+  if (!isAsmLocalLabel(symbolName) || !source.includes(symbolName)) return null;
+  const rawLines = normNewlines(source).split("\n");
+  const cleanLines = stripAsmLdLineComments(source, true);
+  for (let idx = 0; idx < cleanLines.length; idx++) {
+    const t = cleanLines[idx].trim();
+    const colonIdx = t.indexOf(":");
+    if (colonIdx <= 0) continue;
+    if (t.slice(0, colonIdx) !== symbolName) continue;
+    let endLine = idx + 1;
+    for (let j = idx + 1; j < cleanLines.length; j++) {
+      const jt = cleanLines[j].trim();
+      if (!jt) continue;
+      if (
+        /^(?:\.section|\.size\b|\.text\b|\.data\b|\.bss\b)/i.test(jt) ||
+        /^(?:\.L[A-Za-z0-9_.$]+|[A-Za-z_]\w*|\d+):/.test(jt)
+      ) {
+        break;
+      }
+      if (rawLines[j].trim()) endLine = j + 1;
+    }
+    return {
+      name: symbolName,
+      kind: "label",
+      startLine: idx + 1,
+      endLine,
+      signature: (rawLines[idx] ?? "").trim(),
+    };
+  }
+  return null;
+}
+
 export function findSymbolFallback(
   files: Map<string, string>,
   symbolName: string,
-  currentCode?: string
+  currentCode?: string,
+  currentLang = "c",
+  currentRelPath?: string | null
 ): SymbolLocation | null {
   const buildCtx = (src: string, start: number, end: number): ContextLine[] => {
     const ls = normNewlines(src).split("\n");
@@ -883,12 +1359,59 @@ export function findSymbolFallback(
     return out;
   };
 
-  for (const [rel, content] of files.entries()) {
-    if (!/\.(c|h|cpp|hpp|hh|cc|hxx|cxx|inc|inl|rs)$/i.test(rel) || !content.includes(symbolName)) continue;
-    const found = extractSymbolFallback(content, symbolName);
+  // File-local GAS `.L*` labels resolve strictly within the current file / snippet
+  if (isAsmLang(currentLang) && isAsmLocalLabel(symbolName)) {
+    if (currentRelPath) {
+      const src = currentCode ?? files.get(currentRelPath);
+      const hit = src ? findAsmLocalLabelFallback(src, symbolName) : null;
+      if (src && hit) {
+        return {
+          name: hit.name,
+          kind: hit.kind,
+          filePath: currentRelPath,
+          relPath: currentRelPath,
+          startLine: hit.startLine,
+          endLine: hit.endLine,
+          signature: hit.signature,
+          contextLines: buildCtx(src, hit.startLine, hit.endLine),
+          sourceEngine: "tree-sitter",
+          language: "asm",
+        };
+      }
+    }
+    if (currentCode) {
+      const hit = findAsmLocalLabelFallback(currentCode, symbolName);
+      if (hit) {
+        return {
+          name: hit.name,
+          kind: hit.kind,
+          filePath: "<current-snippet>",
+          relPath: "当前代码块",
+          startLine: hit.startLine,
+          endLine: hit.endLine,
+          signature: hit.signature,
+          contextLines: buildCtx(currentCode, hit.startLine, hit.endLine),
+          sourceEngine: "tree-sitter",
+          language: currentLang,
+        };
+      }
+    }
+    return null;
+  }
+
+  const orderedEntries = [...files.entries()].sort(([a], [b]) => {
+    const tier = (p: string) =>
+      /\.(h|hpp|hh|hxx)$/i.test(p) ? 2 : /\.(s|asm|a51|ld|lds|icf|sct)$/i.test(p) ? 1 : 0;
+    return tier(a) - tier(b);
+  });
+
+  let externFallback: SymbolLocation | null = null;
+  for (const [rel, content] of orderedEntries) {
+    if (!/\.(c|h|cpp|hpp|hh|cc|hxx|cxx|inc|inl|rs|s|asm|a51|ld|lds|icf|sct)$/i.test(rel) || !content.includes(symbolName)) continue;
+    const found = extractSymbolFallback(content, symbolName, rel);
     if (found) {
       const sig = normNewlines(content).split("\n")[found.startLine - 1]?.trim() || symbolName;
-      return {
+      const loc: SymbolLocation = {
         name: symbolName,
         kind: found.kind,
         filePath: rel,
@@ -899,11 +1422,17 @@ export function findSymbolFallback(
         contextLines: buildCtx(content, found.startLine, found.endLine),
         sourceEngine: "tree-sitter",
       };
+      if (found.kind === "variable" && /^\s*extern\b/.test(sig) && !sig.includes("=")) {
+        if (!externFallback) externFallback = loc;
+        continue;
+      }
+      return loc;
     }
   }
+  if (externFallback) return externFallback;
 
   if (currentCode && currentCode.includes(symbolName)) {
-    const found = extractSymbolFallback(currentCode, symbolName);
+    const found = extractSymbolFallback(currentCode, symbolName, currentLang);
     if (found) {
       const sig = normNewlines(currentCode).split("\n")[found.startLine - 1]?.trim() || symbolName;
       return {
@@ -916,8 +1445,13 @@ export function findSymbolFallback(
         signature: sig,
         contextLines: buildCtx(currentCode, found.startLine, found.endLine),
         sourceEngine: "tree-sitter",
+        language: currentLang,
       };
     }
+  }
+
+  if (isAsmLang(currentLang) || isLinkerLang(currentLang)) {
+    return null;
   }
 
   // Fallback 2: struct member field jump (`huart->baudrate` / `cfg->flags` / bare member)
@@ -957,6 +1491,7 @@ export function findSymbolFallback(
         signature: hit.sig,
         contextLines: buildCtx(currentCode, hit.lineNo, hit.lineNo),
         sourceEngine: "tree-sitter",
+        language: currentLang,
       };
     }
   }
@@ -975,6 +1510,18 @@ export function findSymbolFallback(
 export function listSymbolsFallback(files: Map<string, string>): SymbolSummary[] {
   const out: SymbolSummary[] = [];
   for (const [rel, content] of files.entries()) {
+    if (isAsmPath(rel)) {
+      for (const s of extractAllAsmSymbolsFallback(content)) {
+        out.push({ name: s.name, kind: s.kind, relPath: rel, line: s.startLine, signature: s.signature });
+      }
+      continue;
+    }
+    if (isLinkerPath(rel)) {
+      for (const s of extractAllLinkerSymbolsFallback(content)) {
+        out.push({ name: s.name, kind: s.kind, relPath: rel, line: s.startLine, signature: s.signature });
+      }
+      continue;
+    }
     if (!/\.(c|h|cpp|hpp|hh|cc|hxx|cxx|inc|inl)$/i.test(rel)) continue;
     const lines = normNewlines(content).split("\n");
     lines.forEach((line, idx) => {
@@ -1042,7 +1589,7 @@ function isSectionBannerCommentFallback(s: string): boolean {
 
 function cleanCommentLineFallback(raw: string): string | null {
   let s = raw.trim();
-  for (const prefix of ["///<", "//!<", "///", "//!", "//", "/**<", "/*!<", "/**", "/*!", "/*"]) {
+  for (const prefix of ["///<", "//!<", "///", "//!", "//", "/**<", "/*!<", "/**", "/*!", "/*", ";;", ";", "@"]) {
     if (s.startsWith(prefix)) {
       s = s.slice(prefix.length).trim();
       break;
@@ -1063,12 +1610,23 @@ function cleanCommentLineFallback(raw: string): string | null {
   return collapsed.length > 240 ? `${collapsed.slice(0, 240).trimEnd()}…` : collapsed;
 }
 
-function extractDeclDocCommentFallback(source: string, line1Based: number): string | null {
+function extractDeclDocCommentFallback(
+  source: string,
+  line1Based: number,
+  allowSemicolon = false,
+  allowAt = false
+): string | null {
   const lines = normNewlines(source).split("\n");
   const idx = line1Based - 1;
   if (idx < 0 || idx >= lines.length) return null;
   const cur = lines[idx];
-  const inlineM = cur.match(/(\/\/.*$|\/\*[\s\S]*?\*\/)/);
+  const inlineM = cur.match(
+    allowAt
+      ? /(\/\/.*$|\/\*[\s\S]*?\*\/|;.*$|@.*$)/
+      : allowSemicolon
+      ? /(\/\/.*$|\/\*[\s\S]*?\*\/|;.*$)/
+      : /(\/\/.*$|\/\*[\s\S]*?\*\/)/
+  );
   if (inlineM) {
     const doc = cleanCommentLineFallback(inlineM[1]);
     if (doc) return doc;
@@ -1087,7 +1645,12 @@ function extractDeclDocCommentFallback(source: string, line1Based: number): stri
     if (isMacroClusterHead && !isExplicitDoc) {
       return null;
     }
-    if (prev.startsWith("//") || (prev.startsWith("/*") && prev.endsWith("*/"))) {
+    if (
+      prev.startsWith("//") ||
+      (prev.startsWith("/*") && prev.endsWith("*/")) ||
+      (allowSemicolon && prev.startsWith(";")) ||
+      (allowAt && prev.startsWith("@"))
+    ) {
       return cleanCommentLineFallback(prev);
     }
   }
@@ -1320,8 +1883,59 @@ export function buildSymbolPeekFallback(
   const defText = definition.contextLines.map((l) => l.text).join("\n");
   const baseLine = definition.contextLines[0]?.lineNo ?? 1;
   const relLine = Math.max(1, definition.startLine - baseLine + 1);
-  const docComment = extractDeclDocCommentFallback(defText, relLine);
+  const defIsAsm =
+    isAsmPath(definition.relPath) ||
+    Boolean(definition.language && isAsmLang(definition.language)) ||
+    definition.kind === "label";
+  const defIsLd =
+    isLinkerPath(definition.relPath) ||
+    Boolean(definition.language && isLinkerLang(definition.language)) ||
+    definition.kind === "region";
+  const defIsSct = /\.sct$/i.test(definition.relPath);
+  const docComment = extractDeclDocCommentFallback(defText, relLine, defIsAsm || defIsSct, defIsAsm);
   const fileShort = shortFilenameFallback(definition.relPath);
+
+  if (defIsAsm || defIsLd) {
+    const cleanedSig = definition.signature
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/, "")
+      .replace(defIsAsm ? /[;@].*$/ : /;.*$/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const evalInfo = defIsLd
+      ? evalLinkerSymbolInfoFallback(defText, definition.name)
+      : definition.kind === "macro"
+      ? evalAsmConstantInfoFallback(defText, definition.name)
+      : null;
+    const kind =
+      definition.kind === "region"
+        ? "struct"
+        : definition.kind === "function" || definition.kind === "label"
+        ? "fn"
+        : definition.kind === "macro"
+        ? "macro"
+        : "global";
+    const metaRight =
+      evalInfo?.metaRight ??
+      (definition.kind === "region"
+        ? "MEMORY"
+        : definition.kind === "label"
+        ? "local"
+        : defIsLd
+        ? "linker"
+        : "asm");
+    return {
+      kind,
+      signature: cleanedSig || definition.name,
+      scopeLabel: fileShort || (defIsLd ? "linker" : "asm"),
+      metaRight,
+      metaTone: definition.kind === "region" ? "accent" : "muted",
+      subType: null,
+      docComment,
+      numericValue: evalInfo?.numericValue ?? null,
+      numericRaw: evalInfo?.numericRaw ?? null,
+    };
+  }
 
   const findStructLayout = (name: string): StructLayout | null => {
     if (defText.includes("struct")) {

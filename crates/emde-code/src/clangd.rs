@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -436,24 +436,48 @@ impl ClangdClient {
         }))
     }
 
-    fn send_request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    fn send_request_async(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(i64, mpsc::Receiver<Value>), String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         if let Ok(mut guard) = self.pending.lock() {
             guard.insert(id, tx);
         }
-        self.write_frame(&json!({
+        if let Err(err) = self.write_frame(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
-        }))?;
+        })) {
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&id);
+            }
+            return Err(err);
+        }
+        Ok((id, rx))
+    }
+
+    fn recv_request(
+        &self,
+        id: i64,
+        rx: mpsc::Receiver<Value>,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         rx.recv_timeout(timeout).map_err(|_| {
             if let Ok(mut guard) = self.pending.lock() {
                 guard.remove(&id);
             }
             format!("clangd 请求超时: {method}")
         })
+    }
+
+    fn send_request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let (id, rx) = self.send_request_async(method, params)?;
+        self.recv_request(id, rx, method, timeout)
     }
 
     /// Synchronize either a real anchored file or a virtual free-snippet `.c` document.
@@ -541,20 +565,7 @@ impl ClangdClient {
                 Duration::from_millis(800),
             )
             .ok()?;
-        let result = resp.get("result")?;
-        let contents = result.get("contents")?;
-        let text = if let Some(val) = contents.get("value").and_then(|v| v.as_str()) {
-            val.to_string()
-        } else if let Some(s) = contents.as_str() {
-            s.to_string()
-        } else {
-            return None;
-        };
-        if text.trim().is_empty() {
-            None
-        } else {
-            Some(LspHoverInfo { contents: text })
-        }
+        parse_hover_response(&resp)
     }
 
     pub fn references(&self, uri: &str, line0: usize, col0: usize) -> Option<Vec<LspDefinitionInfo>> {
@@ -581,14 +592,77 @@ impl ClangdClient {
                 Duration::from_millis(1600),
             )
             .ok()?;
-        let result = resp.get("result")?;
-        let loc = if result.is_array() {
-            result.as_array()?.first()?
-        } else {
-            result
-        };
-        parse_location(loc)
+        parse_definition_response(&resp)
     }
+
+    /// Pipelined parallel `textDocument/definition` + `textDocument/hover` query:
+    /// dispatches both JSON-RPC frames back-to-back before awaiting responses so clangd
+    /// evaluates both in one roundtrip instead of two sequential waits.
+    pub fn definition_and_hover(
+        &self,
+        uri: &str,
+        line0: usize,
+        col0: usize,
+    ) -> (Option<LspDefinitionInfo>, Option<LspHoverInfo>) {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line0, "character": col0 }
+        });
+        let started = Instant::now();
+        let def_req = self.send_request_async("textDocument/definition", params.clone());
+        let hover_req = self.send_request_async("textDocument/hover", params);
+
+        let def = match def_req {
+            Ok((id, rx)) => self
+                .recv_request(id, rx, "textDocument/definition", Duration::from_millis(1600))
+                .ok()
+                .and_then(|resp| parse_definition_response(&resp)),
+            Err(_) => None,
+        };
+        let hover = match hover_req {
+            Ok((id, rx)) => {
+                // Hover was sent concurrently with definition; give it at least 250ms after def settles,
+                // capped by a generous 1600ms total budget from dispatch.
+                let elapsed = started.elapsed();
+                let remaining = Duration::from_millis(1600)
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(250))
+                    .min(Duration::from_millis(800));
+                self.recv_request(id, rx, "textDocument/hover", remaining)
+                    .ok()
+                    .and_then(|resp| parse_hover_response(&resp))
+            }
+            Err(_) => None,
+        };
+        (def, hover)
+    }
+}
+
+fn parse_hover_response(resp: &Value) -> Option<LspHoverInfo> {
+    let result = resp.get("result")?;
+    let contents = result.get("contents")?;
+    let text = if let Some(val) = contents.get("value").and_then(|v| v.as_str()) {
+        val.to_string()
+    } else if let Some(s) = contents.as_str() {
+        s.to_string()
+    } else {
+        return None;
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(LspHoverInfo { contents: text })
+    }
+}
+
+fn parse_definition_response(resp: &Value) -> Option<LspDefinitionInfo> {
+    let result = resp.get("result")?;
+    let loc = if result.is_array() {
+        result.as_array()?.first()?
+    } else {
+        result
+    };
+    parse_location(loc)
 }
 
 fn parse_location(loc: &Value) -> Option<LspDefinitionInfo> {

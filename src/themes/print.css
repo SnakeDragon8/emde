@@ -209,6 +209,11 @@
     break-inside: avoid;
   }
 
+  img,
+  .emde-sandbox-iframe {
+    filter: none !important;
+  }
+
   .ProseMirror table {
     width: 100%;
     table-layout: fixed;

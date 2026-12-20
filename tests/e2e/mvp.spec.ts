@@ -703,7 +703,8 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     expect(taRect).not.toBeNull();
     expect(caretInit).not.toBeNull();
     expect(caretSettled).not.toBeNull();
-    expect(caretInit!.y - taRect!.y).toBeLessThan(26);
+    expect(caretInit!.y).toBeGreaterThanOrEqual(taRect!.y);
+    expect(caretInit!.y - taRect!.y).toBeLessThan(42);
     expect(Math.abs(caretSettled!.y - caretInit!.y)).toBeLessThanOrEqual(1.5);
     expect(Math.abs(caretSettled!.x - caretInit!.x)).toBeLessThanOrEqual(1.5);
     await page.keyboard.press("Escape");

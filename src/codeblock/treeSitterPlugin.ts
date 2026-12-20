@@ -1,20 +1,35 @@
-import { Compartment, StateEffect, StateField, type Extension } from "@codemirror/state";
+import { Compartment, type EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin } from "@codemirror/view";
 import {
   HighlightStyle,
-  StreamLanguage,
+  Language,
+  LanguageDescription,
+  LanguageSupport,
   foldGutter,
   foldService,
   syntaxHighlighting,
 } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
 import { cpp } from "@codemirror/lang-cpp";
-import type { FoldRange, HighlightSpan } from "@/types/emde";
+import type { FoldRange, HighlightSpan, SyntaxNavRole } from "@/types/emde";
 import { bridge, isTauriRuntime } from "@/services/bridge";
-import { collectCodeScopes, tokenizeCodeLine } from "@/utils/syntaxHighlight";
+import { highlightCLikeWithInlineAsm } from "@/utils/syntaxHighlight";
+import { isAsmLang, isLinkerLang } from "@/utils/asmLdShared";
 import { createBracketGuidesExtension } from "./bracketGuidesPlugin";
 
-const setTsSpansEffect = StateEffect.define<HighlightSpan[]>();
+export interface ResolvedSyntaxToken {
+  from: number;
+  to: number;
+  kind: string;
+  role?: SyntaxNavRole;
+}
+
+interface TsFieldState {
+  decos: DecorationSet;
+  tokens: ResolvedSyntaxToken[];
+}
+
+export const setTsSpansEffect = StateEffect.define<HighlightSpan[]>();
 const setTsFoldsEffect = StateEffect.define<FoldRange[]>();
 
 /**
@@ -36,17 +51,20 @@ export const emdeCodeTheme = EditorView.theme({
 });
 
 export const emdeHighlightStyle = HighlightStyle.define([
-  { tag: [t.keyword, t.controlKeyword, t.modifier, t.definitionKeyword], color: "var(--ts-keyword)", fontWeight: "var(--emde-code-kw-weight, 500)" },
-  { tag: [t.standard(t.typeName)], color: "var(--ts-builtin-type)" },
+  { tag: [t.keyword, t.controlKeyword, t.modifier, t.definitionKeyword, t.tagName], color: "var(--ts-keyword)", fontWeight: "var(--emde-code-kw-weight, 500)" },
+  { tag: [t.standard(t.typeName), t.atom], color: "var(--ts-builtin-type)" },
   { tag: [t.typeName, t.className, t.namespace], color: "var(--ts-type)" },
-  { tag: [t.string, t.special(t.string), t.character], color: "var(--ts-string)" },
+  { tag: [t.string, t.special(t.string), t.character, t.regexp], color: "var(--ts-string)" },
   { tag: [t.number, t.integer, t.float, t.bool, t.null], color: "var(--ts-number)" },
   { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "var(--ts-comment)" },
-  { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.function(t.variableName))], color: "var(--ts-function)" },
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.function(t.variableName)), t.labelName], color: "var(--ts-function)" },
   { tag: [t.processingInstruction, t.meta, t.macroName], color: "var(--ts-preproc)" },
   { tag: [t.propertyName, t.attributeName], color: "var(--ts-property)" },
+  { tag: [t.special(t.variableName)], color: "var(--ts-parameter)" },
   { tag: [t.variableName, t.local(t.variableName), t.definition(t.variableName)], color: "var(--ts-variable)" },
   { tag: [t.operator, t.punctuation, t.paren, t.brace, t.squareBracket, t.separator], color: "var(--ts-operator)" },
+  { tag: [t.inserted], color: "var(--emde-ok)" },
+  { tag: [t.deleted], color: "var(--emde-danger)" },
   { tag: [t.heading], color: "var(--emde-fg)", fontWeight: "500" },
   { tag: [t.strong], fontWeight: "500" },
   { tag: [t.emphasis], fontStyle: "italic" },
@@ -68,11 +86,15 @@ export function buildByteToUtf16Table(text: string): Uint32Array | null {
   return table;
 }
 
-function buildTsDecorations(text: string, spans: HighlightSpan[]): DecorationSet {
-  if (!spans.length) return Decoration.none;
+function buildTsState(text: string, spans: HighlightSpan[]): TsFieldState {
+  if (!spans.length) return { decos: Decoration.none, tokens: [] };
   const byteToChar = buildByteToUtf16Table(text);
-  const offset = (byte: number) => byteToChar ? byteToChar[Math.min(byte, byteToChar.length - 1)] : Math.min(byte, text.length);
+  const offset = (byte: number) =>
+    byteToChar
+      ? byteToChar[Math.min(byte, byteToChar.length - 1)]
+      : Math.min(byte, text.length);
   const decos: ReturnType<Decoration["range"]>[] = [];
+  const tokens: ResolvedSyntaxToken[] = [];
   let lastTo = 0;
 
   for (const s of spans) {
@@ -80,10 +102,90 @@ function buildTsDecorations(text: string, spans: HighlightSpan[]): DecorationSet
     const to = offset(s.endByte) ?? from;
     if (to > from && from >= lastTo && to <= text.length) {
       decos.push(Decoration.mark({ class: `emde-ts-${s.kind}` }).range(from, to));
+      tokens.push(s.role ? { from, to, kind: s.kind, role: s.role } : { from, to, kind: s.kind });
       lastTo = to;
     }
   }
-  return Decoration.set(decos);
+  return { decos: Decoration.set(decos), tokens };
+}
+
+/**
+ * Shared singleton StateField holding BOTH visual `.emde-ts-*` decorations and the sorted
+ * UTF-16 `ResolvedSyntaxToken[]` table (single source of truth for AST navigation roles
+ * across ProseMirror code blocks, SourceEditor, Markdown source mode, and Context Window).
+ */
+export const tsStateField = StateField.define<TsFieldState>({
+  create: () => ({ decos: Decoration.none, tokens: [] }),
+  update(value, tr) {
+    let next = value;
+    if (tr.docChanged) {
+      const mappedTokens: ResolvedSyntaxToken[] = [];
+      for (const tok of value.tokens) {
+        const from = tr.changes.mapPos(tok.from, 1);
+        const to = tr.changes.mapPos(tok.to, -1);
+        if (to > from) {
+          mappedTokens.push(
+            tok.role ? { from, to, kind: tok.kind, role: tok.role } : { from, to, kind: tok.kind }
+          );
+        }
+      }
+      next = { decos: value.decos.map(tr.changes), tokens: mappedTokens };
+    }
+    for (const eff of tr.effects) {
+      if (eff.is(setTsSpansEffect)) {
+        next = buildTsState(tr.state.doc.toString(), eff.value);
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
+});
+
+/** O(log N) lookup of the authoritative AST/lexer token covering UTF-16 offset `pos`. */
+export function getSyntaxTokenAt(state: EditorState, pos: number): ResolvedSyntaxToken | null {
+  const field = state.field(tsStateField, false);
+  const tokens = field?.tokens;
+  if (!tokens || tokens.length === 0) return null;
+
+  let lo = 0;
+  let hi = tokens.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const tok = tokens[mid];
+    if (pos < tok.from) {
+      hi = mid - 1;
+    } else if (pos >= tok.to) {
+      lo = mid + 1;
+    } else {
+      return tok;
+    }
+  }
+  // Right-edge cursor/hover compatibility: when pos lands on `tok.to` of the preceding token
+  if (hi >= 0 && tokens[hi].to === pos && tokens[hi].role) {
+    return tokens[hi];
+  }
+  return null;
+}
+
+/** True when Tree-sitter / inline-asm tokens have been populated for `[from, to]`. */
+export function hasSyntaxSpansInRange(state: EditorState, from: number, to: number): boolean {
+  const field = state.field(tsStateField, false);
+  const tokens = field?.tokens;
+  if (!tokens || tokens.length === 0) return false;
+  let lo = 0;
+  let hi = tokens.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const tok = tokens[mid];
+    if (tok.to <= from) {
+      lo = mid + 1;
+    } else if (tok.from >= to) {
+      hi = mid - 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
 }
 
 function deferredLanguage(load: () => Promise<Extension>): Extension[] {
@@ -97,46 +199,119 @@ function deferredLanguage(load: () => Promise<Extension>): Extension[] {
   })];
 }
 
-// Lightweight token and indentation fallback for files without a bundled
-// grammar. Native Tree-sitter decorations still take precedence when available.
-function buildFileFallback(lang: string): Extension[] {
-  const comment = lang === "asm" ? /^(?:;|@|\/\/)/ : lang === "ini" ? /^[;#]/ : /^#/;
-  const syntax = StreamLanguage.define({
-    token(stream) {
-      if (stream.eatSpace()) return null;
-      if (stream.match(comment)) {
-        stream.skipToEnd();
-        return "comment";
-      }
-      if (stream.match(/^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/)) return "string";
-      if (stream.match(/^(?:0x[\da-f]+|0b[01]+|\d+(?:\.\d+)?)(?:[kmg])?\b/i)) return "number";
-      if (stream.match(/^\$(?:\([^)]+\)|\{[^}]+\}|\w+)/)) return "variableName";
-      if (stream.match(/^[\w.-]+(?=\s*[:=])/)) return "propertyName";
-      if (stream.match(/^[\w.-]+(?=\s*\()/)) return "function";
-      if (stream.match(/^(?:if|else|fi|for|in|do|done|then|case|export|while|true|false|include|memory|sections|ldr|str|mov|add|sub|bx|bl)\b/i)) return "keyword";
-      if (!stream.match(/^[\w.-]+/)) stream.next();
+const mdFenceDescCache = new Map<string, LanguageDescription>();
+
+function resolveMarkdownCodeLanguage(info: string): Language | LanguageDescription | null {
+  const token = info.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (!token) return null;
+  switch (token) {
+    case "c":
+    case "h":
+    case "cpp":
+    case "c++":
+    case "cc":
+    case "cxx":
+    case "hh":
+    case "hxx":
+    case "hpp":
+      return cpp().language;
+    case "rs":
+    case "rust":
+      return getCachedMdDesc("rust", async () => (await import("@codemirror/lang-rust")).rust());
+    case "py":
+    case "python":
+      return getCachedMdDesc("python", async () => (await import("@codemirror/lang-python")).python());
+    case "json":
+    case "jsonc":
+      return getCachedMdDesc("json", async () => (await import("@codemirror/lang-json")).json());
+    case "yaml":
+    case "yml":
+      return getCachedMdDesc("yaml", async () => (await import("@codemirror/lang-yaml")).yaml());
+    case "js":
+    case "javascript":
+    case "mjs":
+    case "cjs":
+      return getCachedMdDesc("js", async () => (await import("@codemirror/lang-javascript")).javascript());
+    case "jsx":
+      return getCachedMdDesc("jsx", async () =>
+        (await import("@codemirror/lang-javascript")).javascript({ jsx: true })
+      );
+    case "ts":
+    case "typescript":
+      return getCachedMdDesc("ts", async () =>
+        (await import("@codemirror/lang-javascript")).javascript({ typescript: true })
+      );
+    case "tsx":
+      return getCachedMdDesc("tsx", async () =>
+        (await import("@codemirror/lang-javascript")).javascript({ jsx: true, typescript: true })
+      );
+    case "css":
+      return getCachedMdDesc("css", async () => (await import("@codemirror/lang-css")).css());
+    case "html":
+    case "svg":
+    case "xml":
+      return getCachedMdDesc("html", async () => (await import("@codemirror/lang-html")).html());
+    case "bash":
+    case "shell":
+    case "sh":
+    case "zsh":
+    case "make":
+    case "makefile":
+    case "mk":
+    case "cmake":
+    case "asm":
+    case "s":
+    case "a51":
+    case "armasm":
+    case "gas":
+    case "ld":
+    case "lds":
+    case "linker":
+    case "icf":
+    case "sct":
+    case "dts":
+    case "dtsi":
+    case "devicetree":
+    case "kconfig":
+    case "defconfig":
+    case "v":
+    case "sv":
+    case "vh":
+    case "svh":
+    case "verilog":
+    case "systemverilog":
+    case "toml":
+    case "ini":
+    case "cfg":
+    case "conf":
+    case "env":
+    case "properties":
+    case "diff":
+    case "patch":
+      return getCachedMdDesc(`emb:${token}`, async () => {
+        const lang = (await import("./embeddedLanguages")).getEmbeddedCmLanguage(token);
+        return lang ? new LanguageSupport(lang) : new LanguageSupport(cpp().language);
+      });
+    default:
       return null;
-    },
-  });
-  const indented = foldService.of(({ doc }, start, end) => {
-    const line = doc.lineAt(start);
-    const indent = line.text.search(/\S/);
-    if (indent < 0) return null;
-    let to = end;
-    for (let n = line.number + 1; n <= doc.lines; n++) {
-      const next = doc.line(n);
-      const depth = next.text.search(/\S/);
-      if (depth === -1) continue;
-      if (depth <= indent) break;
-      to = next.to;
-    }
-    return to > end ? { from: end, to } : null;
-  });
-  return [syntax, indented];
+  }
+}
+
+function getCachedMdDesc(
+  key: string,
+  load: () => Promise<LanguageSupport>
+): LanguageDescription {
+  let desc = mdFenceDescCache.get(key);
+  if (!desc) {
+    desc = LanguageDescription.of({ name: key, load });
+    mdFenceDescCache.set(key, desc);
+  }
+  return desc;
 }
 
 export function getFallbackCmLanguage(lang: string): Extension[] {
-  switch (lang.trim().toLowerCase()) {
+  const norm = lang.trim().toLowerCase();
+  switch (norm) {
     case "c":
     case "h":
     case "cpp":
@@ -156,77 +331,136 @@ export function getFallbackCmLanguage(lang: string): Extension[] {
     case "json":
     case "jsonc":
       return deferredLanguage(async () => (await import("@codemirror/lang-json")).json());
+    case "yaml":
+    case "yml":
+      return deferredLanguage(async () => (await import("@codemirror/lang-yaml")).yaml());
+    case "js":
+    case "javascript":
+    case "mjs":
+    case "cjs":
+      return deferredLanguage(async () => (await import("@codemirror/lang-javascript")).javascript());
+    case "jsx":
+      return deferredLanguage(async () =>
+        (await import("@codemirror/lang-javascript")).javascript({ jsx: true })
+      );
+    case "ts":
+    case "typescript":
+      return deferredLanguage(async () =>
+        (await import("@codemirror/lang-javascript")).javascript({ typescript: true })
+      );
+    case "tsx":
+      return deferredLanguage(async () =>
+        (await import("@codemirror/lang-javascript")).javascript({ jsx: true, typescript: true })
+      );
+    case "css":
+      return deferredLanguage(async () => (await import("@codemirror/lang-css")).css());
     case "bash":
     case "shell":
     case "sh":
+    case "zsh":
     case "make":
-    case "yaml":
+    case "makefile":
+    case "mk":
+    case "cmake":
+    case "asm":
+    case "s":
+    case "a51":
+    case "armasm":
+    case "gas":
+    case "ld":
+    case "lds":
+    case "linker":
+    case "icf":
+    case "sct":
+    case "dts":
+    case "dtsi":
+    case "devicetree":
+    case "kconfig":
+    case "defconfig":
+    case "v":
+    case "sv":
+    case "vh":
+    case "svh":
+    case "verilog":
+    case "systemverilog":
     case "toml":
     case "ini":
-    case "asm":
-    case "cmake":
-    case "ld":
-      return buildFileFallback(lang);
+    case "cfg":
+    case "conf":
+    case "env":
+    case "properties":
+    case "diff":
+    case "patch":
+      return deferredLanguage(async () =>
+        (await import("./embeddedLanguages")).buildEmbeddedLanguage(norm)
+      );
     case "html":
     case "svg":
     case "xml":
       return deferredLanguage(async () => (await import("@codemirror/lang-html")).html());
     case "md":
     case "markdown":
-      return deferredLanguage(async () => (await import("@codemirror/lang-markdown")).markdown());
+      return deferredLanguage(async () =>
+        (await import("@codemirror/lang-markdown")).markdown({
+          codeLanguages: resolveMarkdownCodeLanguage,
+        })
+      );
     default:
       return [];
   }
 }
 
+export { isAsmLang, isLinkerLang };
+
 export function isCLikeLang(lang: string): boolean {
   return /^(c|h|cpp|c\+\+|cc|cxx|hpp|hh|hxx)$/.test(lang.trim().toLowerCase());
 }
 
+export function isSymbolNavigableLang(lang: string): boolean {
+  return isCLikeLang(lang) || isAsmLang(lang) || isLinkerLang(lang);
+}
+
 /** Deterministic Web-mode fallback producing the exact same `.emde-ts-*` spans as Rust Tree-sitter. */
 function highlightCLikeFallback(language: string, code: string): HighlightSpan[] {
-  const scope = collectCodeScopes(code);
-  const encoder = new TextEncoder();
-  const spans: HighlightSpan[] = [];
-  let byteOffset = 0;
-  const lines = code.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const tokens = tokenizeCodeLine(line, language, scope);
-    let lineByte = byteOffset;
-    for (const tok of tokens) {
-      const len = encoder.encode(tok.text).length;
-      if (tok.kind !== "plain" && len > 0) {
-        const mappedKind =
-          tok.kind === "macro" ? "preproc" : tok.kind === "ident" ? "variable" : tok.kind;
-        spans.push({
-          startByte: lineByte,
-          endByte: lineByte + len,
-          kind: mappedKind,
-        });
-      }
-      lineByte += len;
-    }
-    byteOffset = lineByte + 1;
+  return highlightCLikeWithInlineAsm(language, code);
+}
+
+export function isTreeSitterBackendLang(lang: string): boolean {
+  return /^(c|h|cpp|c\+\+|cc|cxx|hpp|hh|hxx|rs|rust|py|python|json|jsonc|sh|bash|shell|zsh)$/.test(
+    lang.trim().toLowerCase()
+  );
+}
+
+/** Unified Markdown editor extension: CM6 Markdown shell + Tree-sitter fence decorations/tokens. */
+export function createMarkdownTreeSitterExtension(): Extension[] {
+  return [
+    emdeCodeTheme,
+    syntaxHighlighting(emdeHighlightStyle, { fallback: true }),
+    tsStateField,
+    ...getFallbackCmLanguage("markdown"),
+  ];
+}
+
+/**
+ * Single shared CodeMirror language extension builder across ALL surfaces
+ * (ProseMirror CodeBlockNodeView, SourceEditor code & Markdown source mode, ContextWindowPane).
+ */
+export function buildCodeSurfaceLanguageExtension(lang: string, isVirtual = false): Extension[] {
+  if (isVirtual) {
+    return [
+      emdeCodeTheme,
+      syntaxHighlighting(emdeHighlightStyle, { fallback: true }),
+      ...getFallbackCmLanguage("c"),
+    ];
   }
-  return spans;
+  const norm = lang.trim().toLowerCase();
+  if (norm === "md" || norm === "markdown") {
+    return createMarkdownTreeSitterExtension();
+  }
+  return createTreeSitterExtension(lang);
 }
 
 export function createTreeSitterExtension(language: string): Extension[] {
-  const tsField = StateField.define<DecorationSet>({
-    create: () => Decoration.none,
-    update(value, tr) {
-      let next = value.map(tr.changes);
-      for (const eff of tr.effects) {
-        if (eff.is(setTsSpansEffect)) {
-          next = buildTsDecorations(tr.state.doc.toString(), eff.value);
-        }
-      }
-      return next;
-    },
-    provide: (f) => EditorView.decorations.from(f),
-  });
-
   const foldsField = StateField.define<FoldRange[]>({
     create: () => [],
     update(value, tr) {
@@ -251,7 +485,7 @@ export function createTreeSitterExtension(language: string): Extension[] {
 
   const fallbackLang = getFallbackCmLanguage(language);
   const normLang = language.trim().toLowerCase();
-  const enableBracketGuides = !["text", "txt", "plain", "md", "markdown"].includes(normLang);
+  const enableBracketGuides = !["text", "txt", "plain", "md", "markdown", "diff", "patch"].includes(normLang);
 
   const extensions: Extension[] = [
     emdeCodeTheme,
@@ -261,7 +495,7 @@ export function createTreeSitterExtension(language: string): Extension[] {
       closedText: "▸",
       foldingChanged: update => update.transactions.some(tr => tr.effects.some(effect => effect.is(setTsFoldsEffect))),
     }),
-    tsField,
+    tsStateField,
     foldsField,
     tsFoldProvider,
     ...(enableBracketGuides ? [createBracketGuidesExtension()] : []),
@@ -289,10 +523,7 @@ export async function syncTreeSitter(
     return;
   }
   try {
-    const [spans, folds] = await Promise.all([
-      bridge.highlightCode(language, code, current, anchor),
-      bridge.getCodeFolds(language, code, current),
-    ]);
+    const { spans, folds } = await bridge.analyzeCodeSyntax(language, code, current, anchor);
     if (!current() || view.state.doc.toString() !== code) return;
     view.dispatch({
       effects: [setTsSpansEffect.of(spans), setTsFoldsEffect.of(folds)],

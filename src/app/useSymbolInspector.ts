@@ -1,5 +1,6 @@
 import { fileLanguage } from "@/services/fileLanguage";
-import { isCLikeLang } from "@/codeblock/treeSitterPlugin";
+import { isCLikeLang, isSymbolNavigableLang } from "@/codeblock/treeSitterPlugin";
+import { isAsmLocalLabel, isLinkerPath } from "@/utils/asmLdShared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   documentReferences,
@@ -68,6 +69,10 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
   const [references, setReferences] = useState<ReferenceResults | null>(null);
   const referencesRef = useRef<ReferenceResults | null>(null);
   referencesRef.current = references;
+  const rightPanelTabRef = useRef<RightPanelTab>(rightPanelTab);
+  rightPanelTabRef.current = rightPanelTab;
+  const selectionRef = useRef<InspectorSelection>(selection);
+  selectionRef.current = selection;
   const referenceRequest = useRef(0);
   const openReferenceRequest = useRef(0);
 
@@ -240,11 +245,19 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
   const extractContextReferenceQuery = useCallback(
     (location: SymbolLocation): ReferenceQuery | null => {
-      if (location.kind === "region" || location.kind === "lines" || location.kind === "header") return null;
-      const rawName = location.name.includes(".")
+      if (
+        (location.kind === "region" && !isLinkerPath(location.relPath)) ||
+        location.kind === "lines" ||
+        location.kind === "header"
+      ) {
+        return null;
+      }
+      const rawName = location.name.startsWith(".L")
+        ? location.name.trim()
+        : location.name.includes(".")
         ? location.name.split(".").pop()?.trim() || ""
         : location.name.trim();
-      const id = identifierAt(rawName, 0);
+      const id = isAsmLocalLabel(rawName) ? { symbol: rawName, start: 0 } : identifierAt(rawName, 0);
       if (!id || id.symbol !== rawName) return null;
 
       const relPath = location.relPath;
@@ -259,7 +272,10 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
       let origin: ReferenceQuery["origin"];
       if (isRealCodeFile) {
-        const symRe = new RegExp(`\\b${rawName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+        const escaped = rawName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const symRe = isAsmLocalLabel(rawName)
+          ? new RegExp(`(?<![A-Za-z0-9_.%])${escaped}(?![A-Za-z0-9_.$])`)
+          : new RegExp(`\\b${escaped}\\b`);
         const candidates = location.contextLines.filter(
           (ln) => ln.lineNo >= location.startLine && ln.lineNo <= location.endLine
         );
@@ -296,14 +312,28 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       }
       setReferences({ symbol, hits: [], status: "查找中…" });
       const open = new Map(tabsRef.current.map((tab) => [tab.relPath, tab.content]));
+      const isFileScopedAsmLocal =
+        isAsmLocalLabel(symbol) &&
+        Boolean(query.origin?.path) &&
+        !markdownPath.test(query.origin!.path);
       const [code, docs] = await Promise.all([
         bridge.findCodeReferences(query).catch(() => null),
-        documentReferences(symbol, treeRef.current, open, (path) => bridge.readMarkdownFile(path)),
+        isFileScopedAsmLocal
+          ? Promise.resolve([])
+          : documentReferences(symbol, treeRef.current, open, (path) => bridge.readMarkdownFile(path)),
       ]);
       if (request !== referenceRequest.current) return;
       // Edited buffers replace stale disk coordinates, never append duplicate hits.
-      const dirty = new Map(tabsRef.current.filter(tab => tab.dirty && isCLikeLang(fileLanguage(tab.relPath)))
-        .map(tab => [tab.relPath, tab.content]));
+      const dirty = new Map(
+        tabsRef.current
+          .filter(
+            (tab) =>
+              tab.dirty &&
+              isSymbolNavigableLang(fileLanguage(tab.relPath)) &&
+              (!isFileScopedAsmLocal || tab.relPath === query.origin?.path)
+          )
+          .map((tab) => [tab.relPath, tab.content])
+      );
       const hits = [
         ...(code ?? []).filter(hit => !dirty.has(hit.relPath)),
         ...[...dirty].flatMap(([path, text]) => scanReferences(path, text, symbol)),
@@ -323,12 +353,13 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     [runReferenceQuery]
   );
 
-  // Auto-appear & auto-sync the `引用` tab whenever `源码上下文` jumps to a C symbol
+  // Auto-appear & auto-sync the `引用` tab whenever `源码上下文` jumps to a symbol
+  // (debounced 120ms so rapid history back/forward navigation cancels intermediate scans).
   useEffect(() => {
     if (viewMode === "write" || !currentCtxEntry) return;
     const query = extractContextReferenceQuery(currentCtxEntry.location);
     if (!query) {
-      if (referencesRef.current && rightPanelTab !== "references") {
+      if (referencesRef.current && rightPanelTabRef.current !== "references") {
         setReferences(null);
       }
       return;
@@ -339,8 +370,13 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     ) {
       return;
     }
-    void runReferenceQuery(query, { activateTab: false });
-  }, [currentCtxEntry, viewMode, rightPanelTab, extractContextReferenceQuery, runReferenceQuery]);
+    const timer = window.setTimeout(() => {
+      void runReferenceQuery(query, { activateTab: false });
+    }, 120);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [currentCtxEntry, viewMode, extractContextReferenceQuery, runReferenceQuery]);
 
   const openReference = useCallback(
     async (hit: ReferenceHit) => {
@@ -389,9 +425,10 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       contextCode?: string,
       origin?: { anchorSrc?: string; line?: number; col?: number }
     ) => {
+      const curSel = selectionRef.current;
       const activeCode =
-        contextCode !== undefined ? contextCode : selection.kind === "code" ? selection.code : "";
-      const activeLang = selection.kind === "code" ? selection.language : "c";
+        contextCode !== undefined ? contextCode : curSel.kind === "code" ? curSel.code : "";
+      const activeLang = curSel.kind === "code" ? curSel.language : "c";
       const res = await bridge.lookupCodeSymbol({
         symbolName,
         code: activeCode,
@@ -437,7 +474,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
         );
       }
     },
-    [selection, viewMode, engineStatus?.mode, refreshEngineStatus, handleOpenSymbolContext]
+    [viewMode, engineStatus?.mode, refreshEngineStatus, handleOpenSymbolContext]
   );
 
   const handleTrackSymbolStable = useCallback(

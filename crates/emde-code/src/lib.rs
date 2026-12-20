@@ -2,10 +2,12 @@ pub mod cache;
 pub mod clangd;
 pub mod fold;
 pub mod highlight;
+mod highlight_inline_asm;
 pub mod layout;
 pub mod macros;
 pub mod project;
 pub mod references;
+pub mod resolver;
 pub mod symbols;
 
 use serde::{Deserialize, Serialize};

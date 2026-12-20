@@ -1,5 +1,15 @@
 import { markdownPath } from "./fileLanguage";
 import type { ContextMenuAction, TreeNode } from "@/types/emde";
+import { highlightCLikeWithInlineAsm } from "@/utils/syntaxHighlight";
+import {
+  isAsmLang,
+  isAsmLocalLabel,
+  isAsmPath,
+  isLinkerLang,
+  isLinkerPath,
+  isNonNavAsmWord,
+  isNonNavLinkerWord,
+} from "@/utils/asmLdShared";
 
 export { markdownPath };
 
@@ -16,6 +26,7 @@ export interface ReferenceHit {
   display?: string;
   definition: boolean;
   semantic: boolean;
+  symbolKind?: string;
 }
 
 export interface ReferenceResults {
@@ -36,22 +47,69 @@ export function referenceAction(query: ReferenceQuery, find: FindReferences): Co
 
 const keywords = new Set(("alignas alignof and asm auto bool break case catch char char8_t char16_t char32_t class const constexpr consteval constinit const_cast continue decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept nullptr operator or private protected public register reinterpret_cast return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while restrict typeof _Bool _Alignas _Alignof _Atomic _Noreturn _Static_assert _Thread_local __attribute__ __attribute __packed __weak __inline __inline__ __forceinline __asm __asm__ __volatile__ __const__ __restrict __restrict__ __typeof __typeof__ __alignof __alignof__ __extension__ __declspec __noreturn __align").split(" "));
 export const cLanguage = /^(?:c|h|cc|cpp|c\+\+|cxx|hpp|hh|hxx|inc|inl)$/i;
+export const navigableCodeLanguage =
+  /^(?:c|h|cc|cpp|c\+\+|cxx|hpp|hh|hxx|inc|inl|asm|s|a51|armasm|gas|ld|lds|linker|icf|sct)$/i;
 
 
 // Mask literals, comments and directive names without shifting UTF-16 offsets.
-function mask(code: string) {
+function mask(code: string, lang = "c") {
+  if (isAsmLang(lang)) {
+    return code.replace(
+      /\/\*[\s\S]*?(?:\*\/|(?![\s\S]))|\/\/[^\n]*|;[^\n]*|@[^\n]*|^\s*#\s*(?:include\b[^\n]*|(?:define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b)|(?:^|(?<=\S))[ \t]*#(?:\s|#|$)[^\n]*|^\s*#[^\n]*|"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$)/gm,
+      part => part.replace(/[^\r\n]/g, " ")
+    );
+  }
+  if (isLinkerLang(lang)) {
+    return code.replace(
+      /\/\*[\s\S]*?(?:\*\/|(?![\s\S]))|\/\/[^\n]*|;[^\n]*|"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$)/gm,
+      part => part.replace(/[^\r\n]/g, " ")
+    );
+  }
   return code.replace(/\b(?:u8|[LuU])?R"([^\s()\\]{0,16})\([\s\S]*?(?:\)\1"|(?![\s\S]))|\/\*[\s\S]*?(?:\*\/|(?![\s\S]))|\/\/[^\n]*|^\s*#\s*(?:include\b[^\n]*|\w+)|"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$)/gm,
     part => part.replace(/[^\r\n]/g, " "));
 }
 
-export function identifierAt(code: string, pos: number) {
+export function identifierAt(code: string, pos: number, lang = "c") {
   if (pos < 0 || pos > code.length) return null;
-  const clean = mask(code);
+  const clean = mask(code, lang);
   let start = pos, end = pos;
   while (start && /\w/.test(clean[start - 1])) start--;
   while (end < clean.length && /\w/.test(clean[end])) end++;
+  if (isAsmLang(lang)) {
+    // Support GAS file-local `.L*` labels (`.Lenter_main`, `.Lbss_loop`)
+    if (start > 0 && clean[start - 1] === "." && clean[start] === "L") {
+      start--;
+    } else if (start === end && clean[start] === "." && clean[start + 1] === "L") {
+      end = start + 1;
+      while (end < clean.length && /[A-Za-z0-9_.$]/.test(clean[end])) end++;
+    }
+    const symbol = clean.slice(start, end);
+    if (isAsmLocalLabel(symbol)) {
+      const prev = start > 0 ? clean[start - 1] : "";
+      if (prev === "." || prev === "%" || /\w/.test(prev)) return null;
+      return { symbol, start };
+    }
+    if (!/^[A-Za-z_]\w*$/.test(symbol)) return null;
+    const prev = start > 0 ? clean[start - 1] : "";
+    if (prev === "." || prev === "%" || isNonNavAsmWord(symbol)) return null;
+    return { symbol, start };
+  }
   const symbol = clean.slice(start, end);
-  if (!/^[A-Za-z_]\w*$/.test(symbol) || keywords.has(symbol)) return null;
+  if (!/^[A-Za-z_]\w*$/.test(symbol)) return null;
+  if (isLinkerLang(lang)) {
+    const prev = start > 0 ? clean[start - 1] : "";
+    if (prev === "." || prev === "+" || isNonNavLinkerWord(symbol)) return null;
+    return { symbol, start };
+  }
+  if (keywords.has(symbol)) return null;
+  // Skip GCC inline-asm symbolic operand alias `: [pm] "=&r"(var)` (not a C identifier)
+  if (
+    start > 0 &&
+    code[start - 1] === "[" &&
+    /^\]\s*"/.test(code.slice(end))
+  ) {
+    return null;
+  }
   return { symbol, start };
 }
 
@@ -218,25 +276,70 @@ function resolveTypedefDisplay(lines: string[], lineIdx: number, symbol: string)
   return undefined;
 }
 
+function isAsmDefContext(maskedLine: string, index: number, symbol: string): boolean {
+  const before = maskedLine.slice(0, index).trim();
+  const after = maskedLine.slice(index + symbol.length).trimStart();
+  if (!before && after.startsWith(":")) return true;
+  if (!before && /^(?:PROC|EQU|SETA|SETL|SETS|MACRO|RN|=)\b/i.test(after)) return true;
+  if (/^(?:\.equ|\.set|\.equiv|\.macro|#\s*define)$/i.test(before)) return true;
+  return false;
+}
+
+function isLinkerDefContext(maskedLine: string, index: number, symbol: string): boolean {
+  const before = maskedLine.slice(0, index).trim();
+  const after = maskedLine.slice(index + symbol.length).trimStart();
+  if (!before && /^=(?!=)/.test(after)) return true;
+  if (/\bPROVIDE(?:_HIDDEN)?\s*\($/i.test(before) && /^=(?!=)/.test(after)) return true;
+  if (/^define\s+(?:exported\s+)?(?:symbol|region|block)$/i.test(before)) return true;
+  if (!before && after.includes(":") && /\b(?:ORIGIN|ORG|LENGTH|LEN)\b/i.test(after)) return true;
+  if (!before && after.endsWith("{") && !after.includes("=") && /^(?:0x|\+)/i.test(after)) return true;
+  return false;
+}
+
 export function scanReferences(relPath: string, source: string, symbol: string): ReferenceHit[] {
-  if (!identifierAt(symbol, 0) || !/^[A-Za-z_]\w*$/.test(symbol)) return [];
+  const isLocalDotAsm = isAsmLocalLabel(symbol);
+  if (!isLocalDotAsm && (!identifierAt(symbol, 0) || !/^[A-Za-z_]\w*$/.test(symbol))) return [];
   const lines = source.split(/\r?\n/);
   const hits: ReferenceHit[] = [];
-  function scan(code: string, firstLine: number, offset = 0, inline = false) {
-    mask(code).split("\n").forEach((line, i) => {
-      for (const m of line.matchAll(/\b[A-Za-z_]\w*\b/g)) {
+  function scan(code: string, firstLine: number, offset = 0, inline = false, lang = "c") {
+    const asmMode = isAsmLang(lang);
+    const ldMode = isLinkerLang(lang);
+    if (isLocalDotAsm && !asmMode) return;
+    const tokenRe = isLocalDotAsm ? /\.L[A-Za-z0-9_.$]+/g : /\b[A-Za-z_]\w*\b/g;
+    mask(code, lang).split("\n").forEach((line, i) => {
+      for (const m of line.matchAll(tokenRe)) {
         if (m[0] !== symbol) continue;
-        const typedefDisplay = !inline
+        const idx = m.index!;
+        if (isLocalDotAsm) {
+          const prev = idx > 0 ? line[idx - 1] : "";
+          const next = idx + symbol.length < line.length ? line[idx + symbol.length] : "";
+          if ((prev && /[\w.%]/.test(prev)) || (next && /[\w.$]/.test(next))) continue;
+        } else if ((asmMode || ldMode) && idx > 0 && (line[idx - 1] === "." || (asmMode && line[idx - 1] === "%"))) {
+          continue;
+        } else if (
+          !asmMode &&
+          !ldMode &&
+          idx > 0 &&
+          lines[firstLine + i]?.[idx - 1] === "[" &&
+          /^\]\s*"/.test((lines[firstLine + i] ?? "").slice(idx + symbol.length))
+        ) {
+          continue;
+        }
+        const typedefDisplay = !inline && !asmMode && !ldMode
           ? resolveTypedefDisplay(lines, firstLine + i, symbol)
           : undefined;
         const definition =
           !inline &&
-          (Boolean(typedefDisplay) ||
-            isDefinitionContext(lines[firstLine + i], line, m.index!, symbol));
+          (asmMode
+            ? isAsmDefContext(line, idx, symbol)
+            : ldMode
+            ? isLinkerDefContext(line, idx, symbol)
+            : Boolean(typedefDisplay) ||
+              isDefinitionContext(lines[firstLine + i], line, idx, symbol));
         hits.push({
           relPath,
           line: firstLine + i + 1,
-          col: offset + m.index! + 1,
+          col: offset + idx + 1,
           text: lines[firstLine + i],
           ...(typedefDisplay ? { display: typedefDisplay } : {}),
           definition,
@@ -244,32 +347,93 @@ export function scanReferences(relPath: string, source: string, symbol: string):
         });
       }
     });
+    // Parity with Rust `references.rs`: include symbol references inside C/C++ inline-asm templates
+    if (!inline && !asmMode && !ldMode && (code.includes("asm") || code.includes("ASM")) && code.includes(symbol)) {
+      const seen = new Set(hits.map((h) => `${h.line}:${h.col}`));
+      const spans = highlightCLikeWithInlineAsm(lang, code);
+      const byteToChar = (() => {
+        if (!/[^\x00-\x7f]/.test(code)) return null;
+        const table = new Uint32Array(new TextEncoder().encode(code).length + 1);
+        let b = 0;
+        for (let ci = 0; ci < code.length; ) {
+          const cp = code.codePointAt(ci)!;
+          const nb = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+          table.fill(ci, b, b + nb);
+          b += nb;
+          ci += cp > 65535 ? 2 : 1;
+        }
+        table[b] = code.length;
+        return table;
+      })();
+      const lineStarts: number[] = [0];
+      for (let ci = 0; ci < code.length; ci++) {
+        if (code[ci] === "\n") lineStarts.push(ci + 1);
+      }
+      for (const s of spans) {
+        if (s.role !== "symbol") continue;
+        const from = byteToChar ? byteToChar[Math.min(s.startByte, byteToChar.length - 1)] : s.startByte;
+        const to = byteToChar ? byteToChar[Math.min(s.endByte, byteToChar.length - 1)] : s.endByte;
+        if (code.slice(from, to) !== symbol) continue;
+        let lo = 0;
+        let hi = lineStarts.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (lineStarts[mid] <= from) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        const row = Math.max(0, hi);
+        const col = offset + (from - lineStarts[row]) + 1;
+        const lineNo = firstLine + row + 1;
+        const key = `${lineNo}:${col}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        hits.push({
+          relPath,
+          line: lineNo,
+          col,
+          text: lines[firstLine + row] ?? "",
+          definition: false,
+          semantic: false,
+        });
+      }
+    }
   }
   if (!markdownPath.test(relPath)) {
-    scan(lines.join("\n"), 0);
+    const fileLang = isAsmPath(relPath) ? "asm" : isLinkerPath(relPath) ? "ld" : "c";
+    scan(lines.join("\n"), 0, 0, false, fileLang);
     return hits;
   }
-  let fence: { marker: string; first: number; enabled: boolean } | undefined;
+  let fence: { marker: string; first: number; enabled: boolean; lang: string } | undefined;
   lines.forEach((line, i) => {
     const start = line.match(/^\s*(\x60{3,}|~{3,})\s*([^\s]*)/);
     if (fence) {
       if (start && start[1].startsWith(fence.marker) && !start[2]) {
-        if (fence.enabled) scan(lines.slice(fence.first, i).join("\n"), fence.first);
+        if (fence.enabled) scan(lines.slice(fence.first, i).join("\n"), fence.first, 0, false, fence.lang);
         fence = undefined;
       }
     } else if (start) {
-      fence = { marker: start[1], first: i+1, enabled: cLanguage.test(start[2]) };
+      const fenceLang = start[2] || "";
+      fence = {
+        marker: start[1],
+        first: i + 1,
+        enabled: navigableCodeLanguage.test(fenceLang),
+        lang: fenceLang || "c",
+      };
     } else {
-      for (const m of line.matchAll(/(\x60+)([^\x60]+)\1/g)) scan(m[2], i, m.index! + m[1].length, true);
+      for (const m of line.matchAll(/(\x60+)([^\x60]+)\1/g)) scan(m[2], i, m.index! + m[1].length, true, "c");
     }
   });
-  if (fence?.enabled) scan(lines.slice(fence.first).join("\n"), fence.first);
+  if (fence?.enabled) scan(lines.slice(fence.first).join("\n"), fence.first, 0, false, fence.lang);
   return hits;
 }
 
-export async function documentReferences(symbol: string, tree: TreeNode[], open: Map<string,string>,
-  read: (path: string) => Promise<string>) {
-  const paths = new Set([...open.keys()].filter(path => markdownPath.test(path)));
+export async function documentReferences(
+  symbol: string,
+  tree: TreeNode[],
+  open: Map<string, string>,
+  read: (path: string) => Promise<string>
+) {
+  const paths = new Set([...open.keys()].filter((path) => markdownPath.test(path)));
   function visit(nodes: TreeNode[]) {
     for (const node of nodes) {
       if (node.isDir) visit(node.children);
@@ -277,9 +441,31 @@ export async function documentReferences(symbol: string, tree: TreeNode[], open:
     }
   }
   visit(tree);
+
+  const pathList = [...paths];
+  const texts = new Map<string, string>();
+  const toRead: string[] = [];
+  for (const path of pathList) {
+    const cached = open.get(path);
+    if (cached !== undefined) texts.set(path, cached);
+    else toRead.push(path);
+  }
+
+  // Read closed Markdown files in bounded parallel batches instead of sequentially awaiting each IPC.
+  const BATCH_SIZE = 8;
+  for (let i = 0; i < toRead.length; i += BATCH_SIZE) {
+    const chunk = toRead.slice(i, i + BATCH_SIZE);
+    const loaded = await Promise.all(
+      chunk.map(async (path) => [path, await read(path).catch(() => "")] as const)
+    );
+    for (const [path, text] of loaded) {
+      texts.set(path, text);
+    }
+  }
+
   const hits: ReferenceHit[] = [];
-  for (const path of paths) {
-    const text = open.get(path) ?? await read(path).catch(() => "");
+  for (const path of pathList) {
+    const text = texts.get(path) ?? "";
     if (text.includes(symbol)) hits.push(...scanReferences(path, text, symbol));
   }
   return hits;

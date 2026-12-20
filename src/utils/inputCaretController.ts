@@ -134,10 +134,20 @@ class InputCaretController {
     if (isTauriRuntime()) {
       void this.syncNativeIme();
       this.pollTimer = window.setInterval(() => {
-        if (document.visibilityState === "visible" && document.hasFocus() && performance.now() - this.lastImeQuery >= 120) {
+        if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+        const active = document.activeElement as HTMLElement | null;
+        const isEditing = Boolean(
+          this.activeHost ||
+            (active &&
+              (isTextInputEl(active) ||
+                active.isContentEditable ||
+                active.closest(".cm-editor")))
+        );
+        const minInterval = isEditing ? 240 : 1200;
+        if (performance.now() - this.lastImeQuery >= minInterval) {
           void this.syncNativeIme();
         }
-      }, 200);
+      }, 250);
     }
 
     return () => {

@@ -8,6 +8,8 @@ import {
 } from "lucide-react";
 import type { ReferenceHit, ReferenceResults } from "@/services/references";
 import { markdownPath } from "@/services/references";
+import { fileLanguage } from "@/services/fileLanguage";
+import { isAsmLang, isAsmLocalLabel, isAsmPath, isLinkerLang, isLinkerPath } from "@/utils/asmLdShared";
 import {
   collectCodeScopes,
   isBuiltinType,
@@ -41,13 +43,32 @@ function inferSymbolKind(symbol: string, hits: ReferenceHit[]): SyntaxTokenKind 
   if (isBuiltinType(symbol)) return "builtin-type";
   if (isUpperMacro(symbol)) return "preproc";
 
+  if (isAsmLocalLabel(symbol)) return "function";
+
   const defHit = hits.find((h) => h.definition);
+  if (defHit?.symbolKind) {
+    const valid = defHit.symbolKind as SyntaxTokenKind;
+    if (
+      valid === "function" ||
+      valid === "type" ||
+      valid === "builtin-type" ||
+      valid === "preproc" ||
+      valid === "property" ||
+      valid === "parameter" ||
+      valid === "global" ||
+      valid === "variable"
+    ) {
+      return valid;
+    }
+  }
   const defText = (defHit?.display || defHit?.text || "").trim();
   if (defText) {
-    if (/^#\s*define\b/.test(defText)) return "preproc";
+    if (/^#\s*define\b|^\.(?:equ|set|equiv|macro)\b/i.test(defText)) return "preproc";
     if (/\b(?:typedef|struct|union|enum|class)\b/.test(defText)) return "type";
     const callRe = new RegExp(`\\b${escapeRegExp(symbol)}\\s*\\(`);
     if (callRe.test(defText)) return "function";
+    const asmLabelRe = new RegExp(`^${escapeRegExp(symbol)}(?::|\\s+PROC\\b)`, "i");
+    if (asmLabelRe.test(defText)) return "function";
   }
 
   if (symbol.endsWith("_t") || symbol.endsWith("_TypeDef")) return "type";
@@ -114,8 +135,9 @@ function isMarkdownProseLine(raw: string, isMdFile: boolean): boolean {
   return false;
 }
 
-/** Strips trailing C/C++ inline comments outside string literals cleanly. */
-function stripTrailingCodeComment(line: string): string {
+/** Strips trailing C/C++/ASM/LD inline comments outside string literals cleanly. */
+function stripTrailingCodeComment(line: string, lang = "c"): string {
+  const asmMode = isAsmLang(lang);
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
@@ -137,9 +159,14 @@ function stripTrailingCodeComment(line: string): string {
       inDouble = !inDouble;
       continue;
     }
-    if (!inSingle && !inDouble && ch === "/" && i + 1 < line.length) {
-      const next = line[i + 1];
-      if (next === "/" || next === "*") {
+    if (!inSingle && !inDouble) {
+      if (ch === "/" && i + 1 < line.length) {
+        const next = line[i + 1];
+        if (next === "/" || next === "*") {
+          return line.slice(0, i).trimEnd();
+        }
+      }
+      if (asmMode && (ch === ";" || ch === "@")) {
         return line.slice(0, i).trimEnd();
       }
     }
@@ -147,10 +174,10 @@ function stripTrailingCodeComment(line: string): string {
   return line;
 }
 
-/** Formats a C/C++ reference line cleanly: zero comments, zero trailing `{`, preserves real `;`. */
-function formatCleanCodeLine(hit: ReferenceHit, symbol: string): string {
+/** Formats a code reference line cleanly: zero comments, zero trailing `{`, preserves real `;`. */
+function formatCleanCodeLine(hit: ReferenceHit, symbol: string, lang = "c"): string {
   if (hit.display) return hit.display;
-  let text = stripTrailingCodeComment(hit.text).trim();
+  let text = stripTrailingCodeComment(hit.text, lang).trim();
   // Clean stray typedef closing brace fallback (`} MotorState_t;` -> `typedef MotorState_t;`)
   const closingRe = new RegExp(`^\\}\\s*${escapeRegExp(symbol)}\\s*;?$`);
   if (closingRe.test(text)) {
@@ -188,28 +215,31 @@ function extractCleanProseSentence(raw: string, symbol: string): string {
   return hitClause || cleaned;
 }
 
-/** Renders syntax-highlighted C/C++ code preserving exact theme colors on `<mark>`. */
+/** Renders syntax-highlighted code preserving exact theme colors on `<mark>`. */
 function renderHighlightedCode(
   text: string,
   symbol: string,
-  fallbackSymClass: string | null
+  fallbackSymClass: string | null,
+  lang = "c"
 ): React.ReactNode {
-  const fullScope = text.includes("(") ? collectCodeScopes(`${text};`) : undefined;
+  const isC = !isAsmLang(lang) && !isLinkerLang(lang);
+  const fullScope = isC && text.includes("(") ? collectCodeScopes(`${text};`) : undefined;
   const scope = fullScope ? { params: fullScope.params, fields: fullScope.fields } : undefined;
-  const tokens = tokenizeCodeLine(text, "c", scope);
-  const symRe = new RegExp(`^${escapeRegExp(symbol)}$`);
+  const tokens = tokenizeCodeLine(text, lang, scope);
+  const symWithColon = `${symbol}:`;
 
   return tokens.map((tok, idx) => {
     const cls = syntaxKindToClass(tok.kind);
-    if (symRe.test(tok.text)) {
+    if (tok.text === symbol || tok.text === symWithColon) {
       const markCls = fallbackSymClass || cls;
+      const hasColon = tok.text === symWithColon;
       return (
-        <mark
-          key={idx}
-          className={`emde-ref-mark${markCls ? ` ${markCls}` : ""}`}
-        >
-          {tok.text}
-        </mark>
+        <React.Fragment key={idx}>
+          <mark className={`emde-ref-mark${markCls ? ` ${markCls}` : ""}`}>
+            {symbol}
+          </mark>
+          {hasColon && <span className={cls || undefined}>:</span>}
+        </React.Fragment>
       );
     }
     if (cls) {
@@ -421,6 +451,17 @@ export const References: React.FC<{
                         const rowKey = `${hit.relPath}:${hit.line}:${hit.col}`;
                         const isActive = activeKey === rowKey;
                         const isProse = isMarkdownProseLine(hit.text, isMd);
+                        const rowLang = isAsmPath(path)
+                          ? "asm"
+                          : isLinkerPath(path)
+                          ? "ld"
+                          : isMd
+                          ? /^\s*(?:\.[A-Za-z_]|(?:EXPORT|IMPORT|PROC|ENDP|IF|ENDIF|ldr|str|mov|bl|bx|push|pop|vadd|cmp|bge|b)\b|[A-Za-z_]\w*\s+PROC\b|\.?[A-Za-z_]\w*:)/i.test(
+                              hit.text
+                            )
+                            ? "asm"
+                            : "c"
+                          : fileLanguage(path);
 
                         return (
                           <button
@@ -444,9 +485,10 @@ export const References: React.FC<{
                             ) : (
                               <code className="emde-ref-code">
                                 {renderHighlightedCode(
-                                  formatCleanCodeLine(hit, symbol),
+                                  formatCleanCodeLine(hit, symbol, rowLang),
                                   symbol,
-                                  symbolClass
+                                  symbolClass,
+                                  rowLang
                                 )}
                               </code>
                             )}

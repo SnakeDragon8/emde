@@ -3,6 +3,37 @@ import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
 
 type MermaidModule = typeof import("mermaid");
 let mermaidLoader: Promise<MermaidModule> | null = null;
+let lastInitializedTheme: ThemeMode | null = null;
+let mermaidSandboxEl: HTMLDivElement | null = null;
+const MAX_MERMAID_CACHE = 64;
+const sharedMermaidCache = new Map<string, string>();
+
+function makeMermaidCacheKey(code: string, theme: ThemeMode): string {
+  return `${theme}\0${code}`;
+}
+
+export function getCachedMermaidSvg(code: string, theme: ThemeMode): string | undefined {
+  const key = makeMermaidCacheKey(code, theme);
+  const hit = sharedMermaidCache.get(key);
+  if (hit !== undefined) {
+    sharedMermaidCache.delete(key);
+    sharedMermaidCache.set(key, hit);
+  }
+  return hit;
+}
+
+function getMermaidSandbox(): HTMLDivElement | undefined {
+  if (typeof document === "undefined") return undefined;
+  if (!mermaidSandboxEl || !mermaidSandboxEl.isConnected) {
+    const el = document.createElement("div");
+    el.setAttribute("aria-hidden", "true");
+    el.style.cssText =
+      "position:fixed;left:-99999px;top:0;width:1200px;visibility:hidden;pointer-events:none;contain:layout style;";
+    document.body.appendChild(el);
+    mermaidSandboxEl = el;
+  }
+  return mermaidSandboxEl;
+}
 
 function loadMermaid(): Promise<MermaidModule> {
   if (!mermaidLoader) {
@@ -12,15 +43,30 @@ function loadMermaid(): Promise<MermaidModule> {
 }
 
 export async function renderMermaidToSvg(code: string, theme: ThemeMode): Promise<string> {
+  const cached = getCachedMermaidSvg(code, theme);
+  if (cached !== undefined) return cached;
+
   const mod = await loadMermaid();
   const mermaid = mod.default;
-  mermaid.initialize({
-    startOnLoad: false,
-    securityLevel: "strict",
-    theme: theme === "dark" ? "dark" : theme === "sepia" ? "neutral" : "default",
-  });
+  if (lastInitializedTheme !== theme) {
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: theme === "dark" ? "dark" : theme === "sepia" ? "neutral" : "default",
+    });
+    lastInitializedTheme = theme;
+  }
   const id = `emde-mmd-${Math.random().toString(36).slice(2, 9)}`;
-  const { svg } = await mermaid.render(id, code);
+  const sandbox = getMermaidSandbox();
+  const { svg } = sandbox
+    ? await mermaid.render(id, code, sandbox)
+    : await mermaid.render(id, code);
+  const key = makeMermaidCacheKey(code, theme);
+  if (sharedMermaidCache.size >= MAX_MERMAID_CACHE) {
+    const oldest = sharedMermaidCache.keys().next().value;
+    if (oldest !== undefined) sharedMermaidCache.delete(oldest);
+  }
+  sharedMermaidCache.set(key, svg);
   return svg;
 }
 

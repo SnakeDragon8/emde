@@ -1,0 +1,36 @@
+/* STM32F407VG FOC Servo Controller Board Device Tree Overlay */
+/dts-v1/;
+#include <stm32f407vg.dtsi>
+
+/ {
+    model = "EMDE STM32F407 FOC Servo Drive Rev2.1";
+    compatible = "emde,stm32f407-foc-drive", "st,stm32f407";
+
+    chosen {
+        zephyr,console = &usart1;
+        zephyr,canbus = &can1;
+    };
+
+    motor_pwm: pwm-leds {
+        compatible = "pwm-leds";
+        status = "okay";
+    };
+};
+
+&spi1 {
+    status = "okay";
+    clock-frequency = <10500000>;
+
+    as5048a: encoder@0 {
+        compatible = "ams,as5048a";
+        reg = <0>;
+        spi-max-frequency = <10500000>;
+        cs-gpios = <&gpioa 4 GPIO_ACTIVE_LOW>;
+    };
+};
+
+&can1 {
+    status = "okay";
+    bus-speed = <1000000>;
+    clocks = <&rcc STM32_CLOCK_BUS_APB1 0x02000000>;
+};

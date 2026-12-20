@@ -1,6 +1,7 @@
 import type { EditorView } from "@codemirror/view";
 import { bridge } from "@/services/bridge";
 import { setInactiveRegionsEffect } from "./inactiveRegions";
+import { syncMarkdownFences } from "./markdownFences";
 import { isCLikeLang, syncTreeSitter } from "./treeSitterPlugin";
 
 export interface SyncCodeSemanticsOptions {
@@ -54,6 +55,20 @@ export async function syncCodeSemantics(
     includeSyntax = true,
     inactiveLinesOut,
   } = opts;
+
+  const normLang = language.trim().toLowerCase();
+  if (normLang === "md" || normLang === "markdown") {
+    if (includeSyntax) {
+      void syncMarkdownFences(view, isCurrent);
+    }
+    if (inactiveLinesOut && inactiveLinesOut.size > 0) {
+      inactiveLinesOut.clear();
+    }
+    if (applyDecorations) {
+      view.dispatch({ effects: setInactiveRegionsEffect.of([]) });
+    }
+    return false;
+  }
 
   if (includeSyntax) {
     void syncTreeSitter(view, language, isCurrent, {

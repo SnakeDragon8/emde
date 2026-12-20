@@ -1,5 +1,5 @@
 import { referenceShortcut, type FindReferences } from "@/services/references";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   EditorState,
   NodeSelection,
@@ -110,6 +110,13 @@ import {
 } from "./clickSelectionController";
 import { dismissAllPassivePopovers } from "@/utils/overlayBus";
 import {
+  getMediaDarkOverride,
+  makeMediaAdaptKey,
+  resolveImageDarkMode,
+  setMediaDarkOverride,
+  subscribeMediaDarkAdapt,
+} from "@/utils/darkMediaAdapt";
+import {
   buildChipContextMenu,
   buildProseContextMenu,
 } from "@/utils/contextMenuBuilder";
@@ -125,10 +132,19 @@ import {
 } from "./interactionBus";
 import { inputCaretController } from "@/utils/inputCaretController";
 import { findHeadingPosByFragment } from "@/utils/linkTarget";
+import { scrollElementWithinContainer } from "@/utils/scrollWithin";
+
+function countTextLines(text: string): number {
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
 
 export interface ProseMirrorEditorHandle {
   scrollToPos: (pos: number) => void;
-  scrollToLine: (lineNo: number) => void;
+  scrollToLine: (lineNo: number, opts?: { instant?: boolean; flash?: boolean }) => void;
   scrollToHeading: (fragment: string) => boolean;
   extractDiagramAtPos: (pos: number, markdownImageRef: string) => void;
   restoreInlineAtPos: (pos: number, htmlSource: string) => void;
@@ -149,23 +165,24 @@ interface ProseMirrorEditorProps {
   viewMode: ViewMode;
   theme: ThemeMode;
   f8Highlights: F8HighlightEntry[];
+  readOnly?: boolean;
   anchorChecks?: AnchorCheckResult[];
-  onChange: (nextMarkdown: string) => void;
-  onOutlineChange: (outline: OutlineItem[]) => void;
-  onSelectInspector: (sel: InspectorSelection) => void;
+  onChange?: (nextMarkdown: string) => void;
+  onOutlineChange?: (outline: OutlineItem[]) => void;
+  onSelectInspector?: (sel: InspectorSelection) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
-  onPasteImage: (file: File) => Promise<string | null>;
-  onLargeHtmlPasted: (pos: number, lang: "html" | "svg", content: string, lineCount: number) => void;
-  onHexDumpPasted: (pos: number, rawText: string) => void;
-  onExtractDiagram: (
+  onPasteImage?: (file: File) => Promise<string | null>;
+  onLargeHtmlPasted?: (pos: number, lang: "html" | "svg", content: string, lineCount: number) => void;
+  onHexDumpPasted?: (pos: number, rawText: string) => void;
+  onExtractDiagram?: (
     pos: number,
     lang: "html" | "svg",
     code: string,
     pngBase64: string | null
   ) => Promise<void>;
-  onOpenLightbox?: (src: string, alt: string) => void;
+  onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
   onOpenLink?: (href: string) => void;
   onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
   onFindReferences: FindReferences;
@@ -176,23 +193,28 @@ interface ProseMirrorEditorProps {
   editorRef?: React.MutableRefObject<ProseMirrorEditorHandle | null>;
 }
 
+const noop = () => {};
+const noopAsyncNull = async () => null;
+const noopAsyncVoid = async () => {};
+
 export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   docKey,
   markdown,
   viewMode,
   theme,
   f8Highlights,
+  readOnly = false,
   anchorChecks = [],
-  onChange,
-  onOutlineChange,
-  onSelectInspector,
+  onChange = noop,
+  onOutlineChange = noop,
+  onSelectInspector = noop,
   onToggleF8Term,
   onClearAllF8,
   onOpenContextMenu,
-  onPasteImage,
-  onLargeHtmlPasted,
-  onHexDumpPasted,
-  onExtractDiagram,
+  onPasteImage = noopAsyncNull,
+  onLargeHtmlPasted = noop,
+  onHexDumpPasted = noop,
+  onExtractDiagram = noopAsyncVoid,
   onOpenLightbox,
   onOpenLink,
   onOpenSymbolContext,
@@ -273,22 +295,26 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   };
 
   useEffect(() => {
-    broadcastF8Highlights(f8Highlights);
-  }, [f8Highlights]);
+    if (!readOnly) broadcastF8Highlights(f8Highlights);
+  }, [f8Highlights, readOnly]);
 
   useEffect(() => {
-    broadcastThemeToCodeBlocks(theme);
-    broadcastThemeToDiagrams(theme);
-  }, [theme]);
+    if (!readOnly) {
+      broadcastThemeToCodeBlocks(theme);
+      broadcastThemeToDiagrams(theme);
+    }
+  }, [theme, readOnly]);
 
   useEffect(() => {
-    broadcastViewModeToCodeBlocks(viewMode);
-  }, [viewMode]);
+    if (!readOnly) broadcastViewModeToCodeBlocks(viewMode);
+  }, [viewMode, readOnly]);
 
   useEffect(() => {
-    broadcastAnchorChecksToCodeBlocks(anchorChecks);
-    broadcastAnchorChecksToComments(anchorChecks);
-  }, [anchorChecks]);
+    if (!readOnly) {
+      broadcastAnchorChecksToCodeBlocks(anchorChecks);
+      broadcastAnchorChecksToComments(anchorChecks);
+    }
+  }, [anchorChecks, readOnly]);
 
   const inspectSourceAnchor = useCallback(async (rawComment: string) => {
     const meta = parseSourceAnchorMeta(rawComment);
@@ -453,13 +479,13 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
     view.focus();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const surfaceId = createSurfaceId("prosemirror");
 
-    const { doc, ctx } = parseMarkdownToDoc(markdown);
-    let outline = extractOutline(doc);
+    const { doc, ctx } = parseMarkdownToDoc(markdown, { readOnly });
+    let outline = readOnly ? [] : extractOutline(doc);
     ctxRef.current = ctx;
     lastEmittedRef.current = markdown;
 
@@ -467,43 +493,51 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
       doc,
       selection: findInitialSafeSelection(doc),
       plugins: [
-        createImeGuardPlugin(),
-        createSearchPlugin(),
-        createChipSelectionPlugin(),
-        createSelectionOverlayPlugin(host),
-        tableEditing(),
-        history({ depth: 200, newGroupDelay: 350 }),
-        buildImeSafeInputRules(),
-        createSmartPastePlugin({
-          onPasteImage: (file) => callbacksRef.current.onPasteImage(file),
-          onLargeHtmlPasted: (pos, lang, content, lineCount) =>
-            callbacksRef.current.onLargeHtmlPasted(pos, lang, content, lineCount),
-          onHexDumpPasted: (pos, rawText) =>
-            callbacksRef.current.onHexDumpPasted(pos, rawText),
-        }),
-        keymap({
-          "Mod-z": undo,
-          "Mod-y": redo,
-          "Shift-Mod-z": redo,
-          "Mod-b": toggleMark(emdeSchema.marks.strong),
-          "Mod-i": toggleMark(emdeSchema.marks.em),
-          "Mod-`": toggleMark(emdeSchema.marks.code),
-          "Alt-Shift-5": toggleMark(emdeSchema.marks.strike),
-          "Shift-Ctrl-1": setBlockType(emdeSchema.nodes.heading, { level: 1 }),
-          "Shift-Ctrl-2": setBlockType(emdeSchema.nodes.heading, { level: 2 }),
-          "Shift-Ctrl-3": setBlockType(emdeSchema.nodes.heading, { level: 3 }),
-          "Shift-Ctrl->": wrapIn(emdeSchema.nodes.blockquote),
-          Enter: splitListItem(emdeSchema.nodes.list_item),
-          Tab: (s, d, v) =>
-            isInTable(s) ? goToNextCell(1)(s, d, v) : sinkListItem(emdeSchema.nodes.list_item)(s, d),
-          "Shift-Tab": (s, d, v) =>
-            isInTable(s)
-              ? goToNextCell(-1)(s, d, v)
-              : liftListItem(emdeSchema.nodes.list_item)(s, d),
-          ArrowDown: (_s, _d, v) => (v ? enterCodeBlockFromProse(v, 1) : false),
-          ArrowUp: (_s, _d, v) => (v ? enterCodeBlockFromProse(v, -1) : false),
-        }),
-        keymap(baseKeymap),
+        ...(readOnly
+          ? [
+              createSearchPlugin(),
+              createChipSelectionPlugin(),
+              createSelectionOverlayPlugin(host),
+            ]
+          : [
+              createImeGuardPlugin(),
+              createSearchPlugin(),
+              createChipSelectionPlugin(),
+              createSelectionOverlayPlugin(host),
+              tableEditing(),
+              history({ depth: 200, newGroupDelay: 350 }),
+              buildImeSafeInputRules(),
+              createSmartPastePlugin({
+                onPasteImage: (file) => callbacksRef.current.onPasteImage(file),
+                onLargeHtmlPasted: (pos, lang, content, lineCount) =>
+                  callbacksRef.current.onLargeHtmlPasted(pos, lang, content, lineCount),
+                onHexDumpPasted: (pos, rawText) =>
+                  callbacksRef.current.onHexDumpPasted(pos, rawText),
+              }),
+              keymap({
+                "Mod-z": undo,
+                "Mod-y": redo,
+                "Shift-Mod-z": redo,
+                "Mod-b": toggleMark(emdeSchema.marks.strong),
+                "Mod-i": toggleMark(emdeSchema.marks.em),
+                "Mod-`": toggleMark(emdeSchema.marks.code),
+                "Alt-Shift-5": toggleMark(emdeSchema.marks.strike),
+                "Shift-Ctrl-1": setBlockType(emdeSchema.nodes.heading, { level: 1 }),
+                "Shift-Ctrl-2": setBlockType(emdeSchema.nodes.heading, { level: 2 }),
+                "Shift-Ctrl-3": setBlockType(emdeSchema.nodes.heading, { level: 3 }),
+                "Shift-Ctrl->": wrapIn(emdeSchema.nodes.blockquote),
+                Enter: splitListItem(emdeSchema.nodes.list_item),
+                Tab: (s, d, v) =>
+                  isInTable(s) ? goToNextCell(1)(s, d, v) : sinkListItem(emdeSchema.nodes.list_item)(s, d),
+                "Shift-Tab": (s, d, v) =>
+                  isInTable(s)
+                    ? goToNextCell(-1)(s, d, v)
+                    : liftListItem(emdeSchema.nodes.list_item)(s, d),
+                ArrowDown: (_s, _d, v) => (v ? enterCodeBlockFromProse(v, 1) : false),
+                ArrowUp: (_s, _d, v) => (v ? enterCodeBlockFromProse(v, -1) : false),
+              }),
+              keymap(baseKeymap),
+            ]),
         new Plugin<{ from: number; to: number } | null>({
           key: inlineCtrlHoverKey,
           state: {
@@ -537,12 +571,14 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
 
     const view = new EditorView(host, {
       state,
+      editable: () => !readOnly,
       nodeViews: {
         frontmatter: (node, v, getPos) => new FrontmatterNodeView(node, v, getPos),
         html_comment: (node, v, getPos) =>
           new HtmlCommentNodeView(node, v, getPos, (raw) => void inspectSourceAnchor(raw)),
         code_block: (node, v, getPos) =>
           new CodeBlockNodeView(node, v, getPos, {
+            readOnly,
             getDocKey: () => docKeyRef.current,
             onFindReferences: (query) => callbacksRef.current.onFindReferences(query),
             getViewMode: () => viewModeRef.current,
@@ -569,16 +605,33 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
           const img = document.createElement("img");
           img.className = "emde-inline-image";
           img.draggable = false;
+          let currentRaw = "";
+          let currentResolved = "";
+          let currentAdaptKey = "";
+          const syncDarkAdapt = () => {
+            const mode = resolveImageDarkMode(
+              currentRaw,
+              currentResolved,
+              getMediaDarkOverride(currentAdaptKey)
+            );
+            img.setAttribute("data-dark-adapt", mode);
+          };
           const apply = (n: PMNode) => {
-            const rawSrc = String(n.attrs.src || "");
-            const resolved = bridge.resolveAssetUrl(docKeyRef.current, rawSrc);
-            img.src = resolved;
-            img.setAttribute("data-raw-src", rawSrc);
+            currentRaw = String(n.attrs.src || "");
+            currentResolved = bridge.resolveAssetUrl(docKeyRef.current, currentRaw);
+            currentAdaptKey = makeMediaAdaptKey(docKeyRef.current, `img:${currentRaw}`);
+            img.src = currentResolved;
+            img.setAttribute("data-raw-src", currentRaw);
+            img.setAttribute("data-adapt-key", currentAdaptKey);
             img.alt = String(n.attrs.alt || "");
             if (n.attrs.title) img.title = String(n.attrs.title);
             else img.removeAttribute("title");
+            syncDarkAdapt();
           };
           apply(node);
+          const unsub = subscribeMediaDarkAdapt((key) => {
+            if (key === currentAdaptKey) syncDarkAdapt();
+          });
           return {
             dom: img,
             update(next) {
@@ -599,6 +652,9 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             deselectNode() {
               img.draggable = false;
               img.classList.remove("ProseMirror-selectednode");
+            },
+            destroy() {
+              unsub();
             },
           };
         },
@@ -680,7 +736,12 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
           if (img && img.src) {
             event.preventDefault();
             event.stopPropagation();
-            callbacksRef.current.onOpenLightbox?.(img.src, img.alt || "");
+            callbacksRef.current.onOpenLightbox?.(
+              img.src,
+              img.alt || "",
+              img.getAttribute("data-raw-src") || "",
+              img.getAttribute("data-adapt-key") || ""
+            );
             return true;
           }
           return false;
@@ -763,6 +824,18 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             if (activeChip.kind === "image" && chipNode) {
               const imgSrc = String(chipNode.attrs.src || "");
               if (imgSrc) {
+                if (themeRef.current === "dark") {
+                  const resolved = bridge.resolveAssetUrl(docKeyRef.current, imgSrc);
+                  const adaptKey = makeMediaAdaptKey(docKeyRef.current, `img:${imgSrc}`);
+                  const mode = resolveImageDarkMode(imgSrc, resolved, getMediaDarkOverride(adaptKey));
+                  extras.push({
+                    id: "chip-image-dark-adapt",
+                    label: mode === "invert" ? "显示原色" : "暗色适配",
+                    run: () => {
+                      setMediaDarkOverride(adaptKey, mode === "invert" ? "original" : "invert");
+                    },
+                  });
+                }
                 extras.push({
                   id: "chip-copy-img-src",
                   label: "复制路径",
@@ -825,7 +898,13 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                   const rawSrc = String(chipNode.attrs.src || "");
                   if (rawSrc) {
                     const resolved = bridge.resolveAssetUrl(docKeyRef.current, rawSrc);
-                    callbacksRef.current.onOpenLightbox?.(resolved, String(chipNode.attrs.alt || ""));
+                    const adaptKey = makeMediaAdaptKey(docKeyRef.current, `img:${rawSrc}`);
+                    callbacksRef.current.onOpenLightbox?.(
+                      resolved,
+                      String(chipNode.attrs.alt || ""),
+                      rawSrc,
+                      adaptKey
+                    );
                   }
                   return;
                 }
@@ -963,13 +1042,80 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
               anchorBox,
               pointer,
               getDocKey: () => docKeyRef.current,
-              scrollContainer: host.closest(".emde-document-scroll"),
+              scrollContainer: host.closest(".emde-document-scroll, .emde-ctx-md-rendered"),
               getAnchorBox: getBox,
               onPulseCopy: () => {
                 pulseSelectionCopy(host.querySelector(".emde-pm-selection-layer"));
               },
             });
           };
+
+          if (readOnly) {
+            const roItems: ContextMenuAction[] = [];
+            if (hasRangeSel) {
+              roItems.push({
+                id: "copy",
+                label: "复制",
+                shortcut: "Ctrl+C",
+                run: () => {
+                  writeClipboardSafe(selectedText);
+                  pulseSelectionCopy(host.querySelector(".emde-pm-selection-layer"));
+                },
+              });
+            }
+            if (inlineRefQuery && callbacksRef.current.onTrackSymbol) {
+              roItems.push({
+                id: "inspect-symbol",
+                label: `追踪符号 “${inlineRefQuery.symbol}”`,
+                run: () => {
+                  callbacksRef.current.onTrackSymbol?.(
+                    inlineRefQuery.symbol,
+                    collectDocCodeSnippets(v)
+                  );
+                },
+              });
+            }
+            if (inlineRefQuery) {
+              roItems.push({
+                id: "find-refs",
+                label: "查找引用",
+                shortcut: "Shift+F12",
+                run: () => callbacksRef.current.onFindReferences(inlineRefQuery),
+              });
+            }
+            if (proseBitCalcTarget) {
+              roItems.push({
+                id: "bit-calc",
+                label: "位计算器",
+                run: () =>
+                  openProseBitCalc(proseBitCalcTarget.parsed, proseBitCalcTarget.range, {
+                    x: event.clientX,
+                    y: event.clientY,
+                  }),
+              });
+            }
+            if (existingHref && callbacksRef.current.onOpenLink) {
+              roItems.push({
+                id: "open-link",
+                label: "打开链接",
+                run: () => callbacksRef.current.onOpenLink?.(existingHref!),
+              });
+            }
+            roItems.push({
+              id: "select-all",
+              label: "全选",
+              shortcut: "Ctrl+A",
+              run: () => {
+                v.dispatch(
+                  v.state.tr.setSelection(
+                    TextSelection.create(v.state.doc, 1, Math.max(1, v.state.doc.content.size - 1))
+                  )
+                );
+              },
+            });
+            callbacksRef.current.onOpenContextMenu(event.clientX, event.clientY, roItems);
+            return true;
+          }
 
           const items = buildProseContextMenu({
             hasRangeSelection: hasRangeSel,
@@ -1120,7 +1266,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
               const $pos = view.state.doc.resolve(pos);
               for (let d = $pos.depth; d > 0; d--) {
                 const n = $pos.node(d);
-                if (n.type === emdeSchema.nodes.list_item && typeof n.attrs.checked === "boolean") {
+                if (!readOnly && n.type === emdeSchema.nodes.list_item && typeof n.attrs.checked === "boolean") {
                   const itemPos = $pos.before(d);
                   const tr = view.state.tr.setNodeMarkup(itemPos, undefined, {
                     ...n.attrs,
@@ -1219,7 +1365,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                       anchorBox: getBox(),
                       pointer: clickCoords,
                       getDocKey: () => docKeyRef.current,
-                      scrollContainer: host.closest(".emde-document-scroll"),
+                      scrollContainer: host.closest(".emde-document-scroll, .emde-ctx-md-rendered"),
                       getAnchorBox: getBox,
                       onPulseCopy: () => {
                         pulseSelectionCopy(host.querySelector(".emde-pm-selection-layer"));
@@ -1262,7 +1408,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                     },
                     pointer: clickCoords,
                     getDocKey: () => docKeyRef.current,
-                    scrollContainer: host.closest(".emde-document-scroll"),
+                    scrollContainer: host.closest(".emde-document-scroll, .emde-ctx-md-rendered"),
                     getAnchorBox: getBox,
                     onPulseCopy: () => {
                       pulseSelectionCopy(host.querySelector(".emde-pm-selection-layer"));
@@ -1297,7 +1443,12 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                 const img = atomEl as HTMLImageElement;
                 if (img.src) {
                   event.preventDefault();
-                  callbacksRef.current.onOpenLightbox?.(img.src, img.alt || "");
+                  callbacksRef.current.onOpenLightbox?.(
+                    img.src,
+                    img.alt || "",
+                    img.getAttribute("data-raw-src") || "",
+                    img.getAttribute("data-adapt-key") || ""
+                  );
                   return true;
                 }
               }
@@ -1342,11 +1493,11 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
         const nextState = view.state.apply(tr);
         view.updateState(nextState);
 
-        if (isHistoryTransaction(tr)) {
+        if (!readOnly && isHistoryTransaction(tr)) {
           callbacksRef.current.onHistoryApplied?.();
         }
 
-        if (tr.docChanged) {
+        if (!readOnly && tr.docChanged) {
           const serialized = serializeDocToMarkdown(nextState.doc, ctxRef.current);
           lastEmittedRef.current = serialized;
           callbacksRef.current.onChange(serialized);
@@ -1358,6 +1509,8 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             callbacksRef.current.onOutlineChange(outline);
           }
         }
+
+        if (readOnly) return;
 
         // Detect `/` slash command trigger at caret in prose paragraphs
         const sel = nextState.selection;
@@ -1460,7 +1613,12 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
     window.addEventListener("mouseup", onWindowMouseUp);
 
     viewRef.current = view;
-    callbacksRef.current.onOutlineChange(outline);
+    if (!readOnly) {
+      callbacksRef.current.onOutlineChange(outline);
+    }
+
+    const getScrollContainer = () =>
+      host.closest(".emde-document-scroll, .emde-ctx-md-rendered") as HTMLElement | null;
 
     if (editorRef) {
       editorRef.current = {
@@ -1468,7 +1626,10 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
           const domInfo = view.domAtPos(Math.min(pos + 1, view.state.doc.content.size));
           const el =
             domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
-          el?.scrollIntoView({ behavior: "smooth", block: "start" });
+          scrollElementWithinContainer(el, getScrollContainer(), {
+            block: "start",
+            behavior: "smooth",
+          });
           flashElement(el);
         },
         scrollToHeading(fragment: string): boolean {
@@ -1478,21 +1639,28 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
           const domInfo = view.domAtPos(Math.min(pos + 1, view.state.doc.content.size));
           const el =
             domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
-          el?.scrollIntoView({ behavior: "smooth", block: "start" });
+          scrollElementWithinContainer(el, getScrollContainer(), {
+            block: "start",
+            behavior: "smooth",
+          });
           flashElement(el);
           return true;
         },
-        scrollToLine(lineNo: number) {
+        scrollToLine(lineNo: number, opts?: { instant?: boolean; flash?: boolean }) {
           // Map 1-based markdown line number to corresponding top-level ProseMirror block
           let currentLine = 1;
           let targetPos = 0;
+          let targetBlockStart = 1;
+          let targetChild: PMNode | null = null;
           let pos = 0;
           for (let i = 0; i < view.state.doc.childCount; i++) {
             const child = view.state.doc.child(i);
             const raw = (child.attrs.rawSource as string | null) || serializeBlockFresh(child);
-            const blockLines = raw.split(/\r?\n/).length;
+            const blockLines = countTextLines(raw);
             const endLine = currentLine + blockLines - 1;
             targetPos = pos;
+            targetBlockStart = currentLine;
+            targetChild = child;
             if (lineNo <= endLine) break;
             const nextChild = i + 1 < view.state.doc.childCount ? view.state.doc.child(i + 1) : null;
             const tight =
@@ -1502,12 +1670,25 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             pos += child.nodeSize;
           }
           const nodeDom = view.nodeDOM(targetPos);
-          const el =
+          let el: HTMLElement | null =
             nodeDom instanceof HTMLElement
               ? nodeDom
               : view.domAtPos(Math.min(targetPos + 1, view.state.doc.content.size)).node.parentElement;
-          el?.scrollIntoView({ behavior: "smooth", block: "center" });
-          flashElement(el);
+          // If line falls inside a fenced code block, pinpoint its exact rendered `.cm-line`!
+          if (targetChild?.type === emdeSchema.nodes.code_block && nodeDom instanceof HTMLElement) {
+            const innerIdx = Math.max(0, lineNo - targetBlockStart - 1);
+            const cmLines = nodeDom.querySelectorAll<HTMLElement>(".cm-content > .cm-line");
+            if (cmLines[innerIdx]) {
+              el = cmLines[innerIdx];
+            }
+          }
+          scrollElementWithinContainer(el, getScrollContainer(), {
+            block: "center",
+            behavior: opts?.instant ? "auto" : "smooth",
+          });
+          if (opts?.flash !== false) {
+            flashElement(el);
+          }
         },
         extractDiagramAtPos(pos: number, markdownImageRef: string) {
           const node = view.state.doc.nodeAt(pos);
@@ -1559,7 +1740,10 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
               const domInfo = view.domAtPos(match.from);
               const el =
                 domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
-              el?.scrollIntoView({ behavior: "smooth", block: "center" });
+              scrollElementWithinContainer(el, getScrollContainer(), {
+                block: "center",
+                behavior: "smooth",
+              });
             }
           }
           return searchState?.matches.length ?? 0;
@@ -1619,7 +1803,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
     }
 
     return () => {
-      inputCaretController.hide();
+      if (!readOnly) inputCaretController.hide();
       unregisterSurface();
       detachInlineCodeNav();
       window.removeEventListener("mousemove", onWindowMouseMove);
@@ -1633,7 +1817,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   useEffect(() => {
     const view = viewRef.current;
     if (!view || markdown === lastEmittedRef.current) return;
-    const { doc, ctx } = parseMarkdownToDoc(markdown);
+    const { doc, ctx } = parseMarkdownToDoc(markdown, { readOnly });
     ctxRef.current = ctx;
     lastEmittedRef.current = markdown;
     const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, doc.content);
@@ -1646,25 +1830,29 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   return (
     <>
       <div
-        className={`emde-pm-surface emde-mode-${viewMode}`}
-        data-testid="prosemirror-editor"
+        className={`emde-pm-surface ${readOnly ? "emde-pm-readonly " : ""}emde-mode-${viewMode}`}
+        data-testid={readOnly ? "prosemirror-preview" : "prosemirror-editor"}
         ref={hostRef}
       />
-      <LinkPopover
-        state={linkPopover}
-        onConfirm={handleConfirmLink}
-        onClose={() => {
-          setLinkPopover(null);
-          viewRef.current?.focus();
-        }}
-      />
-      <SlashMenu
-        state={slashState}
-        items={slashState ? filterSlashItems(slashState.query) : []}
-        onSelect={executeSlashCommand}
-        onHoverIdx={(idx) => setSlashState((prev) => (prev ? { ...prev, activeIdx: idx } : null))}
-        onClose={() => setSlashState(null)}
-      />
+      {!readOnly && (
+        <>
+          <LinkPopover
+            state={linkPopover}
+            onConfirm={handleConfirmLink}
+            onClose={() => {
+              setLinkPopover(null);
+              viewRef.current?.focus();
+            }}
+          />
+          <SlashMenu
+            state={slashState}
+            items={slashState ? filterSlashItems(slashState.query) : []}
+            onSelect={executeSlashCommand}
+            onHoverIdx={(idx) => setSlashState((prev) => (prev ? { ...prev, activeIdx: idx } : null))}
+            onClose={() => setSlashState(null)}
+          />
+        </>
+      )}
     </>
   );
 });

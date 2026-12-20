@@ -51,6 +51,20 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .setup(|app| {
+            // Failsafe: main window starts hidden (`visible: false`) so first paint matches theme
+            // with zero white flash; guarantee reveal even if WebView bootstrap stalls or errors.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                if let Some(win) = handle.get_webview_window("main") {
+                    if !win.is_visible().unwrap_or(true) {
+                        let _ = win.show();
+                    }
+                }
+            });
+            Ok(())
+        })
         .register_uri_scheme_protocol("emde-asset", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
             let root = match state.workspace_root.lock().ok().and_then(|g| g.clone()) {
@@ -89,6 +103,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             workspace::open_workspace,
+            workspace::open_workspace_bundle,
             workspace::init_workspace_dir,
             workspace::list_workspace_tree,
             workspace::read_markdown_file,
@@ -102,6 +117,8 @@ pub fn run() {
             workspace::extract_html_diagram,
             workspace::read_diagram_source,
             code::highlight_code,
+            code::analyze_code_syntax,
+            code::highlight_markdown_fences,
             code::get_code_folds,
             document::run_proofread_scan,
             document::load_f8_highlights,
@@ -121,6 +138,8 @@ pub fn run() {
             code::list_workspace_symbols,
             platform::get_input_method_state,
             platform::open_external_url,
+            platform::reveal_main_window,
+            platform::set_window_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EMDE Tauri application");

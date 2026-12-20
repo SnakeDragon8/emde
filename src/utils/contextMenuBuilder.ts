@@ -282,6 +282,8 @@ export interface CodeBlockContextMenuOptions {
   onToggleWrap?: () => void;
   onTogglePreview?: () => void;
   onExtractDiagram?: () => void;
+  darkAdaptLabel?: string;
+  onToggleDarkAdapt?: () => void;
   onToggleF8Term: (term: string, clearOnly?: boolean) => void;
   onClearAllF8: () => void;
   onInspectSymbol?: (term: string) => void;
@@ -348,6 +350,14 @@ export function buildCodeBlockContextMenu(opts: CodeBlockContextMenuOptions): Co
       id: "extract",
       label: "抽离",
       run: opts.onExtractDiagram,
+    });
+  }
+
+  if (opts.onToggleDarkAdapt) {
+    items.push({
+      id: "toggle-dark-adapt",
+      label: opts.darkAdaptLabel || "暗色适配",
+      run: opts.onToggleDarkAdapt,
     });
   }
 

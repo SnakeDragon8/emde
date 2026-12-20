@@ -133,6 +133,10 @@ for (const theme of ["light", "sepia", "dark"]) {
       const copy = editor.getByTestId("math-editor-copy-btn");
       await expect(input).toBeFocused();
       await expect(highlight.locator(".emde-latex-cmd").first()).toBeVisible();
+      const inputFontPx = await input.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+      const hlFontPx = await highlight.locator(".emde-math-hl-content").evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+      expect(inputFontPx).toBeGreaterThanOrEqual(15);
+      expect(Math.abs(inputFontPx - hlFontPx)).toBeLessThan(0.1);
       const before = (await editor.boundingBox())!;
       const anchor = await formula.boundingBox();
       expect((await copy.boundingBox())!.x).toBeGreaterThan(await input.evaluate(el => el.getBoundingClientRect().right));
@@ -363,4 +367,115 @@ test("Markdown links stay editable on plain click and open workspace tabs or ext
   await expect(menu).toBeVisible();
   await menu.getByRole("button", { name: /^打开链接/ }).click();
   await expect(page.locator("body")).toHaveAttribute("data-opened-url", "https://example.com/emde");
+});
+
+test("Dark theme fixes sandbox button text inheritance and adapts light HTML & SVG diagrams with live toggles", async ({ page }) => {
+  const pngData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  await page.route("**/topology.svg", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect width="240" height="80" fill="#ffffff"/><text x="20" y="45" fill="#0f172a">Topology</text></svg>',
+    })
+  );
+
+  await page.addInitScript(({ pngData }) => {
+    if (window !== top) return;
+    localStorage.setItem("emde:theme", "dark");
+    localStorage.setItem("emde:demo-edits", JSON.stringify({
+      "README.md": [
+        "# 暗黑适配测试",
+        "",
+        "```html live",
+        "<!DOCTYPE html><html><head><style>body{background:transparent;color:var(--emde-fg,#1e293b);padding:8px}.seg{background:rgba(37,99,235,0.12);border:1px solid #2563eb;padding:6px 10px}</style></head><body><button class=\"seg\">CCMRAM 热点</button></body></html>",
+        "```",
+        "",
+        "```html live",
+        "<!DOCTYPE html><html><head><style>body{background:#ffffff;color:#0f172a;padding:8px}</style></head><body><div>Light-only HTML Card</div></body></html>",
+        "```",
+        "",
+        "![硬件拓扑图](./assets/topology.svg)",
+        "",
+        `![实拍截图](${pngData})`,
+        "",
+      ].join("\n"),
+    }));
+  }, { pngData });
+
+  await page.goto("/");
+  await page.locator(".emde-tree-file", { hasText: "README.md" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
+  // 1) EMDE-aware dark HTML sandbox: native dark mode, button inherits light --emde-fg (never black), no toggle clutter
+  const iframes = page.locator("iframe.emde-sandbox-iframe");
+  await expect(iframes).toHaveCount(2);
+  await expect(iframes.nth(0)).toHaveAttribute("data-dark-adapt", "native");
+  const btnColor = await iframes.nth(0).contentFrame().locator("button.seg").evaluate((el) => getComputedStyle(el).color);
+  expect(btnColor).toBe("rgb(223, 227, 236)");
+  const firstBlock = page.locator(".emde-codeblock-wrapper").nth(0);
+  await expect(firstBlock.getByTestId("sandbox-dark-adapt-btn")).toBeHidden();
+
+  // 2) External light-only HTML sandbox: auto-inverted in dark mode + hover button toggles to original
+  await expect(iframes.nth(1)).toHaveAttribute("data-dark-adapt", "invert");
+  const filterBefore = await iframes.nth(1).evaluate((el) => getComputedStyle(el).filter);
+  expect(filterBefore).toContain("invert(");
+  const secondBlock = page.locator(".emde-codeblock-wrapper").nth(1);
+  await secondBlock.hover();
+  const sandboxToggle = secondBlock.getByTestId("sandbox-dark-adapt-btn");
+  await expect(sandboxToggle).toBeVisible();
+  await sandboxToggle.click();
+  await expect(iframes.nth(1)).toHaveAttribute("data-dark-adapt", "original");
+
+  // 3) Markdown images: SVG defaults to invert, PNG defaults to dim; Lightbox & right-click stay in sync
+  const svgImg = page.locator('img.emde-inline-image[alt="硬件拓扑图"]');
+  const pngImg = page.locator('img.emde-inline-image[alt="实拍截图"]');
+  await expect(svgImg).toHaveAttribute("data-dark-adapt", "invert");
+  await expect(pngImg).toHaveAttribute("data-dark-adapt", "dim");
+  const svgFilter = await svgImg.evaluate((el) => getComputedStyle(el).filter);
+  expect(svgFilter).toContain("invert(");
+
+  // Double-click SVG -> Lightbox opens inverted with full-viewport stage, pan/zoom & live toggle
+  await svgImg.dblclick();
+  const lightbox = page.getByTestId("image-lightbox");
+  await expect(lightbox).toBeVisible();
+  const stageBox = await lightbox.getByTestId("lightbox-stage").boundingBox();
+  expect(stageBox?.width ?? 0).toBeGreaterThanOrEqual(1400);
+  expect(stageBox?.height ?? 0).toBeGreaterThanOrEqual(850);
+
+  const lbImg = lightbox.locator("img");
+  await expect(lbImg).toHaveAttribute("data-dark-adapt", "invert");
+
+  // Zoom in and drag-to-pan across the full viewport without closing
+  await lightbox.getByLabel("放大").click();
+  await lightbox.getByLabel("放大").click();
+  const imgBox = await lbImg.boundingBox();
+  expect(imgBox).not.toBeNull();
+  const cx = imgBox!.x + imgBox!.width / 2;
+  const cy = imgBox!.y + imgBox!.height / 2;
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx + 120, cy + 60, { steps: 6 });
+  await page.mouse.up();
+  await expect(lightbox).toBeVisible();
+  expect(Math.abs(Number(await lbImg.getAttribute("data-offset-x")))).toBeGreaterThanOrEqual(80);
+  expect(Math.abs(Number(await lbImg.getAttribute("data-offset-y")))).toBeGreaterThanOrEqual(40);
+
+  // Reset returns scale and pan offset to origin
+  await page.keyboard.press("0");
+  await expect(lbImg).toHaveAttribute("data-scale", "1");
+  await expect(lbImg).toHaveAttribute("data-offset-x", "0");
+  await expect(lbImg).toHaveAttribute("data-offset-y", "0");
+
+  await lightbox.getByTestId("lightbox-dark-adapt-btn").click();
+  await expect(lbImg).toHaveAttribute("data-dark-adapt", "original");
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
+  await expect(svgImg).toHaveAttribute("data-dark-adapt", "original");
+
+  // Right-click SVG -> context menu toggles it back to dark-adapted invert
+  await svgImg.click({ button: "right" });
+  const menu = page.getByTestId("context-menu");
+  await expect(menu).toBeVisible();
+  await menu.getByRole("button", { name: "暗色适配" }).click();
+  await expect(svgImg).toHaveAttribute("data-dark-adapt", "invert");
 });

@@ -20,10 +20,10 @@ import {
   redo as cmRedo,
   undo as cmUndo,
 } from "@codemirror/commands";
-import { indentUnit, syntaxHighlighting } from "@codemirror/language";
+import { indentUnit } from "@codemirror/language";
 import {
-  emdeCodeTheme, emdeHighlightStyle, getFallbackCmLanguage,
-  createTreeSitterExtension, isCLikeLang,
+  buildCodeSurfaceLanguageExtension,
+  isCLikeLang,
 } from "@/codeblock/treeSitterPlugin";
 import { CodeInteractions, type CodeInteractionContext } from "@/codeblock/codeInteractions";
 import { createF8HighlightExtension, setF8HighlightsEffect } from "@/codeblock/f8Highlight";
@@ -173,7 +173,7 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
     const surfaceId = createSurfaceId("source-editor");
     syncedValue.current = value;
 
-    const interactions = file ? new CodeInteractions({
+    const interactions = new CodeInteractions({
       getDocKey: () => docKey,
       getViewMode: () => callbacks.current.viewMode ?? "read",
       getF8Highlights: () => callbacks.current.f8Highlights ?? [],
@@ -183,16 +183,17 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
       onOpenSymbolContext: (loc, result) => callbacks.current.onOpenSymbolContext?.(loc, result),
       onOpenContextMenu: (x, y, items) => onOpenMenuRef.current?.(x, y, items),
     }, surfaceId, {
-      file: true,
+      file,
+      standalone: true,
       language: () => language,
-      anchor: () => ({ src: docKey, startLine: 1 }),
+      anchor: () => (file ? { src: docKey, startLine: 1 } : null),
       menu: () => ({
         collapsed: false, isPreviewable: false, isHtmlOrSvg: false,
         onCopyAll: () => writeClipboardSafe(syncedValue.current),
-        wrapped: callbacks.current.wrapped,
-        onToggleWrap: callbacks.current.onToggleWrap,
+        wrapped: file ? callbacks.current.wrapped : true,
+        onToggleWrap: file ? callbacks.current.onToggleWrap : undefined,
       }),
-    }) : null;
+    });
 
     let version = 0;
     let timer: number | undefined;
@@ -204,18 +205,17 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
       const visible = callbacks.current.viewMode !== "write";
       await syncCodeSemantics(view, current, {
         language,
-        relPath: docKey,
-        anchorSrc: docKey,
-        anchorStartLine: 1,
+        relPath: file ? docKey : null,
+        anchorSrc: file ? docKey : null,
+        anchorStartLine: file ? 1 : null,
         allowClangd: visible,
-        showInactive: printing || visible,
-        applyDecorations: !printing || visible,
+        showInactive: file && (printing || visible),
+        applyDecorations: file && (!printing || visible),
         includeSyntax: !printing,
-        inactiveLinesOut: inactive,
+        inactiveLinesOut: file ? inactive : undefined,
       });
     };
     const refreshSemantics = () => {
-      if (!file) return;
       const id = ++version;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => void analyze(id), 80);
@@ -239,18 +239,11 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
         EditorState.tabSize.of(4),
         indentUnit.of("    "),
         lineNumbers(),
-        ...(interactions ? [
-          createTreeSitterExtension(language),
-          createInactiveRegionsExtension(),
-          createF8HighlightExtension([], (term, clear) => callbacks.current.onToggleF8Term?.(term, clear)),
-          interactions.extensions(),
-          wrap.current.of(wrapped ? EditorView.lineWrapping : []),
-        ] : [
-          emdeCodeTheme,
-          ...getFallbackCmLanguage("markdown"),
-          syntaxHighlighting(emdeHighlightStyle, { fallback: true }),
-          EditorView.lineWrapping,
-        ]),
+        buildCodeSurfaceLanguageExtension(language),
+        ...(file ? [createInactiveRegionsExtension()] : []),
+        createF8HighlightExtension([], (term, clear) => callbacks.current.onToggleF8Term?.(term, clear)),
+        interactions.extensions(),
+        ...(file ? [wrap.current.of(wrapped ? EditorView.lineWrapping : [])] : [EditorView.lineWrapping]),
         drawSelection({ drawRangeCursor: false }),
         highlightActiveLine(),
         highlightActiveLineGutter(),
@@ -306,7 +299,11 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
             return false;
           },
           contextmenu(event, cmView) {
-            if (interactions) return false;
+            if (file) return false;
+            if (interactions.hasCodeContextAt(event.clientX, event.clientY)) {
+              interactions.openMenu(event);
+              return true;
+            }
             if (!onOpenMenuRef.current) return false;
             event.preventDefault();
             event.stopPropagation();
@@ -360,9 +357,10 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
     viewRef.current = view;
     onScroller(view.scrollDOM);
 
-    interactions?.attach(view);
-    const menu = (event: MouseEvent) => interactions?.openMenu(event);
+    interactions.attach(view);
+    const menu = (event: MouseEvent) => interactions.openMenu(event);
     if (file) host.addEventListener("contextmenu", menu);
+    refreshSemantics();
     const unregisterSurface = registerInteractionSurface(surfaceId, () => {
       const sel = view.state.selection.main;
       if (!sel.empty) view.dispatch({ selection: { anchor: sel.head } });
@@ -468,9 +466,9 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
     return () => {
       ++version;
       window.clearTimeout(timer);
-      host.removeEventListener("contextmenu", menu);
+      if (file) host.removeEventListener("contextmenu", menu);
       if (file) histories?.set(docKey, { value: syncedValue.current, history: view.state.field(historyField) });
-      interactions?.destroy();
+      interactions.destroy();
       setPrint(false);
       unregisterSurface();
       if (editorRef) editorRef.current = null;
@@ -481,8 +479,8 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
   }, [docKey, language, wrapSelection, onScroller]);
 
   useEffect(() => {
-    if (file) viewRef.current?.dispatch({ effects: setF8HighlightsEffect.of(f8Highlights ?? []) });
-  }, [docKey, file, f8Highlights]);
+    viewRef.current?.dispatch({ effects: setF8HighlightsEffect.of(f8Highlights ?? []) });
+  }, [docKey, f8Highlights]);
 
   useEffect(() => {
     if (file) viewRef.current?.dispatch({ effects: wrap.current.reconfigure(wrapped ? EditorView.lineWrapping : []) });

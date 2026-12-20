@@ -4,6 +4,8 @@
  * Skips comments (`//`, `/* ... *\/`) and string/char literals (`"..."`, `'...'`).
  */
 
+import { isAsmLang, isLinkerLang } from "./asmLdShared";
+
 export const RAINBOW_LEVELS = 4;
 
 export interface BracketToken {
@@ -231,15 +233,19 @@ export function scanBracketGuides(code: string): BracketGuideAnalysis {
 }
 
 /**
- * Returns true if `absPos` inside `code` falls within a comment (`//`, `/* ... *\/`)
+ * Returns true if `absPos` inside `code` falls within a comment (`//`, `/* ... *\/`,
+ * plus `;`, `@`, and non-preproc `#` in ASM / `;` in Linker Scripts)
  * or string/char literal (`"..."`, `'...'`). Used to prevent bogus Ctrl+Hover jump underlines.
  */
-export function isPosInCommentOrString(code: string, absPos: number): boolean {
+export function isPosInCommentOrString(code: string, absPos: number, lang?: string): boolean {
   const limit = Math.min(absPos, code.length);
+  const asmMode = lang ? isAsmLang(lang) : false;
+  const ldMode = lang ? isLinkerLang(lang) : false;
   let inLineComment = false;
   let inBlockComment = false;
   let inString: '"' | "'" | null = null;
   let escaped = false;
+  let seenNonWsOnLine = false;
 
   for (let i = 0; i < limit; i++) {
     const ch = code[i];
@@ -248,6 +254,7 @@ export function isPosInCommentOrString(code: string, absPos: number): boolean {
     if (ch === "\n") {
       inLineComment = false;
       escaped = false;
+      seenNonWsOnLine = false;
       if (inString && (i === 0 || code[i - 1] !== "\\")) {
         inString = null;
       }
@@ -287,9 +294,38 @@ export function isPosInCommentOrString(code: string, absPos: number): boolean {
       continue;
     }
 
+    if ((asmMode || (ldMode && !seenNonWsOnLine)) && ch === ";") {
+      inLineComment = true;
+      continue;
+    }
+
+    if (asmMode && ch === "@") {
+      inLineComment = true;
+      continue;
+    }
+
+    if (asmMode && ch === "#") {
+      if (!seenNonWsOnLine) {
+        const rest = code.slice(i + 1, Math.min(code.length, i + 24)).trimStart();
+        if (!/^(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b/.test(rest)) {
+          inLineComment = true;
+          continue;
+        }
+      } else if (!next || next === " " || next === "\t" || next === "#" || next === "\r" || next === "\n") {
+        inLineComment = true;
+        continue;
+      }
+    }
+
     if (ch === '"' || ch === "'") {
       inString = ch;
       escaped = false;
+      seenNonWsOnLine = true;
+      continue;
+    }
+
+    if (ch !== " " && ch !== "\t" && ch !== "\r") {
+      seenNonWsOnLine = true;
     }
   }
 

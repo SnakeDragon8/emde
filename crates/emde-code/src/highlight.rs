@@ -1,7 +1,18 @@
+use crate::fold::{extract_folds_from_tree, FoldRange};
+use crate::highlight_inline_asm::{
+    emit_bare_asm_spans, emit_inline_asm_string_spans, scan_c_inline_asm_regions, BareAsmBlock,
+};
 use crate::{with_parser, SupportedLang};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSyntaxResult {
+    pub spans: Vec<HighlightSpan>,
+    pub folds: Vec<FoldRange>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +22,36 @@ pub struct HighlightSpan {
     /// "keyword" | "type" | "builtin-type" | "string" | "number" | "comment" | "function"
     /// | "preproc" | "operator" | "property" | "variable" | "parameter" | "global"
     pub kind: String,
+    /// Authoritative AST/lexer navigation role: "symbol" | "include" | "number" (omitted when non-navigable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+impl HighlightSpan {
+    #[inline]
+    pub(crate) fn plain(start_byte: usize, end_byte: usize, kind: &str) -> Self {
+        Self {
+            start_byte,
+            end_byte,
+            kind: kind.to_string(),
+            role: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_role(
+        start_byte: usize,
+        end_byte: usize,
+        kind: &str,
+        role: Option<&'static str>,
+    ) -> Self {
+        Self {
+            start_byte,
+            end_byte,
+            kind: kind.to_string(),
+            role: role.map(str::to_string),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -23,6 +64,46 @@ struct ScopeContext<'a> {
 /// Returns sorted non-overlapping byte-offset spans; gracefully handles truncated/incomplete code.
 pub fn highlight_code(language: &str, code: &str) -> Vec<HighlightSpan> {
     highlight_code_with_anchor(language, code, None, None)
+}
+
+/// Run Tree-sitter static syntax highlighting AND multi-line fold extraction in a SINGLE AST parse.
+pub fn analyze_code_syntax(language: &str, code: &str) -> CodeSyntaxResult {
+    analyze_code_syntax_with_anchor(language, code, None, None)
+}
+
+/// Run Tree-sitter static syntax highlighting AND fold extraction from ONE shared AST parse,
+/// optionally inheriting real file-level globals and enclosing-function scopes from `anchor_source`.
+pub fn analyze_code_syntax_with_anchor(
+    language: &str,
+    code: &str,
+    anchor_source: Option<&str>,
+    anchor_start_line: Option<usize>,
+) -> CodeSyntaxResult {
+    if code.is_empty() {
+        return CodeSyntaxResult {
+            spans: Vec::new(),
+            folds: Vec::new(),
+        };
+    }
+    let Some(lang) = SupportedLang::from_alias(language) else {
+        return CodeSyntaxResult {
+            spans: Vec::new(),
+            folds: Vec::new(),
+        };
+    };
+    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+        return CodeSyntaxResult {
+            spans: Vec::new(),
+            folds: Vec::new(),
+        };
+    };
+    let spans = highlight_from_tree(lang, code, &tree, anchor_source, anchor_start_line);
+    let folds = if code.contains('\n') {
+        extract_folds_from_tree(tree.root_node())
+    } else {
+        Vec::new()
+    };
+    CodeSyntaxResult { spans, folds }
 }
 
 /// Run Tree-sitter static syntax highlighting on a code snippet, optionally inheriting real
@@ -43,6 +124,16 @@ pub fn highlight_code_with_anchor(
     let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
         return Vec::new();
     };
+    highlight_from_tree(lang, code, &tree, anchor_source, anchor_start_line)
+}
+
+fn highlight_from_tree(
+    lang: SupportedLang,
+    code: &str,
+    tree: &Tree,
+    anchor_source: Option<&str>,
+    anchor_start_line: Option<usize>,
+) -> Vec<HighlightSpan> {
 
     let bytes = code.as_bytes();
     let mut globals: HashSet<&str> = HashSet::new();
@@ -80,8 +171,46 @@ pub fn highlight_code_with_anchor(
         }
     }
 
+    let (bare_asm_blocks, inline_asm_strings) = if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+        scan_c_inline_asm_regions(code)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
+
     let mut spans = Vec::with_capacity(code.len() / 6);
-    collect_spans(tree.root_node(), lang, bytes, &globals, &mut scope, &mut spans);
+    collect_spans(
+        tree.root_node(),
+        lang,
+        bytes,
+        &globals,
+        &mut scope,
+        &bare_asm_blocks,
+        &inline_asm_strings,
+        &mut spans,
+    );
+    for &(s_start, s_end) in &inline_asm_strings {
+        emit_inline_asm_string_spans(bytes, s_start, s_end, &mut spans);
+    }
+    for block in &bare_asm_blocks {
+        spans.push(HighlightSpan::plain(
+            block.body_open_brace,
+            block.body_open_brace + 1,
+            "operator",
+        ));
+        emit_bare_asm_spans(
+            bytes,
+            block.body_open_brace + 1,
+            block.body_close_brace,
+            &globals,
+            &scope.params,
+            &mut spans,
+        );
+        spans.push(HighlightSpan::plain(
+            block.body_close_brace,
+            block.body_close_brace + 1,
+            "operator",
+        ));
+    }
     spans.sort_by_key(|s| (s.start_byte, s.end_byte));
 
     // Deduplicate overlapping spans (keep outer/first)
@@ -373,15 +502,49 @@ fn is_embedded_global_name(text: &str) -> bool {
         && text.as_bytes()[2].is_ascii_alphanumeric()
 }
 
+fn is_inside_bare_asm_body(node: Node, bare_blocks: &[BareAsmBlock]) -> bool {
+    if bare_blocks.is_empty() {
+        return false;
+    }
+    let ns = node.start_byte();
+    let ne = node.end_byte();
+    bare_blocks
+        .iter()
+        .any(|b| ns >= b.body_open_brace && ne <= b.body_close_brace + 1)
+}
+
+fn is_inside_inline_asm_string(node: Node, inline_asm_strings: &HashSet<(usize, usize)>) -> bool {
+    if inline_asm_strings.is_empty() {
+        return false;
+    }
+    let ns = node.start_byte();
+    let ne = node.end_byte();
+    inline_asm_strings
+        .iter()
+        .any(|&(s, e)| ns >= s && ne <= e)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_spans<'a>(
     node: Node<'a>,
     lang: SupportedLang,
     source: &'a [u8],
     globals: &HashSet<&'a str>,
     scope: &mut ScopeContext<'a>,
+    bare_blocks: &[BareAsmBlock],
+    inline_asm_strings: &HashSet<(usize, usize)>,
     out: &mut Vec<HighlightSpan>,
 ) {
     let kind = node.kind();
+
+    // Skip Tree-sitter nodes wholly contained inside a Keil/MSVC bare-brace inline-asm `{ ... }` body
+    // or a GCC/CMSIS/IAR inline-asm template string (emitted directly after traversal).
+    if matches!(lang, SupportedLang::C | SupportedLang::Cpp)
+        && (is_inside_bare_asm_body(node, bare_blocks)
+            || is_inside_inline_asm_string(node, inline_asm_strings))
+    {
+        return;
+    }
 
     // Enter function scope for C/C++ parameter & local variable coloring
     if matches!(lang, SupportedLang::C | SupportedLang::Cpp) && kind == "function_definition" {
@@ -389,18 +552,28 @@ fn collect_spans<'a>(
         collect_function_scopes(node, source, &mut fn_scope.params, &mut fn_scope.locals);
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            collect_spans(child, lang, source, globals, &mut fn_scope, out);
+            collect_spans(
+                child,
+                lang,
+                source,
+                globals,
+                &mut fn_scope,
+                bare_blocks,
+                inline_asm_strings,
+                out,
+            );
         }
         return;
     }
 
     // Atomic/leaf highlight categories
-    if let Some(token_kind) = classify_node(node, lang, source, globals, scope) {
-        out.push(HighlightSpan {
-            start_byte: node.start_byte(),
-            end_byte: node.end_byte(),
-            kind: token_kind.to_string(),
-        });
+    if let Some((token_kind, role)) = classify_node(node, lang, source, globals, scope) {
+        out.push(HighlightSpan::with_role(
+            node.start_byte(),
+            node.end_byte(),
+            token_kind,
+            role,
+        ));
         // Do not descend into comments or string literals
         if matches!(token_kind, "comment" | "string" | "number") {
             return;
@@ -413,19 +586,19 @@ fn collect_spans<'a>(
         if !node.is_named() {
             if let Ok(text) = node.utf8_text(source) {
                 if is_keyword(lang, text) {
-                    out.push(HighlightSpan {
-                        start_byte: node.start_byte(),
-                        end_byte: node.end_byte(),
-                        kind: "keyword".to_string(),
-                    });
+                    out.push(HighlightSpan::plain(
+                        node.start_byte(),
+                        node.end_byte(),
+                        "keyword",
+                    ));
                 } else if !matches!(lang, SupportedLang::Json | SupportedLang::Bash)
                     && is_c_operator_or_punct(text)
                 {
-                    out.push(HighlightSpan {
-                        start_byte: node.start_byte(),
-                        end_byte: node.end_byte(),
-                        kind: "operator".to_string(),
-                    });
+                    out.push(HighlightSpan::plain(
+                        node.start_byte(),
+                        node.end_byte(),
+                        "operator",
+                    ));
                 }
             }
         }
@@ -448,8 +621,38 @@ fn collect_spans<'a>(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_spans(child, lang, source, globals, scope, out);
+        collect_spans(
+            child,
+            lang,
+            source,
+            globals,
+            scope,
+            bare_blocks,
+            inline_asm_strings,
+            out,
+        );
     }
+}
+
+/// Core C/C++ language primitive keywords (never defined in any header file).
+fn is_c_language_primitive(text: &str) -> bool {
+    matches!(
+        text,
+        "void"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "unsigned"
+            | "signed"
+            | "_Bool"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "wchar_t"
+    )
 }
 
 fn is_c_builtin_type(text: &str) -> bool {
@@ -531,53 +734,71 @@ fn classify_node<'a>(
     source: &'a [u8],
     globals: &HashSet<&'a str>,
     scope: &ScopeContext<'a>,
-) -> Option<&'static str> {
+) -> Option<(&'static str, Option<&'static str>)> {
     let kind = node.kind();
+    let sym_role = if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+        Some("symbol")
+    } else {
+        None
+    };
     match kind {
-        "comment" | "line_comment" | "block_comment" => Some("comment"),
+        "comment" | "line_comment" | "block_comment" => Some(("comment", None)),
         "string_literal" | "string" | "raw_string_literal" | "char_literal" | "system_lib_string" => {
-            Some("string")
+            let is_include_path = matches!(lang, SupportedLang::C | SupportedLang::Cpp)
+                && matches!(kind, "string_literal" | "system_lib_string")
+                && node.parent().is_some_and(|p| {
+                    p.kind() == "preproc_include" && p.child_by_field_name("path") == Some(node)
+                });
+            Some(("string", if is_include_path { Some("include") } else { None }))
         }
         "number_literal" | "integer_literal" | "float_literal" | "integer" | "float" | "number" => {
-            Some("number")
+            Some(("number", Some("number")))
         }
         "primitive_type" => {
-            if matches!(lang, SupportedLang::C | SupportedLang::Cpp)
-                && node.utf8_text(source).ok() == Some("void")
-            {
-                Some("keyword")
-            } else {
-                Some("builtin-type")
+            if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+                let text = node.utf8_text(source).unwrap_or("");
+                if text == "void" {
+                    return Some(("keyword", None));
+                }
+                if is_c_language_primitive(text) {
+                    return Some(("builtin-type", None));
+                }
+                // Standard header typedefs (`uint32_t`, `size_t`, `bool`, etc.) are navigable symbols in Route B
+                return Some(("builtin-type", Some("symbol")));
             }
+            Some(("builtin-type", None))
         }
-        "sized_type_specifier" => Some("builtin-type"),
+        "sized_type_specifier" => Some(("builtin-type", None)),
         "type_identifier" => {
             if let Ok(text) = node.utf8_text(source) {
                 if matches!(lang, SupportedLang::C | SupportedLang::Cpp) && is_keyword(lang, text) {
-                    return Some("keyword");
+                    return Some(("keyword", None));
+                }
+                if is_c_language_primitive(text) {
+                    return Some(("builtin-type", None));
                 }
                 if is_c_builtin_type(text) {
-                    return Some("builtin-type");
+                    return Some(("builtin-type", sym_role));
                 }
                 if matches!(lang, SupportedLang::C | SupportedLang::Cpp)
                     && is_upper_macro_name(text)
                 {
-                    return Some("preproc");
+                    return Some(("preproc", Some("symbol")));
                 }
             }
-            Some("type")
+            Some(("type", sym_role))
         }
         "preproc_include" | "preproc_def" | "preproc_ifdef" | "preproc_ifndef" | "preproc_if"
         | "preproc_else" | "preproc_endif" | "preproc_directive" | "#include" | "#define"
         | "#ifdef" | "#ifndef" | "#if" | "#endif" | "#else" | "#pragma" => {
             if node.child_count() == 0 {
-                Some("preproc")
+                Some(("preproc", None))
             } else {
                 None
             }
         }
-        "field_identifier" | "property_identifier" => Some("property"),
-        "true" | "false" | "null" | "none" | "boolean" => Some("keyword"),
+        "field_identifier" | "property_identifier" => Some(("property", sym_role)),
+        "true" | "false" | "null" | "none" | "boolean" => Some(("keyword", None)),
         "identifier" => {
             if let Some(parent) = node.parent() {
                 match parent.kind() {
@@ -587,17 +808,39 @@ fn classify_node<'a>(
                             || parent.child_by_field_name("declarator") == Some(node)
                             || parent.child_by_field_name("name") == Some(node)
                         {
-                            return Some("function");
+                            return Some(("function", sym_role));
                         }
                     }
                     "preproc_def" | "preproc_function_def" | "preproc_ifdef" | "preproc_ifndef" => {
                         if parent.child_by_field_name("name") == Some(node) {
-                            return Some("preproc");
+                            return Some(("preproc", Some("symbol")));
                         }
+                    }
+                    "gnu_asm_output_operand" | "gnu_asm_input_operand" => {
+                        if parent.child_by_field_name("symbol") == Some(node) {
+                            // Symbolic operand alias (`: [pm] "=&r"(var)`) is NOT a C symbol
+                            return Some(("preproc", None));
+                        }
+                    }
+                    "gnu_asm_goto_list" => {
+                        return Some(("function", Some("symbol")));
                     }
                     "enumerator" => {
                         if parent.child_by_field_name("name") == Some(node) {
-                            return Some("preproc");
+                            return Some(("preproc", Some("symbol")));
+                        }
+                    }
+                    "ERROR" => {
+                        // Recover function name highlight in Keil `__asm void PendSV_Handler(void) { ... }`
+                        if let Ok(text) = node.utf8_text(source) {
+                            if !is_keyword(lang, text) && !is_upper_macro_name(text) {
+                                let rest = &source[node.end_byte()..];
+                                let next_non_ws =
+                                    rest.iter().find(|&&b| !b.is_ascii_whitespace()).copied();
+                                if next_non_ws == Some(b'(') {
+                                    return Some(("function", sym_role));
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -605,34 +848,37 @@ fn classify_node<'a>(
             }
             if let Ok(text) = node.utf8_text(source) {
                 if is_keyword(lang, text) {
-                    return Some("keyword");
+                    return Some(("keyword", None));
                 }
                 if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+                    if is_c_language_primitive(text) {
+                        return Some(("builtin-type", None));
+                    }
                     // Built-in / stdint primitive types vs user-defined structs/classes/typedefs
                     if is_c_builtin_type(text) {
-                        return Some("builtin-type");
+                        return Some(("builtin-type", Some("symbol")));
                     }
                     if text.ends_with("_t") || text.ends_with("_TypeDef") {
-                        return Some("type");
+                        return Some(("type", Some("symbol")));
                     }
                     // Consistent UPPER_SNAKE_CASE macro/constant coloring in C/C++ (including __INT32_TYPE__, __IO, _WIN32)
                     if is_upper_macro_name(text) {
-                        return Some("preproc");
+                        return Some(("preproc", Some("symbol")));
                     }
                     // Scheme B semantic variable coloring: parameter > local > global > variable
                     if is_inside_parameter_declaration(node) || scope.params.contains(text) {
-                        return Some("parameter");
+                        return Some(("parameter", Some("symbol")));
                     }
                     if scope.locals.contains(text) {
-                        return Some("variable");
+                        return Some(("variable", Some("symbol")));
                     }
                     if globals.contains(text) || is_embedded_global_name(text) {
-                        return Some("global");
+                        return Some(("global", Some("symbol")));
                     }
-                    return Some("variable");
+                    return Some(("variable", Some("symbol")));
                 }
                 if matches!(lang, SupportedLang::Rust | SupportedLang::Python) {
-                    return Some("variable");
+                    return Some(("variable", None));
                 }
             }
             None
@@ -714,6 +960,7 @@ fn is_keyword(lang: SupportedLang, text: &str) -> bool {
                 | "__forceinline"
                 | "__asm"
                 | "__asm__"
+                | "__volatile"
                 | "__volatile__"
                 | "__const__"
                 | "__restrict"
@@ -1000,5 +1247,127 @@ return 1U;"#;
         assert_eq!(anchored_kind("v_beta"), Some("parameter"));
         assert_eq!(anchored_kind("ccr_abc"), Some("parameter"));
         assert_eq!(anchored_kind("g_tim1_bdtr_shadow"), Some("global"));
+    }
+
+    #[test]
+    fn highlights_multi_dialect_c_inline_assembly() {
+        let code = r#"
+static inline uint32_t FOC_EnterCritical(uint32_t *out_rbit, uint32_t raw_val) {
+    uint32_t primask = 0U;
+    __asm__ __volatile__(
+        "mrs %[pm], primask\n\t"
+        "cpsid i\n\t"
+        "rbit %[rev], %[in]\n\t"
+        : [pm] "=&r"(primask), [rev] "=r"(*out_rbit)
+        : [in] "r"(raw_val)
+        : "memory", "cc"
+    );
+    __ASM volatile("dsb 0xF" ::: "memory");
+    asm("isb");
+    return primask;
+}
+
+__asm void PendSV_Handler(void) {
+    PRESERVE8
+    MRS   r0, psp
+    STMDB r0!, {r4-r11}
+    BL    FOC_StepCurrentLoop
+    BX    lr
+}
+"#;
+        let spans = highlight_code("c", code);
+        let kind_of_first = |needle: &str| {
+            let start = code.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+        let kind_of_last = |needle: &str| {
+            let start = code.rfind(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| s.kind.as_str())
+        };
+
+        // GCC extended inline asm template sub-tokens
+        assert_eq!(kind_of_first("mrs"), Some("keyword"));
+        assert_eq!(kind_of_first("%[pm]"), Some("preproc"));
+        assert_eq!(kind_of_first("primask"), Some("variable")); // decl is first; check template register below
+        let reg_pos = code.find(", primask").unwrap() + 2;
+        assert_eq!(
+            spans
+                .iter()
+                .find(|s| s.start_byte == reg_pos && s.end_byte == reg_pos + 7)
+                .map(|s| s.kind.as_str()),
+            Some("parameter")
+        );
+        assert_eq!(kind_of_first("cpsid"), Some("keyword"));
+        let rbit_pos = code.find("\"rbit ").unwrap() + 1;
+        assert_eq!(
+            spans
+                .iter()
+                .find(|s| s.start_byte == rbit_pos && s.end_byte == rbit_pos + 4)
+                .map(|s| s.kind.as_str()),
+            Some("keyword")
+        );
+        assert_eq!(kind_of_first("\\n"), Some("operator"));
+        // Symbolic operand label [pm] matches %[pm] preproc color + C variables kept native
+        let sym_pm = code.rfind("[pm]").unwrap() + 1;
+        assert_eq!(
+            spans
+                .iter()
+                .find(|s| s.start_byte == sym_pm && s.end_byte == sym_pm + 2)
+                .map(|s| s.kind.as_str()),
+            Some("preproc")
+        );
+        assert_eq!(kind_of_last("raw_val"), Some("parameter"));
+        assert_eq!(kind_of_last("out_rbit"), Some("parameter"));
+        // CMSIS __ASM & IAR asm("...")
+        assert_eq!(kind_of_first("dsb"), Some("keyword"));
+        assert_eq!(kind_of_first("0xF"), Some("number"));
+        assert_eq!(kind_of_first("isb"), Some("keyword"));
+        // Keil ARMCC v5 bare-brace __asm function
+        assert_eq!(kind_of_first("PendSV_Handler"), Some("function"));
+        assert_eq!(kind_of_first("PRESERVE8"), Some("preproc"));
+        assert_eq!(kind_of_first("MRS"), Some("keyword"));
+        assert_eq!(kind_of_first("psp"), Some("parameter"));
+        assert_eq!(kind_of_first("STMDB"), Some("keyword"));
+        assert_eq!(kind_of_first("BL"), Some("keyword"));
+        assert_eq!(kind_of_first("FOC_StepCurrentLoop"), Some("function"));
+        assert_eq!(kind_of_first("BX"), Some("keyword"));
+        assert_eq!(kind_of_last("lr"), Some("parameter"));
+
+        // Authoritative AST/lexer navigation roles (`role`):
+        let role_of_at = |start: usize, len: usize| {
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + len)
+                .and_then(|s| s.role.as_deref())
+        };
+        assert_eq!(role_of_at(sym_pm, 2), None, "[pm] operand alias must NOT be navigable");
+        assert_eq!(role_of_at(reg_pos, 7), None, "ASM register `primask` must NOT be navigable");
+        assert_eq!(role_of_at(code.find("uint32_t").unwrap(), 8), Some("symbol"));
+        assert_eq!(role_of_at(code.find("FOC_StepCurrentLoop").unwrap(), 19), Some("symbol"));
+        assert_eq!(role_of_at(code.find("0xF").unwrap(), 3), Some("number"));
+        assert_eq!(role_of_at(code.find("PendSV_Handler").unwrap(), 14), Some("symbol"));
+        assert_eq!(role_of_at(code.find("PRESERVE8").unwrap(), 9), None);
+
+        // `#include` header path emits `role: Some("include")` and language primitives like `int` emit `None`
+        let hdr_code = "#include \"board_config.h\"\n#include <stdint.h>\nint x = 42;\n";
+        let hdr_spans = highlight_code("c", hdr_code);
+        let find_role = |needle: &str| {
+            let start = hdr_code.find(needle).unwrap();
+            hdr_spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .and_then(|s| s.role.as_deref())
+        };
+        assert_eq!(find_role("\"board_config.h\""), Some("include"));
+        assert_eq!(find_role("<stdint.h>"), Some("include"));
+        assert_eq!(find_role("int"), None);
+        assert_eq!(find_role("x"), Some("symbol"));
+        assert_eq!(find_role("42"), Some("number"));
     }
 }

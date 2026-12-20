@@ -109,7 +109,7 @@ stateDiagram-v2
 点击下方交互器中的 **SVPWM 扇区** 或 **死区时间** 按钮，观察 `CH1 / CH1N` 互补波形与死区间隙实时变化；点击顶栏 **「抽离」** 可将其分离为标准 Markdown 侧车文件 `.emde/diagrams/*.emde.html`（`Ctrl+Z` 可撤回）。
 
 ```html live
-<div style="font-family: 'IBM Plex Sans', 'Microsoft YaHei UI', sans-serif; padding: 14px 16px; color: var(--emde-fg, #1e293b);">
+<div style="font-family: var(--emde-font-sans, 'HarmonyOS Sans SC', 'Noto Sans SC', 'Microsoft YaHei UI', sans-serif); padding: 14px 16px; color: var(--emde-fg, #1e293b);">
   <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
     <strong style="font-size:13px;">TIM1 三相互补 PWM + 死区交互演示（20 kHz · ARR = 4200）</strong>
     <div style="display:flex; gap:5px; flex-wrap:wrap;" id="controls">
@@ -120,7 +120,7 @@ stateDiagram-v2
     </div>
   </div>
   <svg id="waveSvg" viewBox="0 0 680 156" style="width:100%; height:auto; display:block; border-radius:8px; background:rgba(148,163,184,0.08); border:1px solid rgba(148,163,184,0.2);"></svg>
-  <div id="readout" style="margin-top:8px; font-family:'JetBrains Mono', Consolas, monospace; font-size:12px; opacity:0.82;"></div>
+  <div id="readout" style="margin-top:8px; font-family: var(--emde-font-mono, 'JetBrains Mono', Consolas, 'HarmonyOS Sans SC', 'Noto Sans SC', 'Microsoft YaHei UI', monospace); font-size:12px; opacity:0.82;"></div>
 </div>
 <script>
   const SECTORS = {

@@ -231,20 +231,20 @@
   outline: none;
 }
 
-/* Tree-sitter syntax classes (specificity (0,3,0)/(0,3,1) guarantees AST colors always beat CodeMirror Lezer spans regardless of nesting) */
-.emde-ts-keyword, .emde-cm-host .cm-line .emde-ts-keyword, .emde-cm-host .cm-line .emde-ts-keyword span { color: var(--ts-keyword); font-weight: var(--emde-code-kw-weight, 500); }
-.emde-ts-type, .emde-cm-host .cm-line .emde-ts-type, .emde-cm-host .cm-line .emde-ts-type span { color: var(--ts-type); }
-.emde-ts-builtin-type, .emde-cm-host .cm-line .emde-ts-builtin-type, .emde-cm-host .cm-line .emde-ts-builtin-type span { color: var(--ts-builtin-type); }
-.emde-ts-string, .emde-cm-host .cm-line .emde-ts-string, .emde-cm-host .cm-line .emde-ts-string span { color: var(--ts-string); }
-.emde-ts-number, .emde-cm-host .cm-line .emde-ts-number, .emde-cm-host .cm-line .emde-ts-number span { color: var(--ts-number); }
-.emde-ts-comment, .emde-cm-host .cm-line .emde-ts-comment, .emde-cm-host .cm-line .emde-ts-comment span { color: var(--ts-comment); }
-.emde-ts-function, .emde-cm-host .cm-line .emde-ts-function, .emde-cm-host .cm-line .emde-ts-function span { color: var(--ts-function); }
-.emde-ts-preproc, .emde-cm-host .cm-line .emde-ts-preproc, .emde-cm-host .cm-line .emde-ts-preproc span { color: var(--ts-preproc); }
-.emde-ts-property, .emde-cm-host .cm-line .emde-ts-property, .emde-cm-host .cm-line .emde-ts-property span { color: var(--ts-property); }
-.emde-ts-variable, .emde-cm-host .cm-line .emde-ts-variable, .emde-cm-host .cm-line .emde-ts-variable span { color: var(--ts-variable); }
-.emde-ts-parameter, .emde-cm-host .cm-line .emde-ts-parameter, .emde-cm-host .cm-line .emde-ts-parameter span { color: var(--ts-parameter); }
-.emde-ts-global, .emde-cm-host .cm-line .emde-ts-global, .emde-cm-host .cm-line .emde-ts-global span { color: var(--ts-global); }
-.emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator span { color: var(--ts-operator); }
+/* Tree-sitter syntax classes (specificity (0,3,0)/(0,3,1) guarantees AST colors always beat CodeMirror Lezer spans regardless of nesting across code blocks, source files, Markdown source mode, and Context Window) */
+.emde-ts-keyword, .emde-cm-host .cm-line .emde-ts-keyword, .emde-cm-host .cm-line .emde-ts-keyword span, .emde-source-editor .cm-line .emde-ts-keyword, .emde-source-editor .cm-line .emde-ts-keyword span { color: var(--ts-keyword); font-weight: var(--emde-code-kw-weight, 500); }
+.emde-ts-type, .emde-cm-host .cm-line .emde-ts-type, .emde-cm-host .cm-line .emde-ts-type span, .emde-source-editor .cm-line .emde-ts-type, .emde-source-editor .cm-line .emde-ts-type span { color: var(--ts-type); }
+.emde-ts-builtin-type, .emde-cm-host .cm-line .emde-ts-builtin-type, .emde-cm-host .cm-line .emde-ts-builtin-type span, .emde-source-editor .cm-line .emde-ts-builtin-type, .emde-source-editor .cm-line .emde-ts-builtin-type span { color: var(--ts-builtin-type); }
+.emde-ts-string, .emde-cm-host .cm-line .emde-ts-string, .emde-cm-host .cm-line .emde-ts-string span, .emde-source-editor .cm-line .emde-ts-string, .emde-source-editor .cm-line .emde-ts-string span { color: var(--ts-string); }
+.emde-ts-number, .emde-cm-host .cm-line .emde-ts-number, .emde-cm-host .cm-line .emde-ts-number span, .emde-source-editor .cm-line .emde-ts-number, .emde-source-editor .cm-line .emde-ts-number span { color: var(--ts-number); }
+.emde-ts-comment, .emde-cm-host .cm-line .emde-ts-comment, .emde-cm-host .cm-line .emde-ts-comment span, .emde-source-editor .cm-line .emde-ts-comment, .emde-source-editor .cm-line .emde-ts-comment span { color: var(--ts-comment); }
+.emde-ts-function, .emde-cm-host .cm-line .emde-ts-function, .emde-cm-host .cm-line .emde-ts-function span, .emde-source-editor .cm-line .emde-ts-function, .emde-source-editor .cm-line .emde-ts-function span { color: var(--ts-function); }
+.emde-ts-preproc, .emde-cm-host .cm-line .emde-ts-preproc, .emde-cm-host .cm-line .emde-ts-preproc span, .emde-source-editor .cm-line .emde-ts-preproc, .emde-source-editor .cm-line .emde-ts-preproc span { color: var(--ts-preproc); }
+.emde-ts-property, .emde-cm-host .cm-line .emde-ts-property, .emde-cm-host .cm-line .emde-ts-property span, .emde-source-editor .cm-line .emde-ts-property, .emde-source-editor .cm-line .emde-ts-property span { color: var(--ts-property); }
+.emde-ts-variable, .emde-cm-host .cm-line .emde-ts-variable, .emde-cm-host .cm-line .emde-ts-variable span, .emde-source-editor .cm-line .emde-ts-variable, .emde-source-editor .cm-line .emde-ts-variable span { color: var(--ts-variable); }
+.emde-ts-parameter, .emde-cm-host .cm-line .emde-ts-parameter, .emde-cm-host .cm-line .emde-ts-parameter span, .emde-source-editor .cm-line .emde-ts-parameter, .emde-source-editor .cm-line .emde-ts-parameter span { color: var(--ts-parameter); }
+.emde-ts-global, .emde-cm-host .cm-line .emde-ts-global, .emde-cm-host .cm-line .emde-ts-global span, .emde-source-editor .cm-line .emde-ts-global, .emde-source-editor .cm-line .emde-ts-global span { color: var(--ts-global); }
+.emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator span, .emde-source-editor .cm-line .emde-ts-operator, .emde-source-editor .cm-line .emde-ts-operator span { color: var(--ts-operator); }
 
 /* Rainbow Brackets (`()`, `{}`, `[]`) & Active Pair Emphasis — beats `.emde-ts-operator` cleanly */
 .emde-rb-0, .emde-cm-host .cm-line .emde-rb-0, .emde-cm-host .cm-line .emde-rb-0 span { color: var(--emde-rb-0) !important; }

@@ -13,6 +13,7 @@ toolchain: Keil MDK (.uvprojx) / IAR (.ewp)
 1. [01 · 核心控制架构与 20 kHz FOC 电流环](./docs/01-foc-architecture.md) — **推荐首先体验**：YAML 元数据、LaTeX 公式、同步/漂移源码锚点、宏展开、条件编译灰化、位视窗、Mermaid 状态机、交互式 HTML Live 波形与一键抽离。
 2. [02 · CAN 通信协议、结构体内存布局与多语言工具链](./docs/02-can-protocol-and-memory.md) — GFM 表格、32b/64b/Pack(1) 结构体字节图、已抽离侧车交互图、跨文件多级符号跳转与 Python/Rust/Bash/JSON 多语言代码块。
 3. [03 · 上板调试记录与校对体检样本](./docs/03-bringup-and-proofread.md) — 矢量拓扑图 Lightbox 缩放、交互式核查清单、多浮窗固定拖动比对寄存器、校对模式失效链接与漂移体检。
+4. [04 · 嵌入式多语言高亮与暗黑体验实验室](./docs/04-embedded-languages-and-sandbox.md) — 汇编（ARM/RISC-V）、链接脚本（LD/SCT）、CMake/Makefile、设备树（DTS）、Kconfig、Verilog、YAML/TOML/INI/Diff/TS/CSS 高亮折叠，以及暗黑模式白底 HTML/SVG 自动适配与全屏拖拽 Lightbox。
 
 ## EMDE 全功能快速体验指南
 

@@ -45,6 +45,7 @@ export class FrontmatterNodeView implements NodeView {
     this.dom.setAttribute("data-emde-frontmatter", "true");
     isolateAtomNodeView(this.dom, () => this.expanded);
     this.dom.addEventListener("emde-open-edit", () => {
+      if (!this.view.editable) return;
       if (!this.expanded) {
         this.dom.classList.remove("emde-chip-selected", "emde-chip-copied");
         clearChipSelection(this.view);
@@ -82,6 +83,7 @@ export class FrontmatterNodeView implements NodeView {
       const strip = document.createElement("div");
       strip.className = "emde-fm-chips";
       const openYamlEdit = (e: MouseEvent) => {
+        if (!this.view.editable) return;
         e.preventDefault();
         e.stopPropagation();
         clearChipSelection(this.view);
@@ -256,7 +258,7 @@ let latestAnchorResults: AnchorCheckResult[] = [];
 export function broadcastAnchorChecksToComments(results: AnchorCheckResult[]): void {
   latestAnchorResults = results;
   for (const v of activeCommentViews) {
-    v.applyAnchorResults(results);
+    if (v.isEditable) v.applyAnchorResults(results);
   }
 }
 
@@ -301,9 +303,13 @@ export class HtmlCommentNodeView implements NodeView {
     });
     activeCommentViews.add(this);
     this.render();
-    if (latestAnchorResults.length > 0) {
+    if (this.view.editable && latestAnchorResults.length > 0) {
       this.applyAnchorResults(latestAnchorResults);
     }
+  }
+
+  get isEditable(): boolean {
+    return this.view.editable;
   }
 
   selectNode(): void {

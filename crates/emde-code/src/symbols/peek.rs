@@ -1,3 +1,4 @@
+use super::asm_ld::{eval_asm_constant_info, eval_linker_symbol_info, is_asm_path, is_linker_path};
 use super::ast_scope::is_builtin_c_type;
 use super::{extract_declarator_ident, node_text, SymbolLocation, SymbolPeekInfo};
 use crate::cache::{scan_project_files, CachedFile};
@@ -129,7 +130,9 @@ pub(super) fn is_section_banner_comment(s: &str) -> bool {
 
 pub(super) fn clean_comment_line(raw: &str) -> Option<String> {
     let mut s = raw.trim();
-    for prefix in ["///<", "//!<", "///", "//!", "//", "/**<", "/*!<", "/**", "/*!", "/*"] {
+    for prefix in [
+        "///<", "//!<", "///", "//!", "//", "/**<", "/*!<", "/**", "/*!", "/*", ";;", ";", "@",
+    ] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest.trim();
             break;
@@ -163,6 +166,15 @@ pub(super) fn clean_comment_line(raw: &str) -> Option<String> {
 
 /// Extract a concise single-line doc/unit comment directly on or immediately above `decl_line_1based`.
 pub(super) fn extract_decl_doc_comment(source: &str, decl_line_1based: usize) -> Option<String> {
+    extract_decl_doc_comment_with_style(source, decl_line_1based, false, false)
+}
+
+fn extract_decl_doc_comment_with_style(
+    source: &str,
+    decl_line_1based: usize,
+    allow_semicolon_comment: bool,
+    allow_at_comment: bool,
+) -> Option<String> {
     if decl_line_1based == 0 {
         return None;
     }
@@ -177,7 +189,7 @@ pub(super) fn extract_decl_doc_comment(source: &str, decl_line_1based: usize) ->
     let bytes = cur_line.as_bytes();
     let mut in_str: Option<u8> = None;
     let mut i = 0;
-    while i + 1 < bytes.len() {
+    while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_str {
             if b == b'\\' {
@@ -195,7 +207,13 @@ pub(super) fn extract_decl_doc_comment(source: &str, decl_line_1based: usize) ->
             i += 1;
             continue;
         }
-        if b == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+        if b == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+            if let Some(doc) = clean_comment_line(&cur_line[i..]) {
+                return Some(doc);
+            }
+            break;
+        }
+        if (allow_semicolon_comment && b == b';') || (allow_at_comment && b == b'@') {
             if let Some(doc) = clean_comment_line(&cur_line[i..]) {
                 return Some(doc);
             }
@@ -222,10 +240,20 @@ pub(super) fn extract_decl_doc_comment(source: &str, decl_line_1based: usize) ->
     if is_macro_cluster_head && !is_explicit_doc_comment {
         return None;
     }
-    if prev.starts_with("//") {
-        // Walk up contiguous `//` lines to grab the first meaningful line (often `@brief` or summary)
+    if prev.starts_with("//")
+        || (allow_semicolon_comment && prev.starts_with(';'))
+        || (allow_at_comment && prev.starts_with('@'))
+    {
+        // Walk up contiguous single-line comments to grab the first meaningful line (often `@brief` or summary)
+        let line_prefix = if prev.starts_with("//") {
+            "//"
+        } else if prev.starts_with(';') {
+            ";"
+        } else {
+            "@"
+        };
         let mut start = idx - 1;
-        while start > 0 && lines[start - 1].trim().starts_with("//") && (idx - start) < 6 {
+        while start > 0 && lines[start - 1].trim().starts_with(line_prefix) && (idx - start) < 6 {
             start -= 1;
         }
         for line in &lines[start..idx] {
@@ -839,10 +867,27 @@ pub fn build_symbol_peek_info(
         None => (None, None),
     };
 
+    let def_is_asm = definition.is_some_and(|d| {
+        is_asm_path(Path::new(&d.rel_path))
+            || d.language.as_deref().is_some_and(super::is_asm_lang)
+            || d.kind == "label"
+    });
+    let def_is_ld = definition.is_some_and(|d| {
+        is_linker_path(Path::new(&d.rel_path))
+            || d.language.as_deref().is_some_and(super::is_linker_lang)
+    });
+    let def_is_sct = definition.is_some_and(|d| {
+        Path::new(&d.rel_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sct"))
+    });
     let def_doc_comment = def_text_owned
         .as_deref()
         .zip(def_rel_line)
-        .and_then(|(txt, ln)| extract_decl_doc_comment(txt, ln));
+        .and_then(|(txt, ln)| {
+            extract_decl_doc_comment_with_style(txt, ln, def_is_asm || def_is_sct, def_is_asm)
+        });
     let def_file_short = definition.and_then(|d| short_filename(&d.rel_path));
 
     // 1. Macro or C enum constant
@@ -1108,7 +1153,87 @@ pub fn build_symbol_peek_info(
         }
     }
 
-    // 3. Tree-sitter AST fallback (for free unanchored snippets or when clangd is unavailable)
+    // 3. Dedicated Assembly & Linker Script Peek (exact file badge, cleaned signature, numeric radices)
+    if let Some(def) = definition {
+        if def_is_asm || def_is_ld || def.kind == "region" {
+            let clean_sig = |raw: &str| -> String {
+                let mut s = raw.trim();
+                if let Some(idx) = s.find("/*") {
+                    s = &s[..idx];
+                }
+                if let Some(idx) = s.find("//") {
+                    s = &s[..idx];
+                }
+                if def_is_asm {
+                    if let Some(idx) = s.find(';') {
+                        s = &s[..idx];
+                    }
+                    if let Some(idx) = s.find('@') {
+                        s = &s[..idx];
+                    }
+                }
+                collapse_spaces(s.trim().trim_end_matches(';').trim())
+            };
+            let sig = clean_sig(&def.signature);
+            let eval_info = if def_is_ld || def.kind == "region" {
+                def_text_owned
+                    .as_deref()
+                    .and_then(|txt| eval_linker_symbol_info(txt, &def.name))
+            } else if def.kind == "macro" {
+                def_text_owned
+                    .as_deref()
+                    .and_then(|txt| eval_asm_constant_info(txt, &def.name))
+            } else {
+                None
+            };
+
+            let (kind, default_meta, default_tone) = if def.kind == "region" {
+                ("struct".to_string(), Some("MEMORY".to_string()), Some("accent".to_string()))
+            } else if def.kind == "label" {
+                ("fn".to_string(), Some("local".to_string()), Some("muted".to_string()))
+            } else if def.kind == "function" {
+                ("fn".to_string(), Some("asm".to_string()), Some("muted".to_string()))
+            } else if def.kind == "macro" {
+                (
+                    "macro".to_string(),
+                    Some(if def_is_ld { "linker" } else { "asm" }.to_string()),
+                    Some("muted".to_string()),
+                )
+            } else {
+                (
+                    "global".to_string(),
+                    Some(if def_is_ld { "linker" } else { "asm" }.to_string()),
+                    Some("muted".to_string()),
+                )
+            };
+
+            let meta_right = eval_info
+                .as_ref()
+                .and_then(|e| e.meta_right.clone())
+                .or(default_meta);
+            let meta_tone = if def.kind == "region" {
+                Some("accent".to_string())
+            } else {
+                meta_right.as_ref().and(default_tone)
+            };
+
+            return Some(SymbolPeekInfo {
+                kind,
+                signature: if sig.is_empty() { def.name.clone() } else { sig },
+                scope_label: def_file_short.or_else(|| {
+                    Some(if def_is_ld || def.kind == "region" { "linker" } else { "asm" }.to_string())
+                }),
+                meta_right,
+                meta_tone,
+                sub_type: None,
+                doc_comment: def_doc_comment,
+                numeric_value: eval_info.as_ref().and_then(|e| e.numeric_value),
+                numeric_raw: eval_info.and_then(|e| e.numeric_raw),
+            });
+        }
+    }
+
+    // 4. Tree-sitter AST fallback (for free unanchored snippets or when clangd is unavailable)
     let def = definition?;
     match def.kind.as_str() {
         "struct" | "union" => {

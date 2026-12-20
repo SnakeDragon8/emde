@@ -284,6 +284,8 @@
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  contain: layout paint;
+  isolation: isolate;
   animation: emdeSidebarInRight var(--emde-motion-duration) var(--emde-motion-ease);
 }
 

@@ -5,6 +5,7 @@ import {
   tokenizeCodeLine,
   type CodeScopeHints,
 } from "@/utils/syntaxHighlight";
+import { isAsmPath, isLinkerPath } from "@/utils/asmLdShared";
 import { canShowPeek, onDismissPeek } from "@/utils/overlayBus";
 import {
   populateFormattedValue,
@@ -120,6 +121,12 @@ export let peekGeneration = 0;
 export function clearCtrlPeekCache(): void {
   ++peekGeneration;
   hideCtrlHoverPeek();
+  peekCache.clear();
+}
+
+/** Invalidates cached peek entries without dismissing an active hover card (safe during edits). */
+export function invalidateCtrlPeekCache(): void {
+  ++peekGeneration;
   peekCache.clear();
 }
 
@@ -284,10 +291,12 @@ function normalizeDotKind(kind: string): string {
       return "field";
     case "struct":
     case "union":
+    case "region":
       return "struct";
     case "fn":
     case "function":
     case "declaration":
+    case "label":
       return "fn";
     case "macro":
       return "macro";
@@ -355,7 +364,8 @@ function renderPeekCodeInto(
   host: HTMLElement,
   text: string,
   highlightPointers: boolean,
-  scope?: CodeScopeHints
+  scope?: CodeScopeHints,
+  lang = "c"
 ): void {
   host.textContent = "";
   const lines = text.split("\n");
@@ -364,7 +374,7 @@ function renderPeekCodeInto(
     if (lineIdx > 0) {
       host.appendChild(document.createTextNode("\n"));
     }
-    const tokens = tokenizeCodeLine(line, "c", scope);
+    const tokens = tokenizeCodeLine(line, lang, scope);
     for (const tok of tokens) {
       if (tok.kind === "operator" && tok.text === "=") {
         seenAssign = true;
@@ -521,7 +531,21 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
         const globalId = lhs.match(/([A-Za-z_]\w*)$/)?.[1];
         if (globalId) peekScope = { globals: new Set([globalId]) };
       }
-      renderPeekCodeInto(sigEl, formattedSig, dotKind !== "macro" && dotKind !== "enum", peekScope);
+      const peekLang =
+        info.metaRight === "asm" || (scopeText && isAsmPath(scopeText))
+          ? "asm"
+          : info.metaRight === "linker" ||
+            info.metaRight?.startsWith("MEMORY") ||
+            (scopeText && isLinkerPath(scopeText))
+          ? "ld"
+          : "c";
+      renderPeekCodeInto(
+        sigEl,
+        formattedSig,
+        peekLang === "c" && dotKind !== "macro" && dotKind !== "enum",
+        peekLang === "c" ? peekScope : undefined,
+        peekLang
+      );
     }
     if (docText && placeDocInline) {
       const inlineDoc = document.createElement("span");

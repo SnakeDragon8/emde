@@ -301,7 +301,7 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       group: "工程",
       keywords: "compile commands keil iar clangd bianyi",
       run: () => {
-        void bridge.ensureCodeProject().then((info) => {
+        void bridge.ensureCodeProject(true).then((info) => {
           d.onSetCompileInfo(info);
           d.pushLog("code", `编译库已刷新: ${info.sourceKind} (${info.fileCount} files)`);
           d.pushToast(

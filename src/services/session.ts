@@ -41,8 +41,12 @@ export function writeSessions(sessions: Session[]) {
   }
 }
 
-export async function restoreTabs(nodes: TreeNode[], session: Session | undefined,
-  read: (path: string) => Promise<string>) {
+export async function restoreTabs(
+  nodes: TreeNode[],
+  session: Session | undefined,
+  read: (path: string) => Promise<string>,
+  preloaded?: Record<string, string>
+) {
   const files = new Set<string>();
   function visit(list: TreeNode[]) {
     for (const node of list) {
@@ -51,27 +55,44 @@ export async function restoreTabs(nodes: TreeNode[], session: Session | undefine
     }
   }
   visit(nodes);
-  const tabs: OpenTab[] = [];
-  async function open(path: string) {
-    if (!files.has(path)) return;
+
+  const loadOne = async (path: string): Promise<OpenTab | null> => {
+    if (!files.has(path)) return null;
     try {
-      const content = await read(path);
-      tabs.push({ id: path, relPath: path, name: path.split("/").pop() || path,
-        content, savedContent: content, dirty: false });
+      const content =
+        preloaded && Object.prototype.hasOwnProperty.call(preloaded, path)
+          ? preloaded[path]
+          : await read(path);
+      return {
+        id: path,
+        relPath: path,
+        name: path.split("/").pop() || path,
+        content,
+        savedContent: content,
+        dirty: false,
+      };
     } catch {
       // A file may disappear between listing and reading.
+      return null;
     }
-  }
-  for (const tab of session?.tabs ?? []) await open(tab.path);
+  };
+
+  const requested = (session?.tabs ?? []).filter((tab) => files.has(tab.path));
+  const loaded = await Promise.all(requested.map((tab) => loadOne(tab.path)));
+  const tabs: OpenTab[] = loaded.filter((t): t is OpenTab => t !== null);
+
   if (!tabs.length && session?.tabs.length !== 0) {
-    const markdown = [...files].filter(path => markdownPath.test(path));
-    const demo = markdown.findIndex(path => /(^|\/)uart_design\.md$/.test(path));
+    const markdown = [...files].filter((path) => markdownPath.test(path));
+    const demo = markdown.findIndex((path) => /(^|\/)uart_design\.md$/.test(path));
     if (demo > 0) markdown.unshift(...markdown.splice(demo, 1));
     for (const path of markdown) {
-      await open(path);
-      if (tabs.length) break;
+      const tab = await loadOne(path);
+      if (tab) {
+        tabs.push(tab);
+        break;
+      }
     }
   }
-  const active = tabs.find(tab => tab.id === session?.active)?.id ?? tabs[0]?.id ?? null;
+  const active = tabs.find((tab) => tab.id === session?.active)?.id ?? tabs[0]?.id ?? null;
   return { tabs, active };
 }

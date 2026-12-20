@@ -8,12 +8,22 @@ import { markNodeChipCopied } from "@/editor/chipSelectionPlugin";
 import {
   ICON_COPY_13,
   ICON_RESTORE_12,
+  ICON_SUN_13,
+  ICON_MOON_13,
   copyWithInlineFeedback,
   flashCopyFeedback,
 } from "@/utils/icons";
 import { buildChipContextMenu } from "@/utils/contextMenuBuilder";
 import { dismissAllPassivePopovers } from "@/utils/overlayBus";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
+import {
+  getMediaDarkOverride,
+  makeMediaAdaptKey,
+  resolveImageDarkMode,
+  setMediaDarkOverride,
+  subscribeMediaDarkAdapt,
+  type SandboxDarkMode,
+} from "@/utils/darkMediaAdapt";
 
 export interface DiagramEmbedContext {
   getCurrentDocPath: () => string | null;
@@ -41,8 +51,12 @@ export class DiagramEmbedNodeView implements NodeView {
   private bodyEl: HTMLElement;
   private escBtn: HTMLButtonElement;
   private restoreBtn: HTMLButtonElement;
+  private darkAdaptBtn: HTMLButtonElement;
   private htmlSource: string | null = null;
-  private inViewport = true;
+  private lastDarkAdapt: SandboxDarkMode = "native";
+  private lastAutoDarkCandidate = false;
+  private unsubDarkAdapt: (() => void) | null = null;
+  private inViewport = typeof IntersectionObserver === "undefined";
   private activated = false;
   private observer: IntersectionObserver | null = null;
   private activeNonce: string | null = null;
@@ -107,7 +121,20 @@ export class DiagramEmbedNodeView implements NodeView {
         this.ctx.onRestoreInline(pos, this.htmlSource);
       }
     });
+    this.restoreBtn.style.display = this.view.editable ? "" : "none";
     actions.appendChild(this.restoreBtn);
+
+    this.darkAdaptBtn = document.createElement("button");
+    this.darkAdaptBtn.type = "button";
+    this.darkAdaptBtn.className = "emde-tb-icon-btn";
+    this.darkAdaptBtn.setAttribute("data-testid", "diagram-dark-adapt-btn");
+    this.darkAdaptBtn.style.display = "none";
+    this.darkAdaptBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.toggleDarkAdapt();
+    });
+    actions.appendChild(this.darkAdaptBtn);
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -164,16 +191,30 @@ export class DiagramEmbedNodeView implements NodeView {
           }
         },
         extras: [
-          {
-            id: "diagram-restore",
-            label: "还原",
-            run: () => {
-              const pos = this.getPos();
-              if (pos !== undefined && this.htmlSource !== null) {
-                this.ctx.onRestoreInline(pos, this.htmlSource);
-              }
-            },
-          },
+          ...(this.ctx.getTheme() === "dark" &&
+          (this.lastAutoDarkCandidate || getMediaDarkOverride(this.adaptKey()) !== undefined)
+            ? [
+                {
+                  id: "diagram-dark-adapt",
+                  label: this.lastDarkAdapt === "invert" ? "显示原色" : "暗色适配",
+                  run: () => this.toggleDarkAdapt(),
+                },
+              ]
+            : []),
+          ...(this.view.editable
+            ? [
+                {
+                  id: "diagram-restore",
+                  label: "还原",
+                  run: () => {
+                    const pos = this.getPos();
+                    if (pos !== undefined && this.htmlSource !== null) {
+                      this.ctx.onRestoreInline(pos, this.htmlSource);
+                    }
+                  },
+                },
+              ]
+            : []),
         ],
       });
       this.ctx.onOpenContextMenu(e.clientX, e.clientY, items);
@@ -195,25 +236,63 @@ export class DiagramEmbedNodeView implements NodeView {
     });
 
     if (typeof IntersectionObserver !== "undefined") {
-      requestAnimationFrame(() => {
-        if (!this.dom.isConnected) return;
-        const scrollRoot = this.dom.closest(".emde-document-scroll");
+      const attach = () => {
+        if (!this.dom.isConnected || this.observer) return;
+        const scrollRoot = this.dom.closest(".emde-document-scroll, .emde-ctx-md-rendered") as HTMLElement | null;
+        const margin = this.view.editable ? "900px 0px 900px 0px" : "320px 0px 320px 0px";
         this.observer = new IntersectionObserver(
           (entries) => {
+            if (scrollRoot && scrollRoot.clientHeight === 0) return;
             const visible = entries[0]?.isIntersecting ?? true;
             if (visible !== this.inViewport) {
               this.inViewport = visible;
               this.render();
             }
           },
-          { root: scrollRoot, rootMargin: "1600px 0px 1600px 0px" }
+          { root: scrollRoot, rootMargin: margin }
         );
         this.observer.observe(this.dom);
+      };
+      queueMicrotask(() => {
+        if (this.dom.isConnected) attach();
+        else requestAnimationFrame(attach);
       });
     }
 
     activeDiagramViews.add(this);
+    this.unsubDarkAdapt = subscribeMediaDarkAdapt((key) => {
+      if (key === this.adaptKey()) this.render();
+    });
     void this.loadAndRender();
+  }
+
+  private adaptKey(): string {
+    return makeMediaAdaptKey(
+      this.ctx.getCurrentDocPath(),
+      `diagram:${String(this.node.attrs.emdeFile || this.node.attrs.src || "")}`
+    );
+  }
+
+  private toggleDarkAdapt() {
+    const next = this.lastDarkAdapt === "invert" ? "original" : "invert";
+    setMediaDarkOverride(this.adaptKey(), next);
+  }
+
+  private refreshDarkAdaptBtn() {
+    const override = getMediaDarkOverride(this.adaptKey());
+    const show =
+      this.ctx.getTheme() === "dark" &&
+      Boolean(this.htmlSource) &&
+      (this.lastAutoDarkCandidate || override !== undefined);
+    if (!show) {
+      this.darkAdaptBtn.style.display = "none";
+      return;
+    }
+    const isInverted = this.lastDarkAdapt === "invert";
+    this.darkAdaptBtn.style.display = "inline-flex";
+    this.darkAdaptBtn.innerHTML = isInverted ? ICON_SUN_13 : ICON_MOON_13;
+    this.darkAdaptBtn.title = isInverted ? "显示原色" : "暗色适配";
+    this.darkAdaptBtn.setAttribute("aria-label", isInverted ? "显示原色" : "暗色适配");
   }
 
   private async loadAndRender() {
@@ -252,20 +331,34 @@ export class DiagramEmbedNodeView implements NodeView {
     this.bodyEl.innerHTML = "";
 
     if (!this.inViewport || !this.htmlSource) {
+      this.lastDarkAdapt = "native";
+      this.lastAutoDarkCandidate = false;
+      this.refreshDarkAdaptBtn();
       const fallback = document.createElement("div");
       fallback.className = "emde-diagram-fallback";
       const img = document.createElement("img");
-      img.src = bridge.resolveAssetUrl(
-        this.ctx.getCurrentDocPath(),
-        String(this.node.attrs.src || "")
-      );
+      const rawSrc = String(this.node.attrs.src || "");
+      const resolvedSrc = bridge.resolveAssetUrl(this.ctx.getCurrentDocPath(), rawSrc);
+      img.src = resolvedSrc;
       img.alt = String(this.node.attrs.alt || "");
+      img.setAttribute(
+        "data-dark-adapt",
+        resolveImageDarkMode(rawSrc, resolvedSrc, getMediaDarkOverride(this.adaptKey()))
+      );
       fallback.appendChild(img);
       this.bodyEl.appendChild(fallback);
       return;
     }
 
-    const built = buildSandboxedSrcdoc(this.htmlSource, "html", this.ctx.getTheme());
+    const built = buildSandboxedSrcdoc(
+      this.htmlSource,
+      "html",
+      this.ctx.getTheme(),
+      getMediaDarkOverride(this.adaptKey())
+    );
+    this.lastDarkAdapt = built.darkAdapt;
+    this.lastAutoDarkCandidate = built.autoDarkCandidate;
+    this.refreshDarkAdaptBtn();
     this.activeNonce = built.nonce;
 
     const wrap = document.createElement("div");
@@ -275,6 +368,7 @@ export class DiagramEmbedNodeView implements NodeView {
     const iframe = document.createElement("iframe");
     iframe.className = "emde-sandbox-iframe";
     iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("data-dark-adapt", built.darkAdapt);
     iframe.srcdoc = built.srcdoc;
     iframe.style.height = `${this.lastSandboxHeight}px`;
 
@@ -357,6 +451,8 @@ export class DiagramEmbedNodeView implements NodeView {
 
   destroy() {
     activeDiagramViews.delete(this);
+    this.unsubDarkAdapt?.();
+    this.unsubDarkAdapt = null;
     this.cleanupListeners();
     this.observer?.disconnect();
   }

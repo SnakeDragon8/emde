@@ -100,6 +100,7 @@ struct ValidationScope {
     depth: usize,
     files: HashMap<PathBuf, Arc<CachedFile>>,
     scans: HashMap<(PathBuf, usize), Arc<ScannedProjectFiles>>,
+    header_scans: HashMap<(PathBuf, usize, usize), Arc<Vec<Arc<CachedFile>>>>,
 }
 
 thread_local! {
@@ -107,6 +108,7 @@ thread_local! {
         depth: 0,
         files: HashMap::new(),
         scans: HashMap::new(),
+        header_scans: HashMap::new(),
     });
 }
 
@@ -122,6 +124,7 @@ pub fn with_validation_scope<T>(f: impl FnOnce() -> T) -> T {
                 if scope.depth == 0 {
                     scope.files.clear();
                     scope.scans.clear();
+                    scope.header_scans.clear();
                 }
             });
         }
@@ -187,10 +190,12 @@ fn build_cached_file(
     content: String,
     content_hash: u64,
 ) -> Arc<CachedFile> {
-    let has_define = content.contains("#define");
-    let has_enum = content.contains("enum");
-    let has_struct_or_union = content.contains("struct") || content.contains("union");
-    let has_typedef = content.contains("typedef");
+    let is_ld = crate::symbols::is_linker_path(&path);
+    let is_asm_or_ld = is_ld || crate::symbols::is_asm_path(&path);
+    let has_define = !is_ld && content.contains("#define");
+    let has_enum = !is_asm_or_ld && content.contains("enum");
+    let has_struct_or_union = !is_asm_or_ld && (content.contains("struct") || content.contains("union"));
+    let has_typedef = !is_asm_or_ld && content.contains("typedef");
     let path_hash = fnv1a_64(path.to_string_lossy().as_bytes());
     Arc::new(CachedFile {
         path,
@@ -391,9 +396,19 @@ fn discover_entries_rec(
                 || ext.eq_ignore_ascii_case("cpp")
                 || ext.eq_ignore_ascii_case("cc")
                 || ext.eq_ignore_ascii_case("cxx");
-            let is_source = *src_count < max_files && (is_c_family || ext.eq_ignore_ascii_case("rs"));
+            let is_asm = ext.eq_ignore_ascii_case("s")
+                || ext.eq_ignore_ascii_case("asm")
+                || ext.eq_ignore_ascii_case("a51");
+            let is_linker = ext.eq_ignore_ascii_case("ld")
+                || ext.eq_ignore_ascii_case("lds")
+                || ext.eq_ignore_ascii_case("icf")
+                || ext.eq_ignore_ascii_case("sct");
+            let is_source = *src_count < max_files
+                && (is_c_family || ext.eq_ignore_ascii_case("rs") || is_asm || is_linker);
             let is_ref = *ref_count < max_files
                 && (is_c_family
+                    || is_asm
+                    || is_linker
                     || ext.eq_ignore_ascii_case("inl")
                     || ext.eq_ignore_ascii_case("inc"));
             if !is_source && !is_ref {
@@ -516,15 +531,21 @@ pub(crate) fn scan_project_files(root: &Path, max_files: usize) -> Arc<ScannedPr
     let files_fingerprint = compute_files_fingerprint(&files);
     let mut impl_first = files.clone();
     impl_first.sort_by(|a, b| {
-        let a_hdr = matches!(
-            a.path.extension().and_then(|e| e.to_str()),
-            Some("h" | "hpp" | "hh")
-        );
-        let b_hdr = matches!(
-            b.path.extension().and_then(|e| e.to_str()),
-            Some("h" | "hpp" | "hh")
-        );
-        a_hdr.cmp(&b_hdr).then_with(|| a.path.cmp(&b.path))
+        let tier = |p: &Path| -> u8 {
+            match p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("h" | "hpp" | "hh" | "hxx") => 2,
+                Some("s" | "asm" | "a51" | "ld" | "lds" | "icf" | "sct") => 1,
+                _ => 0,
+            }
+        };
+        tier(&a.path)
+            .cmp(&tier(&b.path))
+            .then_with(|| a.path.cmp(&b.path))
     });
 
     let scanned = Arc::new(ScannedProjectFiles {
@@ -553,6 +574,147 @@ pub(crate) fn cached_source_files(root: &Path, max_files: usize) -> Vec<PathBuf>
         .iter()
         .map(|f| f.path.clone())
         .collect()
+}
+
+/// Breadth-first scan of header files in an include/sysinc directory using `DirEntry::metadata()`
+/// (zero extra per-file stat syscalls on Windows) + batch `FILE_CACHE` lookup + `ValidationScope` reuse.
+pub(crate) fn scan_header_files_in_dir(
+    dir: &Path,
+    max_depth: usize,
+    max_files: usize,
+) -> Arc<Vec<Arc<CachedFile>>> {
+    let key = (dir.to_path_buf(), max_depth, max_files);
+    let scoped = VALIDATION_SCOPE.with(|cell| {
+        let scope = cell.borrow();
+        if scope.depth > 0 {
+            scope.header_scans.get(&key).cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(hit) = scoped {
+        return hit;
+    }
+
+    let mut discovered: Vec<(PathBuf, FileStamp)> = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0usize));
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if discovered.len() >= max_files {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut files: Vec<(PathBuf, FileStamp)> = Vec::new();
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_file() {
+                let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if ext.eq_ignore_ascii_case("h")
+                    || ext.eq_ignore_ascii_case("hpp")
+                    || ext.eq_ignore_ascii_case("hh")
+                    || ext.eq_ignore_ascii_case("hxx")
+                {
+                    if let Ok(meta) = entry.metadata() {
+                        files.push((p, stamp_from_metadata(&meta)));
+                    }
+                }
+            } else if ft.is_dir() && depth < max_depth {
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with('.') {
+                    subdirs.push(p);
+                }
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for item in files {
+            if discovered.len() >= max_files {
+                break;
+            }
+            discovered.push(item);
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            queue.push_back((sub, depth + 1));
+        }
+    }
+
+    let now = now_nanos();
+    let existing_batch: Vec<Option<Arc<CachedFile>>> = match file_cache().read() {
+        Ok(guard) => discovered.iter().map(|(p, _)| guard.get(p).cloned()).collect(),
+        Err(_) => vec![None; discovered.len()],
+    };
+
+    let mut out = Vec::with_capacity(discovered.len());
+    let mut newly_loaded: Vec<(PathBuf, Arc<CachedFile>)> = Vec::new();
+    for ((path, stamp), existing) in discovered.into_iter().zip(existing_batch.into_iter()) {
+        let cf = if let Some(ref cached) = existing {
+            if cached.stamp == stamp && is_mtime_trustworthy(now, stamp.modified_nanos) {
+                Arc::clone(cached)
+            } else {
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let content_hash = fnv1a_64(content.as_bytes());
+                if cached.content_hash == content_hash && cached.content.len() == content.len() {
+                    if cached.stamp != stamp && is_mtime_trustworthy(now, stamp.modified_nanos) {
+                        let refreshed = clone_with_new_stamp(cached, stamp);
+                        newly_loaded.push((path.clone(), Arc::clone(&refreshed)));
+                        refreshed
+                    } else {
+                        Arc::clone(cached)
+                    }
+                } else {
+                    let fresh = build_cached_file(path.clone(), stamp, content, content_hash);
+                    newly_loaded.push((path.clone(), Arc::clone(&fresh)));
+                    fresh
+                }
+            }
+        } else {
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let content_hash = fnv1a_64(content.as_bytes());
+            let fresh = build_cached_file(path.clone(), stamp, content, content_hash);
+            newly_loaded.push((path.clone(), Arc::clone(&fresh)));
+            fresh
+        };
+        out.push(cf);
+    }
+
+    if !newly_loaded.is_empty() {
+        if let Ok(mut guard) = file_cache().write() {
+            if guard.len() + newly_loaded.len() > MAX_FILE_CACHE_ENTRIES {
+                guard.clear();
+            }
+            for (p, cf) in newly_loaded {
+                guard.insert(p, cf);
+            }
+        }
+    }
+
+    let result = Arc::new(out);
+    VALIDATION_SCOPE.with(|cell| {
+        let mut scope = cell.borrow_mut();
+        if scope.depth > 0 {
+            for cf in result.iter() {
+                scope.files.insert(cf.path.clone(), Arc::clone(cf));
+            }
+            scope.header_scans.insert(key, Arc::clone(&result));
+        }
+    });
+    result
 }
 
 pub(crate) fn hash_cli_defines(cli_defines: &[(String, String)]) -> u64 {

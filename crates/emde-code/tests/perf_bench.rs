@@ -1,5 +1,5 @@
 use emde_code::fold::get_code_folds;
-use emde_code::highlight::highlight_code;
+use emde_code::highlight::{analyze_code_syntax, highlight_code};
 use emde_code::layout::{compute_struct_layouts, AbiSpec};
 use emde_code::macros::{
     collect_project_defines, evaluate_enum_constant, evaluate_macro, find_inactive_regions,
@@ -151,6 +151,18 @@ fn emde_code_hot_path_benchmark_and_correctness() {
     let fold_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(fold_count >= 2);
 
+    // 2b. analyze_code_syntax (combined single-parse spans + folds) x 100
+    let expected_spans = highlight_code("c", &sample_code);
+    let expected_folds = get_code_folds("c", &sample_code);
+    let t0 = Instant::now();
+    let mut combined = analyze_code_syntax("c", &sample_code);
+    for _ in 1..100 {
+        combined = analyze_code_syntax("c", &sample_code);
+    }
+    let combined_syntax_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(combined.spans, expected_spans);
+    assert_eq!(combined.folds, expected_folds);
+
     // 3. collect_project_defines x 20 (120 files)
     let t0 = Instant::now();
     let mut defines = collect_project_defines(root, Some(&proj), &cli_defines, Some(&sample_code));
@@ -257,9 +269,10 @@ fn emde_code_hot_path_benchmark_and_correctness() {
     assert!(ref_len >= 3);
 
     println!(
-        "BENCH_EMDE_CODE highlight_100={:.2}ms fold_100={:.2}ms defines_cold={:.2}ms defines_warm_20={:.2}ms enum_20={:.2}ms inactive_50={:.2}ms layout_50={:.2}ms lookup_20={:.2}ms list_syms_10={:.2}ms refs_10={:.2}ms",
+        "BENCH_EMDE_CODE highlight_100={:.2}ms fold_100={:.2}ms combined_syntax_100={:.2}ms defines_cold={:.2}ms defines_warm_20={:.2}ms enum_20={:.2}ms inactive_50={:.2}ms layout_50={:.2}ms lookup_20={:.2}ms list_syms_10={:.2}ms refs_10={:.2}ms",
         highlight_ms,
         fold_ms,
+        combined_syntax_ms,
         defines_cold_ms,
         defines_warm_ms,
         enum_ms,

@@ -35,6 +35,15 @@ fn is_foldable_kind(kind: &str) -> bool {
     )
 }
 
+/// Extract multi-line foldable ranges from an already-parsed Tree-sitter AST root.
+pub fn extract_folds_from_tree(root: Node) -> Vec<FoldRange> {
+    let mut folds = Vec::new();
+    walk_folds(root, &mut folds);
+    folds.sort_by_key(|f| (f.start_line, f.end_line));
+    folds.dedup_by_key(|f| f.start_line);
+    folds
+}
+
 /// Extract multi-line foldable ranges using Tree-sitter AST.
 pub fn get_code_folds(language: &str, code: &str) -> Vec<FoldRange> {
     if !code.contains('\n') {
@@ -46,12 +55,7 @@ pub fn get_code_folds(language: &str, code: &str) -> Vec<FoldRange> {
     let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
         return Vec::new();
     };
-
-    let mut folds = Vec::new();
-    walk_folds(tree.root_node(), &mut folds);
-    folds.sort_by_key(|f| (f.start_line, f.end_line));
-    folds.dedup_by_key(|f| f.start_line);
-    folds
+    extract_folds_from_tree(tree.root_node())
 }
 
 fn walk_folds(node: Node, out: &mut Vec<FoldRange>) {

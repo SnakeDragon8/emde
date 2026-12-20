@@ -13,6 +13,8 @@
   border-radius: 10px 10px 0 0;
   box-shadow: 0 2px 14px rgba(15, 23, 42, 0.04);
   overflow: hidden;
+  contain: layout paint;
+  isolation: isolate;
 }
 
 .emde-app[data-view-mode="write"] .emde-editor-pane {
@@ -305,6 +307,26 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 .emde-pm-surface .ProseMirror img.emde-inline-image.emde-chip-copied {
   box-shadow: 0 0 0 2.5px var(--emde-chip-ring);
   filter: brightness(0.92) saturate(1.08);
+}
+
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-dark-adapt="invert"] {
+  filter: invert(0.88) hue-rotate(180deg) saturate(1.1);
+}
+
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-dark-adapt="invert"].emde-chip-copied {
+  filter: invert(0.88) hue-rotate(180deg) saturate(1.18) brightness(0.95);
+}
+
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-dark-adapt="dim"] {
+  filter: brightness(0.88) contrast(1.04);
+}
+
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-dark-adapt="dim"]:hover {
+  filter: brightness(1);
+}
+
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-dark-adapt="original"] {
+  filter: none;
 }
 
 .emde-fm-bar {

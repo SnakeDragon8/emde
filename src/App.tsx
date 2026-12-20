@@ -3,6 +3,7 @@ import { resolveMarkdownLinkTarget } from "@/utils/linkTarget";
 import { projectRequests } from "@/services/codeRequests";
 import { prepareMath } from "@/viewers/MathNodeView";
 import { readSessions, writeSessions, recentLimit, restoreTabs } from "@/services/session";
+import { consumePrefetchedWorkspace } from "@/services/bootWorkspace";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AnchorCheckResult,
@@ -27,9 +28,9 @@ import type {
   WorkspaceDiscovery,
 } from "@/types/emde";
 import { bridge, isTauriRuntime } from "@/services/bridge";
-import { TopBar } from "@/layout/TopBar";
+import { TopBar, type TopBarTab } from "@/layout/TopBar";
 import { LeftSidebar } from "@/layout/LeftSidebar";
-import { RightInspector, type RightPanelTab } from "@/layout/RightInspector";
+import type { RightPanelTab } from "@/layout/RightInspector";
 import { CommandPalette, type PaletteCommand } from "@/layout/CommandPalette";
 import type { HunkReviewMode } from "@/layout/HunkReviewModal";
 import { StatusBar } from "@/layout/StatusBar";
@@ -54,6 +55,7 @@ import { F8_PALETTE_SIZE } from "@/codeblock/f8Highlight";
 import {
   clearCtrlPeekCache,
   ensureCtrlHoverGlobalTracking,
+  invalidateCtrlPeekCache,
   setCtrlPeekActiveAbi,
 } from "@/codeblock/ctrlHoverPeek";
 import { generateStaticFallbackPng } from "@/viewers/htmlSandboxUtils";
@@ -69,6 +71,9 @@ import { nowClock, readNumPref, readPref } from "@/app/appPrefs";
 import { buildPaletteCommands } from "@/app/buildPaletteCommands";
 import { useSymbolInspector } from "@/app/useSymbolInspector";
 
+const RightInspector = React.lazy(async () => ({
+  default: (await import("@/layout/RightInspector")).RightInspector,
+}));
 const HunkReviewModal = React.lazy(async () => ({ default: (await import("@/layout/HunkReviewModal")).HunkReviewModal }));
 const ImageLightbox = React.lazy(async () => ({ default: (await import("@/layout/ImageLightbox")).ImageLightbox }));
 
@@ -181,6 +186,45 @@ export const App: React.FC = () => {
 
   const activeTabRef = useRef<OpenTab | null>(activeTab);
   activeTabRef.current = activeTab;
+  const activeTabIdRef = useRef<string | null>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const themeRef = useRef<ThemeMode>(theme);
+  themeRef.current = theme;
+  const paletteOpenRef = useRef<boolean>(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
+  const windowRevealedRef = useRef<boolean>(false);
+  const symbolsLoadedRootRef = useRef<string | null>(null);
+  const symbolsDirtyRef = useRef<boolean>(false);
+  const symbolsLoadingRef = useRef<boolean>(false);
+
+  const revealWindowOnce = useCallback(() => {
+    if (windowRevealedRef.current) return;
+    windowRevealedRef.current = true;
+    requestAnimationFrame(() => {
+      void bridge.revealMainWindow(themeRef.current);
+    });
+  }, []);
+
+  // Guarantee prompt native window reveal even if there is no saved workspace or disk is slow,
+  // and warm the lazy RightInspector chunk during idle time after first paint.
+  useEffect(() => {
+    const revealTimer = window.setTimeout(revealWindowOnce, 180);
+    const prefetchChunks = () => {
+      void import("@/layout/RightInspector");
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const idleId = w.requestIdleCallback
+      ? w.requestIdleCallback(prefetchChunks, { timeout: 1200 })
+      : window.setTimeout(prefetchChunks, 600);
+    return () => {
+      window.clearTimeout(revealTimer);
+      if (w.cancelIdleCallback) w.cancelIdleCallback(idleId);
+      else window.clearTimeout(idleId);
+    };
+  }, [revealWindowOnce]);
 
   useEffect(() => {
     const media = window.matchMedia("print");
@@ -363,7 +407,7 @@ export const App: React.FC = () => {
     dismissUndoToasts();
   }, [activeTabId, dismissUndoToasts]);
 
-  // Apply reading theme, font preset, width, and font size to <html>
+  // Apply reading theme, font preset, width, and font size to <html> and native window backdrop
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute("data-theme", theme);
@@ -371,6 +415,9 @@ export const App: React.FC = () => {
     root.setAttribute("data-reading-width", readingWidth);
     root.style.setProperty("--emde-doc-font-size", `${fontSize}px`);
     root.style.setProperty("--emde-code-font-size", `${Math.max(13, fontSize - 1.5)}px`);
+    root.style.backgroundColor =
+      theme === "dark" ? "#14171d" : theme === "sepia" ? "#ede6d9" : "#f7f8fa";
+    void bridge.setWindowTheme(theme);
     try {
       localStorage.setItem("emde:theme", theme);
       localStorage.setItem("emde:fontPreset", fontPreset);
@@ -553,7 +600,7 @@ export const App: React.FC = () => {
 
   const openFile = useCallback(
     async (relPath: string) => {
-      const existing = tabs.find((t) => t.relPath === relPath);
+      const existing = tabsRef.current.find((t) => t.relPath === relPath);
       if (existing) {
         setActiveTabId(existing.id);
         return;
@@ -570,7 +617,7 @@ export const App: React.FC = () => {
           savedContent: content,
           dirty: false,
         };
-        setTabs((prev) => [...prev, tab]);
+        setTabs((prev) => (prev.some((t) => t.relPath === relPath) ? prev : [...prev, tab]));
         setActiveTabId(tab.id);
         setSelection({ kind: "none" });
         pushLog("fs", `打开 ${relPath}`);
@@ -578,7 +625,7 @@ export const App: React.FC = () => {
         pushToast(`无法打开：${String(err)}`, { tone: "warning" });
       }
     },
-    [tabs, pushLog, pushToast]
+    [pushLog, pushToast]
   );
 
   const loadWorkspacePath = useCallback(
@@ -587,20 +634,36 @@ export const App: React.FC = () => {
       loadingWorkspace.current = true;
       try {
         if (writes.current.size) await Promise.all(writes.current.values());
-        const discovery = await bridge.openWorkspace(path);
+        const savedHint = sessions.current.find((s) => s.root === path);
+        const prefetched = consumePrefetchedWorkspace(path);
+        const bundle = prefetched
+          ? await prefetched
+          : await bridge.openWorkspaceBundle(
+              path,
+              savedHint ? savedHint.tabs.map((t) => t.path) : [],
+              savedHint ? savedHint.tabs.length !== 0 : true
+            );
+        const discovery = bundle.discovery;
         const root = discovery.workspaceRoot;
-        const nodes = await bridge.listWorkspaceTree();
-        const saved = sessions.current.find(s => s.root === root);
-        const restored = await restoreTabs(nodes, saved, p => bridge.readMarkdownFile(p));
+        const nodes = bundle.tree;
+        const saved = sessions.current.find((s) => s.root === root);
+        const restored = await restoreTabs(
+          nodes,
+          saved,
+          (p) => bridge.readMarkdownFile(p),
+          bundle.files
+        );
         if (restored.active && markdownPath.test(restored.active)) {
-          await prepareMath(restored.tabs.find(tab => tab.id === restored.active)?.content ?? "");
+          await prepareMath(restored.tabs.find((tab) => tab.id === restored.active)?.content ?? "");
         }
         setWrappedFiles(new Set());
         clearCtrlPeekCache();
         setAnchorChecks([]);
-        positions.current = new Map(saved?.tabs.map(t => [t.path, t.ratio]));
+        positions.current = new Map(saved?.tabs.map((t) => [t.path, t.ratio]));
         resetForWorkspaceSwitch();
         setSelection({ kind: "none" });
+        symbolsLoadedRootRef.current = null;
+        symbolsDirtyRef.current = false;
         setWorkspaceSymbols([]);
         setCompileInfo(null);
         setOutline([]);
@@ -612,15 +675,15 @@ export const App: React.FC = () => {
         setTree(nodes);
         setTabs(restored.tabs);
         setActiveTabId(restored.active);
-        setRecent(prev => [root, ...prev.filter(p => p !== root)].slice(0, recentLimit));
+        setRecent((prev) => [root, ...prev.filter((p) => p !== root)].slice(0, recentLimit));
         pushLog("ws", root);
         return true;
       } catch (err) {
         if (!quiet) pushToast(`打开失败：${String(err)}`, { tone: "warning" });
         else {
-          sessions.current = sessions.current.filter(s => s.root !== path);
+          sessions.current = sessions.current.filter((s) => s.root !== path);
           writeSessions(sessions.current);
-          setRecent(prev => prev.filter(p => p !== path));
+          setRecent((prev) => prev.filter((p) => p !== path));
         }
         return false;
       } finally {
@@ -634,12 +697,16 @@ export const App: React.FC = () => {
     if (booted.current) return;
     booted.current = true;
     void (async () => {
-      for (const session of initialSessions) {
-        if (await loadWorkspacePath(session.root, true)) return;
+      try {
+        for (const session of initialSessions) {
+          if (await loadWorkspacePath(session.root, true)) return;
+        }
+        if (!isTauriRuntime()) await loadWorkspacePath("/demo-workspace", true);
+      } finally {
+        revealWindowOnce();
       }
-      if (!isTauriRuntime()) await loadWorkspacePath("/demo-workspace", true);
     })();
-  }, [initialSessions, loadWorkspacePath]);
+  }, [initialSessions, loadWorkspacePath, revealWindowOnce]);
 
   // Keep document bodies out of the session and avoid storage writes on every keystroke.
   const tabKeys = JSON.stringify(tabs.map(tab => tab.relPath));
@@ -760,14 +827,17 @@ export const App: React.FC = () => {
     };
   }, [viewMode, activeTab?.relPath, activeTab?.content, runProofread]);
 
-  const switchWorkspace = useCallback((path: string, quiet: boolean) => {
-    if (path === root) return;
-    if (activeTabRef.current?.dirty || tabs.some(tab => tab.dirty)) {
-      pushToast("有未保存的文档", { tone: "warning" });
-      return;
-    }
-    return loadWorkspacePath(path, quiet);
-  }, [root, tabs, pushToast, loadWorkspacePath]);
+  const switchWorkspace = useCallback(
+    (path: string, quiet: boolean) => {
+      if (path === root) return;
+      if (activeTabRef.current?.dirty || tabsRef.current.some((tab) => tab.dirty)) {
+        pushToast("有未保存的文档", { tone: "warning" });
+        return;
+      }
+      return loadWorkspacePath(path, quiet);
+    },
+    [root, pushToast, loadWorkspacePath]
+  );
 
   const handleOpenWorkspaceDialog = useCallback(async () => {
     const selected = await bridge.openWorkspaceDialog();
@@ -869,11 +939,12 @@ export const App: React.FC = () => {
     [pushToast, pushLog]
   );
 
-  useEffect(() => clearCtrlPeekCache(), [root, activeTabId, activeTab?.content]);
+  useEffect(() => clearCtrlPeekCache(), [root, activeTabId]);
 
   const handleDocChange = useCallback(
     (nextContent: string) => {
       if (!activeTabId) return;
+      invalidateCtrlPeekCache();
       const tab = activeTabRef.current;
       if (tab?.id === activeTabId) activeTabRef.current = { ...tab, content: nextContent, dirty: nextContent !== tab.savedContent };
       setTabs((prev) =>
@@ -1037,7 +1108,41 @@ export const App: React.FC = () => {
     setCtrlPeekActiveAbi(activeAbi);
   }, [activeAbi]);
 
-  // Phase 2: Sync default ABI from workspace.json & refresh project symbols/engine status lazily
+  const refreshWorkspaceSymbols = useCallback(async (force = false) => {
+    const ws = currentWorkspace.current;
+    if (!ws?.hasConfig) return;
+    const wsRoot = ws.workspaceRoot;
+    if (
+      !force &&
+      symbolsLoadedRootRef.current === wsRoot &&
+      !symbolsDirtyRef.current
+    ) {
+      return;
+    }
+    if (symbolsLoadingRef.current) return;
+    symbolsLoadingRef.current = true;
+    try {
+      const items = await bridge.listWorkspaceSymbols();
+      if (currentWorkspace.current?.workspaceRoot === wsRoot) {
+        symbolsLoadedRootRef.current = wsRoot;
+        symbolsDirtyRef.current = false;
+        setWorkspaceSymbols(items);
+      }
+    } catch {
+      // ignore transient scan errors
+    } finally {
+      symbolsLoadingRef.current = false;
+    }
+  }, []);
+
+  // Load workspace symbols on demand when CommandPalette opens (or if source changed while closed)
+  useEffect(() => {
+    if (paletteOpen) {
+      void refreshWorkspaceSymbols();
+    }
+  }, [paletteOpen, refreshWorkspaceSymbols]);
+
+  // Phase 2: Sync default ABI from workspace.json & warm engine/compile-db lazily after first paint
   useEffect(() => {
     if (!workspace) return;
     let disposed = false;
@@ -1051,27 +1156,41 @@ export const App: React.FC = () => {
         pack: null,
       });
     }
-    void refreshEngineStatus();
+    // Defer engine probe & compile-db check off the first-paint critical frame
+    const warmTimer = window.setTimeout(() => {
+      if (disposed) return;
+      void refreshEngineStatus();
+      if (workspace.hasConfig) {
+        void bridge
+          .ensureCodeProject(false)
+          .then((info) => {
+            if (disposed) return;
+            setCompileInfo(info);
+            if (info.sourceKind !== "none") {
+              pushLog(
+                "code",
+                `${info.sourceKind} (${info.targetTriple}, ${info.fileCount} files)`
+              );
+            }
+          })
+          .catch(() => {});
+      }
+    }, 60);
+
+    // Warm Ctrl+K symbol index gently on idle well after startup so cold start stays zero-scan
+    let symbolWarmTimer: number | undefined;
     if (workspace.hasConfig) {
-      void bridge
-        .ensureCodeProject()
-        .then((info) => {
-          if (disposed) return;
-          setCompileInfo(info);
-          if (info.sourceKind !== "none") {
-            pushLog(
-              "code",
-              `${info.sourceKind} (${info.targetTriple}, ${info.fileCount} files)`
-            );
-          }
-        })
-        .catch(() => {});
-      void bridge.listWorkspaceSymbols().then(items => {
-        if (!disposed) setWorkspaceSymbols(items);
-      }).catch(() => {});
+      symbolWarmTimer = window.setTimeout(() => {
+        if (!disposed) void refreshWorkspaceSymbols();
+      }, 2200);
     }
-    return () => { disposed = true; };
-  }, [workspace, pushLog, refreshEngineStatus]);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(warmTimer);
+      if (symbolWarmTimer !== undefined) window.clearTimeout(symbolWarmTimer);
+    };
+  }, [workspace, pushLog, refreshEngineStatus, refreshWorkspaceSymbols]);
 
   useEffect(() => {
     const onDirty = () => {
@@ -1127,7 +1246,10 @@ export const App: React.FC = () => {
           sourceHandleRef.current?.refreshSemantics();
           pushLog("watch", `源码变更: ${ev.sourcePaths.join(", ")}`);
           void refreshAnchorsRef.current();
-          void bridge.listWorkspaceSymbols().then(items => { if (active) setWorkspaceSymbols(items); }).catch(() => {});
+          symbolsDirtyRef.current = true;
+          if (paletteOpenRef.current) {
+            void refreshWorkspaceSymbols(true);
+          }
         }
         if (activeTab && !writes.current.has(activeTab.relPath) &&
             (ev.docPaths.includes(activeTab.relPath) || ev.sourcePaths.includes(activeTab.relPath))) {
@@ -1147,7 +1269,7 @@ export const App: React.FC = () => {
       active = false;
       unlisten?.();
     };
-  }, [root, pushLog, receiveExternal]);
+  }, [root, pushLog, receiveExternal, refreshWorkspaceSymbols]);
 
   const handleApplyHunkMergedContent = useCallback(
     (nextContent: string, toastMessage: string) => {
@@ -1166,12 +1288,15 @@ export const App: React.FC = () => {
 
   const handleCloseTab = useCallback(
     (id: string) => {
-      const closing = activeTabRef.current?.id === id ? activeTabRef.current : tabs.find((t) => t.id === id);
+      const closing =
+        activeTabRef.current?.id === id
+          ? activeTabRef.current
+          : tabsRef.current.find((t) => t.id === id);
       pendingExternal.current.delete(id);
       disposePinnedPopoversForDoc(id);
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== id);
-        if (activeTabId === id) {
+        if (activeTabIdRef.current === id) {
           setActiveTabId(next.length > 0 ? next[next.length - 1].id : null);
         }
         return next;
@@ -1188,19 +1313,16 @@ export const App: React.FC = () => {
         });
       }
     },
-    [tabs, activeTabId, pushToast]
+    [pushToast]
   );
 
-  const handleCloseOtherTabs = useCallback(
-    (keepId: string) => {
-      tabs.forEach((t) => {
-        if (t.id !== keepId) disposePinnedPopoversForDoc(t.id);
-      });
-      setTabs((prev) => prev.filter((t) => t.id === keepId));
-      setActiveTabId(keepId);
-    },
-    [tabs]
-  );
+  const handleCloseOtherTabs = useCallback((keepId: string) => {
+    tabsRef.current.forEach((t) => {
+      if (t.id !== keepId) disposePinnedPopoversForDoc(t.id);
+    });
+    setTabs((prev) => prev.filter((t) => t.id === keepId));
+    setActiveTabId(keepId);
+  }, []);
 
   const handleToggleEditorMode = useCallback(() => {
     if (isSourceFile) return;
@@ -1248,48 +1370,49 @@ export const App: React.FC = () => {
     }
   }, [findOpen, findQuery, findActiveIdx, editorMode, activeTab?.relPath]);
 
-  const handleToggleF8Term = useCallback(
-    (term: string, clearOnly: boolean) => {
-      if (!activeTab) return;
-      setF8Highlights((prev) => {
-        const existingIdx = prev.findIndex((e) => e.term === term);
-        let next: F8HighlightEntry[];
-        if (clearOnly) {
-          next = prev.filter((e) => e.term !== term);
-        } else if (existingIdx >= 0) {
-          const cur = prev[existingIdx];
-          next = prev.map((e, i) =>
-            i === existingIdx
-              ? { ...e, colorIndex: (cur.colorIndex + 1) % F8_PALETTE_SIZE }
-              : e
-          );
-        } else {
-          const used = new Set(prev.map((e) => e.colorIndex));
-          let nextColor = 0;
-          for (let c = 0; c < F8_PALETTE_SIZE; c++) {
-            if (!used.has(c)) {
-              nextColor = c;
-              break;
-            }
+  const handleToggleF8Term = useCallback((term: string, clearOnly: boolean) => {
+    const curTab = activeTabRef.current;
+    if (!curTab) return;
+    const relPath = curTab.relPath;
+    setF8Highlights((prev) => {
+      const existingIdx = prev.findIndex((e) => e.term === term);
+      let next: F8HighlightEntry[];
+      if (clearOnly) {
+        next = prev.filter((e) => e.term !== term);
+      } else if (existingIdx >= 0) {
+        const cur = prev[existingIdx];
+        next = prev.map((e, i) =>
+          i === existingIdx
+            ? { ...e, colorIndex: (cur.colorIndex + 1) % F8_PALETTE_SIZE }
+            : e
+        );
+      } else {
+        const used = new Set(prev.map((e) => e.colorIndex));
+        let nextColor = 0;
+        for (let c = 0; c < F8_PALETTE_SIZE; c++) {
+          if (!used.has(c)) {
+            nextColor = c;
+            break;
           }
-          next = [...prev, { term, colorIndex: nextColor }];
         }
-        void bridge.saveF8Highlights(activeTab.relPath, next);
-        return next;
-      });
-    },
-    [activeTab]
-  );
+        next = [...prev, { term, colorIndex: nextColor }];
+      }
+      void bridge.saveF8Highlights(relPath, next);
+      return next;
+    });
+  }, []);
 
   const handleClearAllF8 = useCallback(() => {
-    if (!activeTab) return;
+    const curTab = activeTabRef.current;
+    if (!curTab) return;
     setF8Highlights([]);
-    void bridge.saveF8Highlights(activeTab.relPath, []);
-  }, [activeTab]);
+    void bridge.saveF8Highlights(curTab.relPath, []);
+  }, []);
 
   const handlePasteImage = useCallback(
     async (file: File): Promise<string | null> => {
-      if (!activeTab) return null;
+      const curTab = activeTabRef.current;
+      if (!curTab) return null;
       const ext = file.type.split("/")[1] || "png";
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -1300,22 +1423,23 @@ export const App: React.FC = () => {
         reader.onerror = reject;
         reader.readAsDataURL(file);
       });
-      const saved = await bridge.savePastedAsset(activeTab.relPath, ext, base64);
+      const saved = await bridge.savePastedAsset(curTab.relPath, ext, base64);
       const nodes = await bridge.listWorkspaceTree();
       setTree(nodes);
       pushToast(`已保存 ${saved.fileName}`, { tone: "success" });
       return saved.markdownPath;
     },
-    [activeTab, pushToast]
+    [pushToast]
   );
 
   const handleExtractDiagram = useCallback(
     async (pos: number, lang: "html" | "svg", code: string, pngBase64: string | null) => {
-      if (!activeTab) return;
+      const curTab = activeTabRef.current;
+      if (!curTab) return;
       try {
-        const title = `${activeTab.name.replace(/\.md$/i, "")}_${lang}`;
+        const title = `${curTab.name.replace(/\.md$/i, "")}_${lang}`;
         const extracted = await bridge.extractHtmlDiagram(
-          activeTab.relPath,
+          curTab.relPath,
           title,
           code,
           pngBase64
@@ -1323,7 +1447,7 @@ export const App: React.FC = () => {
         editorHandleRef.current?.extractDiagramAtPos(pos, extracted.markdownImageRef);
         const nodes = await bridge.listWorkspaceTree();
         setTree(nodes);
-        const extractedTabId = activeTab.id;
+        const extractedTabId = curTab.id;
         pushToast(`已抽离 ${extracted.htmlFileName}`, {
           tone: "success",
           actionLabel: "撤销",
@@ -1340,7 +1464,7 @@ export const App: React.FC = () => {
         pushToast(`抽离失败：${String(err)}`, { tone: "warning" });
       }
     },
-    [activeTab, pushToast, pushLog]
+    [pushToast, pushLog]
   );
 
   const handleLargeHtmlPasted = useCallback(
@@ -1651,9 +1775,12 @@ export const App: React.FC = () => {
   const handleDeleteEntryStable = useCallback((p: string, isDir: boolean) => {
     void handleDeleteEntry(p, isDir);
   }, [handleDeleteEntry]);
-  const handleOpenLightbox = useCallback((src: string, alt: string) => {
-    setLightboxImage({ src, alt });
-  }, []);
+  const handleOpenLightbox = useCallback(
+    (src: string, alt: string, rawSrc?: string, adaptKey?: string) => {
+      setLightboxImage({ src, alt, rawSrc, adaptKey });
+    },
+    []
+  );
   const pendingHeadingFragmentRef = useRef<{ relPath: string; fragment: string } | null>(null);
   useEffect(() => {
     const pending = pendingHeadingFragmentRef.current;
@@ -1733,7 +1860,7 @@ export const App: React.FC = () => {
         },
       });
     },
-    [pushLog, pushToast, resetForWorkspaceSwitch]
+    [pushLog, pushToast]
   );
   const isRightExpandedWidth = rightWidth >= 600;
   const handleToggleExpandRightWidth = useCallback(() => {
@@ -1813,7 +1940,35 @@ export const App: React.FC = () => {
     ? workspace.workspaceRoot.split("/").pop() || "EMDE"
     : "打开目录";
 
+  // Structurally stabilized tab metadata for TopBar so editing document content NEVER re-renders TopBar
+  const prevTabHeadersRef = useRef<TopBarTab[]>([]);
+  const tabHeaders = useMemo<TopBarTab[]>(() => {
+    const prev = prevTabHeadersRef.current;
+    if (
+      prev.length === tabs.length &&
+      prev.every(
+        (p, i) =>
+          p.id === tabs[i].id &&
+          p.relPath === tabs[i].relPath &&
+          p.name === tabs[i].name &&
+          p.dirty === tabs[i].dirty
+      )
+    ) {
+      return prev;
+    }
+    const next = tabs.map((t) => ({
+      id: t.id,
+      relPath: t.relPath,
+      name: t.name,
+      dirty: t.dirty,
+    }));
+    prevTabHeadersRef.current = next;
+    return next;
+  }, [tabs]);
+
   const showRightInspector = viewMode !== "write" && rightSidebarOpen;
+  const rightInspectorMountedRef = useRef(false);
+  if (showRightInspector) rightInspectorMountedRef.current = true;
 
   return (
     <div className="emde-app" data-view-mode={viewMode}>
@@ -1836,7 +1991,7 @@ export const App: React.FC = () => {
         rightSidebarOpen={rightSidebarOpen}
         onToggleRightSidebar={handleToggleRightSidebar}
         onOpenWorkspace={handleOpenWorkspaceDialog}
-        tabs={tabs}
+        tabs={tabHeaders}
         activeTabId={activeTabId}
         onSelectTab={handleSelectTab}
         onMoveTab={handleMoveTab}
@@ -2020,40 +2175,47 @@ export const App: React.FC = () => {
           />
         )}
 
-        <RightInspector
-          open={rightSidebarOpen}
-          width={rightWidth}
-          isExpandedWidth={isRightExpandedWidth}
-          onToggleExpandWidth={handleToggleExpandRightWidth}
-          docKey={activeTab?.relPath ?? ""}
-          viewMode={viewMode}
-          f8Highlights={f8Highlights}
-          onToggleF8Term={handleToggleF8Term}
-          onClearAllF8={handleClearAllF8}
-          activeTab={rightPanelTab}
-          onChangeTab={setRightPanelTab}
-          selection={selection}
-          proofreadIssues={proofreadIssues}
-          references={references}
-          onFindReferences={findReferences}
-          onOpenReference={openReference}
-          contextHistory={contextHistory}
-          structLayouts={structLayouts}
-          structSourceLabel={structSourceLabel}
-          focusedStructTarget={structSourcePref === "context" ? ctxFocusTarget : null}
-          activeAbi={activeAbi}
-          onChangeAbi={setActiveAbi}
-          onTrackSymbol={handleTrackSymbolStable}
-          onOpenSymbolContext={handleOpenSymbolContext}
-          onContextBack={handleContextBack}
-          onContextForward={handleContextForward}
-          onContextJumpIndex={handleContextJumpIndex}
-          onClearContext={handleClearContext}
-          onRefreshProofread={handleRefreshProofread}
-          onJumpIssueLine={handleJumpIssueLine}
-          onOpenContextMenu={handleOpenContextMenu}
-          onClose={handleCloseRightSidebar}
-        />
+        {rightInspectorMountedRef.current && (
+          <React.Suspense fallback={null}>
+            <RightInspector
+              open={rightSidebarOpen}
+              width={rightWidth}
+              isExpandedWidth={isRightExpandedWidth}
+              onToggleExpandWidth={handleToggleExpandRightWidth}
+              docKey={activeTab?.relPath ?? ""}
+              theme={theme}
+              viewMode={viewMode}
+              f8Highlights={f8Highlights}
+              onOpenLightbox={handleOpenLightbox}
+              onOpenLink={handleOpenMarkdownLink}
+              onToggleF8Term={handleToggleF8Term}
+              onClearAllF8={handleClearAllF8}
+              activeTab={rightPanelTab}
+              onChangeTab={setRightPanelTab}
+              selection={selection}
+              proofreadIssues={proofreadIssues}
+              references={references}
+              onFindReferences={findReferences}
+              onOpenReference={openReference}
+              contextHistory={contextHistory}
+              structLayouts={structLayouts}
+              structSourceLabel={structSourceLabel}
+              focusedStructTarget={structSourcePref === "context" ? ctxFocusTarget : null}
+              activeAbi={activeAbi}
+              onChangeAbi={setActiveAbi}
+              onTrackSymbol={handleTrackSymbolStable}
+              onOpenSymbolContext={handleOpenSymbolContext}
+              onContextBack={handleContextBack}
+              onContextForward={handleContextForward}
+              onContextJumpIndex={handleContextJumpIndex}
+              onClearContext={handleClearContext}
+              onRefreshProofread={handleRefreshProofread}
+              onJumpIssueLine={handleJumpIssueLine}
+              onOpenContextMenu={handleOpenContextMenu}
+              onClose={handleCloseRightSidebar}
+            />
+          </React.Suspense>
+        )}
       </div>
 
       <StatusBar
@@ -2099,7 +2261,11 @@ export const App: React.FC = () => {
 
       {lightboxImage && (
         <React.Suspense fallback={null}>
-          <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
+          <ImageLightbox
+            image={lightboxImage}
+            theme={theme}
+            onClose={() => setLightboxImage(null)}
+          />
         </React.Suspense>
       )}
 

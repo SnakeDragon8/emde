@@ -1,11 +1,13 @@
 import type { ThemeMode } from "@/types/emde";
 import { buildSandboxedSrcdoc } from "@/viewers/htmlSandboxUtils";
 import { ICON_SHIELD_12 } from "@/utils/icons";
+import type { MediaDarkOverride, SandboxDarkMode } from "@/utils/darkMediaAdapt";
 
 export interface HtmlSandboxMountOptions {
   code: string;
   lang: "html" | "svg";
   theme: ThemeMode;
+  darkOverride?: MediaDarkOverride;
   previewContainer: HTMLElement;
   cspBadge: HTMLSpanElement;
   escBtn: HTMLButtonElement | null;
@@ -16,12 +18,14 @@ export interface HtmlSandboxMountOptions {
 }
 
 export interface HtmlSandboxHandle {
+  darkAdapt: SandboxDarkMode;
+  autoDarkCandidate: boolean;
   deactivate: () => void;
   destroy: () => void;
 }
 
 export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSandboxHandle {
-  const built = buildSandboxedSrcdoc(opts.code, opts.lang, opts.theme);
+  const built = buildSandboxedSrcdoc(opts.code, opts.lang, opts.theme, opts.darkOverride);
   const activeNonce = built.nonce;
   let sandboxActivated = false;
 
@@ -40,6 +44,7 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
   const iframe = document.createElement("iframe");
   iframe.className = "emde-sandbox-iframe";
   iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.setAttribute("data-dark-adapt", built.darkAdapt);
   iframe.srcdoc = built.srcdoc;
   iframe.style.height = `${opts.initialHeight}px`;
 
@@ -108,6 +113,8 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
   opts.previewContainer.appendChild(frameWrap);
 
   return {
+    darkAdapt: built.darkAdapt,
+    autoDarkCandidate: built.autoDarkCandidate,
     deactivate: () => setActive(false),
     destroy: () => {
       window.removeEventListener("message", messageHandler);

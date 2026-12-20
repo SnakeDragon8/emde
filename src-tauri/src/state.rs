@@ -11,6 +11,8 @@ pub struct AppState {
     pub workspace_config: Mutex<WorkspaceConfig>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
     pub compile_info: Mutex<Option<ProjectCompileInfo>>,
+    /// Serializes cold compile-database generation so parallel first-paint IPCs don't stampede disk scans.
+    pub compile_info_lock: Mutex<()>,
     pub clangd: Mutex<Option<Arc<ClangdClient>>>,
     /// Serializes cold `clangd` spawning without blocking concurrent LSP queries or workspace status probes.
     pub clangd_start_lock: Mutex<()>,
@@ -48,6 +50,12 @@ pub fn ensure_compile_info_cached(
             return info.clone();
         }
     }
+    let _build_guard = state.compile_info_lock.lock().ok();
+    if let Ok(guard) = state.compile_info.lock() {
+        if let Some(ref info) = *guard {
+            return info.clone();
+        }
+    }
     let proj_root = resolve_project_root(ws_root, cfg);
     let code_cfg = cfg.code.as_ref();
     let info = ensure_compile_database(
@@ -57,8 +65,17 @@ pub fn ensure_compile_info_cached(
         code_cfg.and_then(|c| c.ide_project.as_deref()),
         code_cfg.map(|c| c.extra_args.as_slice()).unwrap_or(&[]),
     );
-    if let Ok(mut guard) = state.compile_info.lock() {
-        *guard = Some(info.clone());
+    let still_same_ws = state
+        .workspace_root
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .as_deref()
+        == Some(ws_root);
+    if still_same_ws {
+        if let Ok(mut guard) = state.compile_info.lock() {
+            *guard = Some(info.clone());
+        }
     }
     info
 }

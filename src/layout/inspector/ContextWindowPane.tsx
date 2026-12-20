@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -18,7 +18,6 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { selectAll } from "@codemirror/commands";
-import { syntaxHighlighting } from "@codemirror/language";
 import type { FindReferences } from "@/services/references";
 import { fileLanguage, markdownPath } from "@/services/fileLanguage";
 import type {
@@ -26,8 +25,11 @@ import type {
   F8HighlightEntry,
   MacroEvalResult,
   SymbolLocation,
+  ThemeMode,
   ViewMode,
 } from "@/types/emde";
+import { ProseMirrorEditor, type ProseMirrorEditorHandle } from "@/editor/ProseMirrorEditor";
+import { prepareMath } from "@/viewers/MathNodeView";
 import { pulseSelectionCopy, writeClipboardSafe } from "@/utils/copyFeedback";
 import { CodeInteractions } from "@/codeblock/codeInteractions";
 import {
@@ -42,18 +44,14 @@ import {
   subscribeSemanticsRefresh,
   syncCodeSemantics,
 } from "@/codeblock/codeSemantics";
-import {
-  createTreeSitterExtension,
-  emdeCodeTheme,
-  emdeHighlightStyle,
-  getFallbackCmLanguage,
-} from "@/codeblock/treeSitterPlugin";
+import { buildCodeSurfaceLanguageExtension } from "@/codeblock/treeSitterPlugin";
 import {
   claimInteractionFocus,
   createSurfaceId,
   registerInteractionSurface,
 } from "@/editor/interactionBus";
 import { syntaxKindToClass, tokenizeCodeLine } from "@/utils/syntaxHighlight";
+import { scrollElementHorizontalWithinContainer } from "@/utils/scrollWithin";
 import { MacroBitCard } from "./MacroBitCard";
 import type { ContextHistoryState, ContextScrollMemory, ContextWindowEntry } from "./types";
 
@@ -140,30 +138,15 @@ const isVirtualMacroRel = (rel: string) =>
 const isRealAnchorRel = (rel: string) =>
   Boolean(rel) && rel !== "当前代码块" && !isVirtualMacroRel(rel);
 
-function buildLangExtension(lang: string, isVirtual: boolean) {
-  if (isVirtual) {
-    return [
-      emdeCodeTheme,
-      syntaxHighlighting(emdeHighlightStyle, { fallback: true }),
-      ...getFallbackCmLanguage("c"),
-    ];
-  }
-  if (lang === "markdown") {
-    return [
-      emdeCodeTheme,
-      syntaxHighlighting(emdeHighlightStyle, { fallback: true }),
-      ...getFallbackCmLanguage("markdown"),
-    ];
-  }
-  return createTreeSitterExtension(lang);
-}
-
 interface ContextWindowPaneProps {
   currentCtx: ContextWindowEntry;
   contextHistory: ContextHistoryState;
   docKey: string;
+  theme: ThemeMode;
   viewMode: ViewMode;
   f8Highlights: F8HighlightEntry[];
+  onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
+  onOpenLink?: (href: string) => void;
   isExpandedWidth: boolean;
   copiedKey: string | null;
   scrollMemoryRef: React.MutableRefObject<ContextScrollMemory>;
@@ -191,8 +174,11 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     currentCtx,
     contextHistory,
     docKey,
+    theme,
     viewMode,
     f8Highlights,
+    onOpenLightbox,
+    onOpenLink,
     isExpandedWidth,
     copiedKey,
     scrollMemoryRef,
@@ -211,14 +197,19 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     onOpenContextMenu,
   }) => {
     const [wrapCode, setWrapCode] = useState<boolean>(true);
+    const [mdViewMode, setMdViewMode] = useState<"rendered" | "source">("rendered");
     const crumbRef = useRef<HTMLDivElement | null>(null);
     const hostRef = useRef<HTMLDivElement | null>(null);
+    const pmHostRef = useRef<HTMLDivElement | null>(null);
+    const pmEditorRef = useRef<ProseMirrorEditorHandle | null>(null);
     const viewRef = useRef<EditorView | null>(null);
     const langCompartment = useRef(new Compartment());
     const lineNumCompartment = useRef(new Compartment());
     const wrapCompartment = useRef(new Compartment());
     const mountedLangKeyRef = useRef<string>("");
     const mountedLineNumKeyRef = useRef<string>("");
+    const freshMountRef = useRef<boolean>(false);
+    const prevShowRenderedRef = useRef<boolean>(false);
     const semanticsSeqRef = useRef(0);
 
     const ctxRelPath = currentCtx.location.relPath;
@@ -235,11 +226,27 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       [currentCtx]
     );
     const ctxLang = useMemo(() => {
-      if (isVirtualMacroCtx || ctxRelPath === "当前代码块") return "c";
+      if (isVirtualMacroCtx) return "c";
+      if (currentCtx.location.language) return currentCtx.location.language;
+      if (ctxRelPath === "当前代码块") return "c";
       if (markdownPath.test(ctxRelPath)) return "markdown";
       const detected = fileLanguage(ctxRelPath);
       return detected === "text" ? "c" : detected;
-    }, [ctxRelPath, isVirtualMacroCtx]);
+    }, [ctxRelPath, currentCtx.location.language, isVirtualMacroCtx]);
+    const isMarkdownCtx = ctxLang === "markdown" && !isVirtualMacroCtx;
+    const showRenderedMd = isMarkdownCtx && mdViewMode === "rendered";
+    const mdMountedPathRef = useRef<string | null>(null);
+    if (!isMarkdownCtx) {
+      mdMountedPathRef.current = null;
+    } else if (showRenderedMd) {
+      mdMountedPathRef.current = ctxRelPath;
+    }
+    const shouldRenderMdPreview =
+      isMarkdownCtx && (showRenderedMd || mdMountedPathRef.current === ctxRelPath);
+    const handleTrackPreviewSymbol = useCallback(
+      (sym: string, code?: string) => onTrackSymbol(sym, code),
+      [onTrackSymbol]
+    );
 
     const defSpan = Math.max(
       1,
@@ -315,10 +322,10 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         view.state.doc.toString() === expectedCode;
       void syncCodeSemantics(view, isCurrent, {
         language: cur.ctxLang,
-        relPath: anchorSrc,
+        relPath: anchorSrc && cur.firstLineNo === 1 ? anchorSrc : null,
         anchorSrc,
         anchorStartLine: cur.firstLineNo,
-        allowClangd: false,
+        allowClangd: cur.viewMode !== "write" && !cur.isVirtualMacroCtx,
         showInactive: cur.viewMode !== "write" && !cur.isVirtualMacroCtx,
       });
     };
@@ -387,7 +394,9 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
               ? []
               : lineNumbers({ formatNumber: (n) => String(n + stateRef.current.lineOffset) })
           ),
-          langCompartment.current.of(buildLangExtension(cur.ctxLang, cur.isVirtualMacroCtx)),
+          langCompartment.current.of(
+            buildCodeSurfaceLanguageExtension(cur.ctxLang, cur.isVirtualMacroCtx)
+          ),
           wrapCompartment.current.of(cur.wrapCode ? EditorView.lineWrapping : []),
           ctxFocusField,
           createInactiveRegionsExtension(),
@@ -419,6 +428,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
 
       const view = new EditorView({ state, parent: host });
       viewRef.current = view;
+      freshMountRef.current = true;
       ctxCodeRef.current = view.scrollDOM as HTMLDivElement;
       interactions.attach(view);
 
@@ -472,7 +482,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
 
       if (mountedLangKeyRef.current !== langKey) {
         mountedLangKeyRef.current = langKey;
-        effects.push(langCompartment.current.reconfigure(buildLangExtension(ctxLang, isVirtualMacroCtx)));
+        effects.push(langCompartment.current.reconfigure(buildCodeSurfaceLanguageExtension(ctxLang, isVirtualMacroCtx)));
       }
       if (mountedLineNumKeyRef.current !== lineNumKey) {
         mountedLineNumKeyRef.current = lineNumKey;
@@ -489,7 +499,11 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       }
 
       const mem = scrollMemoryRef.current;
-      const alreadyFlashed = mem.lastFlashedFocusKey === ctxFocusKey;
+      const switchedFromRendered = prevShowRenderedRef.current && !showRenderedMd;
+      prevShowRenderedRef.current = showRenderedMd;
+      const justMounted = freshMountRef.current || switchedFromRendered;
+      freshMountRef.current = false;
+      const alreadyFlashed = mem.lastFlashedFocusKey === ctxFocusKey && !switchedFromRendered;
       effects.push(
         setCtxFocusEffect.of({
           startDocLine,
@@ -505,43 +519,91 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         effects,
       });
 
+      if (showRenderedMd) {
+        return;
+      }
+      ctxCodeRef.current = view.scrollDOM as HTMLDivElement;
+
       let flashCommitRaf = 0;
+      let settleRaf1 = 0;
+      let settleRaf2 = 0;
+      const settleTimers: number[] = [];
+      let userInteracted = false;
+      let expectedScrollTop: number | null = null;
       const scroller = view.scrollDOM;
-      if (alreadyFlashed) {
+      const onUserScrollIntent = () => {
+        userInteracted = true;
+      };
+      const onScrollerScroll = () => {
+        if (expectedScrollTop !== null && Math.abs(scroller.scrollTop - expectedScrollTop) <= 4) {
+          expectedScrollTop = null;
+          return;
+        }
+        expectedScrollTop = null;
+        userInteracted = true;
+      };
+      scroller.addEventListener("wheel", onUserScrollIntent, { passive: true });
+      scroller.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+      scroller.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+      scroller.addEventListener("scroll", onScrollerScroll, { passive: true });
+
+      const clampedStart = Math.max(1, Math.min(startDocLine, view.state.doc.lines));
+      const clampedEnd = Math.max(clampedStart, Math.min(endDocLine, view.state.doc.lines));
+      const firstPos = view.state.doc.line(clampedStart).from;
+      const lastPos = view.state.doc.line(clampedEnd).to;
+
+      const computeDesiredTop = () => {
+        const firstBlock = view.lineBlockAt(firstPos);
+        const lastBlock = view.lineBlockAt(lastPos);
+        const blockHeight = lastBlock.bottom - firstBlock.top;
+        const desiredTop = Math.max(
+          0,
+          blockHeight < scroller.clientHeight - 32
+            ? firstBlock.top - Math.max(24, (scroller.clientHeight - blockHeight) / 2)
+            : firstBlock.top - 20
+        );
+        return { firstBlock, lastBlock, desiredTop };
+      };
+
+      const ensureTargetCentered = () => {
+        if (userInteracted || viewRef.current !== view) return;
+        const { desiredTop } = computeDesiredTop();
+        if (Math.abs(scroller.scrollTop - desiredTop) > 4) {
+          scroller.scrollTop = desiredTop;
+          expectedScrollTop = scroller.scrollTop;
+          mem.savedScrollTop = scroller.scrollTop;
+        }
+      };
+
+      if (alreadyFlashed && !justMounted) {
         scroller.scrollTop = mem.savedScrollTop;
+        expectedScrollTop = scroller.scrollTop;
       } else {
         flashCommitRaf = requestAnimationFrame(() => {
           mem.lastFlashedFocusKey = ctxFocusKey;
         });
-        const sameFile = mem.prevRelPath === ctxRelPath && ctxRelPath !== "";
+        const sameFile = !justMounted && mem.prevRelPath === ctxRelPath && ctxRelPath !== "";
         mem.prevRelPath = ctxRelPath;
 
-        const clampedStart = Math.max(1, Math.min(startDocLine, view.state.doc.lines));
-        const clampedEnd = Math.max(clampedStart, Math.min(endDocLine, view.state.doc.lines));
-        const firstPos = view.state.doc.line(clampedStart).from;
-        const lastPos = view.state.doc.line(clampedEnd).to;
-        const firstBlock = view.lineBlockAt(firstPos);
-        const lastBlock = view.lineBlockAt(lastPos);
-        const blockTop = firstBlock.top;
-        const blockBottom = lastBlock.bottom;
-        const blockHeight = blockBottom - blockTop;
-        const desiredTop = Math.max(
-          0,
-          blockHeight < scroller.clientHeight - 32
-            ? blockTop - Math.max(24, (scroller.clientHeight - blockHeight) / 2)
-            : blockTop - 20
-        );
-
         if (currentCtx.location.kind === "reference") {
-          view.dispatch({ selection: { anchor: firstPos } });
+          view.dispatch({
+            selection: { anchor: firstPos },
+            effects: EditorView.scrollIntoView(firstPos, { y: "center" }),
+          });
           view.contentDOM.focus({ preventScroll: true });
+        } else if (justMounted || !sameFile) {
+          view.dispatch({
+            effects: EditorView.scrollIntoView(firstPos, { y: "center" }),
+          });
         }
 
-        if (sameFile || currentCtx.location.kind === "reference") {
+        const { firstBlock, lastBlock, desiredTop } = computeDesiredTop();
+        const isRef = currentCtx.location.kind === "reference";
+        if (sameFile && !isRef) {
           const margin = 16;
           const alreadyVisible =
-            blockTop >= scroller.scrollTop + margin &&
-            blockBottom <= scroller.scrollTop + scroller.clientHeight - margin;
+            firstBlock.top >= scroller.scrollTop + margin &&
+            lastBlock.bottom <= scroller.scrollTop + scroller.clientHeight - margin;
           if (alreadyVisible) {
             mem.savedScrollTop = scroller.scrollTop;
           } else {
@@ -555,13 +617,32 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
           }
         } else {
           scroller.scrollTop = desiredTop;
+          expectedScrollTop = scroller.scrollTop;
           mem.savedScrollTop = desiredTop;
+          // Wrapped Markdown / long files expand height once CM6 finishes measuring wrapped lines
+          // and after deferred language highlighting attaches — re-center cleanly until settled.
+          view.requestMeasure({ read: () => null, write: () => ensureTargetCentered() });
+          settleRaf1 = requestAnimationFrame(() => {
+            ensureTargetCentered();
+            settleRaf2 = requestAnimationFrame(() => ensureTargetCentered());
+          });
+          settleTimers.push(
+            window.setTimeout(() => ensureTargetCentered(), 90),
+            window.setTimeout(() => ensureTargetCentered(), 240)
+          );
         }
       }
 
       runSemantics();
       return () => {
+        scroller.removeEventListener("wheel", onUserScrollIntent);
+        scroller.removeEventListener("pointerdown", onUserScrollIntent);
+        scroller.removeEventListener("touchstart", onUserScrollIntent);
+        scroller.removeEventListener("scroll", onScrollerScroll);
         if (flashCommitRaf) cancelAnimationFrame(flashCommitRaf);
+        if (settleRaf1) cancelAnimationFrame(settleRaf1);
+        if (settleRaf2) cancelAnimationFrame(settleRaf2);
+        for (const t of settleTimers) window.clearTimeout(t);
       };
     }, [
       ctxFullCode,
@@ -575,7 +656,76 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       showFocusRow,
       currentCtx.location.kind,
       scrollMemoryRef,
+      showRenderedMd,
     ]);
+
+    // When displaying Markdown in Rendered mode, prepare KaTeX and center-scroll onto the target line
+    // BEFORE paint (`useLayoutEffect`), then silently keep centered only if async layout changes height.
+    useLayoutEffect(() => {
+      if (!showRenderedMd) return;
+      const host = pmHostRef.current;
+      ctxCodeRef.current = host;
+      void prepareMath(ctxFullCode);
+      if (ctxStartLine <= 1) {
+        if (host) host.scrollTop = 0;
+        return;
+      }
+      let userInteracted = false;
+      let expectedScrollTop: number | null = null;
+      let ro: ResizeObserver | null = null;
+      let stopTimer = 0;
+      const stopSettle = () => {
+        userInteracted = true;
+        ro?.disconnect();
+        ro = null;
+        if (stopTimer) {
+          window.clearTimeout(stopTimer);
+          stopTimer = 0;
+        }
+      };
+      const onScroll = () => {
+        if (!host) return;
+        if (expectedScrollTop !== null && Math.abs(host.scrollTop - expectedScrollTop) <= 4) {
+          expectedScrollTop = null;
+          return;
+        }
+        expectedScrollTop = null;
+        stopSettle();
+      };
+      host?.addEventListener("wheel", stopSettle, { passive: true });
+      host?.addEventListener("pointerdown", stopSettle, { passive: true });
+      host?.addEventListener("touchstart", stopSettle, { passive: true });
+      host?.addEventListener("scroll", onScroll, { passive: true });
+
+      // Position synchronously before first paint (zero top-of-doc -> target-line jump!)
+      pmEditorRef.current?.scrollToLine(ctxStartLine, { instant: true, flash: true });
+      expectedScrollTop = host?.scrollTop ?? null;
+
+      // If async KaTeX / Mermaid / syntax layout changes content height shortly after mount,
+      // re-center silently without re-triggering flash animation or touching outer ancestors.
+      let lastHeight = host?.scrollHeight ?? 0;
+      if (host && typeof ResizeObserver !== "undefined" && host.firstElementChild) {
+        ro = new ResizeObserver(() => {
+          if (userInteracted || !host || host.clientHeight === 0) return;
+          if (host.scrollHeight !== lastHeight) {
+            lastHeight = host.scrollHeight;
+            pmEditorRef.current?.scrollToLine(ctxStartLine, { instant: true, flash: false });
+            expectedScrollTop = host.scrollTop;
+          }
+        });
+        ro.observe(host.firstElementChild);
+        stopTimer = window.setTimeout(stopSettle, 420);
+      }
+
+      return () => {
+        host?.removeEventListener("wheel", stopSettle);
+        host?.removeEventListener("pointerdown", stopSettle);
+        host?.removeEventListener("touchstart", stopSettle);
+        host?.removeEventListener("scroll", onScroll);
+        ro?.disconnect();
+        if (stopTimer) window.clearTimeout(stopTimer);
+      };
+    }, [showRenderedMd, ctxRelPath, ctxFocusKey, ctxStartLine, ctxFullCode, ctxCodeRef]);
 
     useEffect(() => {
       const view = viewRef.current;
@@ -596,8 +746,9 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     }, [viewMode]);
 
     useEffect(() => {
-      const el = crumbRef.current?.querySelector<HTMLElement>(".emde-ctx-crumb-btn.is-current");
-      el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const container = crumbRef.current;
+      const el = container?.querySelector<HTMLElement>(".emde-ctx-crumb-btn.is-current") ?? null;
+      scrollElementHorizontalWithinContainer(el, container);
     }, [contextHistory.index, contextHistory.entries.length]);
 
     // Lightweight 1-line inline syntax renderer solely for MacroBitCard's expanded expression
@@ -701,25 +852,57 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
 
         <div className="emde-ctx-source-card is-full">
           <div className="emde-ctx-source-meta">
-            <span className="emde-prop-kv-path" title={displayCtxRelPath}>
+            <span
+              className="emde-prop-kv-path"
+              title={
+                currentCtx.location.filePath && !currentCtx.location.filePath.startsWith("<")
+                  ? currentCtx.location.filePath
+                  : displayCtxRelPath
+              }
+            >
               {isVirtualMacroCtx
                 ? displayCtxRelPath
                 : `${displayCtxRelPath} : L${currentCtx.location.startLine}`}
             </span>
             <div className="emde-ctx-source-tools">
-              <span className="emde-prop-tag" data-testid="ctx-engine-tag">
-                {currentCtx.location.sourceEngine === "clangd" ? "clangd" : "TS"}
-              </span>
-              <button
-                type="button"
-                className={`emde-ctx-tool-btn ${wrapCode ? "active" : ""}`}
-                data-testid="ctx-wrap-toggle"
-                onClick={() => setWrapCode((v) => !v)}
-                title="折行"
-                aria-label="切换自动折行"
-              >
-                <WrapText size={13} />
-              </button>
+              {isMarkdownCtx ? (
+                <div className="emde-ctx-mode-seg" role="group" aria-label="Markdown 视图模式">
+                  <button
+                    type="button"
+                    className={`emde-ctx-mode-btn ${mdViewMode === "rendered" ? "active" : ""}`}
+                    data-testid="ctx-md-mode-rendered"
+                    aria-pressed={mdViewMode === "rendered"}
+                    onClick={() => setMdViewMode("rendered")}
+                  >
+                    渲染
+                  </button>
+                  <button
+                    type="button"
+                    className={`emde-ctx-mode-btn ${mdViewMode === "source" ? "active" : ""}`}
+                    data-testid="ctx-md-mode-source"
+                    aria-pressed={mdViewMode === "source"}
+                    onClick={() => setMdViewMode("source")}
+                  >
+                    源码
+                  </button>
+                </div>
+              ) : (
+                <span className="emde-prop-tag" data-testid="ctx-engine-tag">
+                  {currentCtx.location.sourceEngine === "clangd" ? "clangd" : "TS"}
+                </span>
+              )}
+              {!showRenderedMd && (
+                <button
+                  type="button"
+                  className={`emde-ctx-tool-btn ${wrapCode ? "active" : ""}`}
+                  data-testid="ctx-wrap-toggle"
+                  onClick={() => setWrapCode((v) => !v)}
+                  title="折行"
+                  aria-label="切换自动折行"
+                >
+                  <WrapText size={13} />
+                </button>
+              )}
               <button
                 type="button"
                 className={`emde-ctx-tool-btn ${isExpandedWidth ? "active" : ""}`}
@@ -732,9 +915,36 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
               </button>
             </div>
           </div>
+          {shouldRenderMdPreview && (
+            <div
+              ref={pmHostRef}
+              className="emde-ctx-md-rendered"
+              data-testid="ctx-md-rendered"
+              style={showRenderedMd ? undefined : { display: "none" }}
+            >
+              <ProseMirrorEditor
+                readOnly
+                docKey={ctxRelPath}
+                markdown={ctxFullCode}
+                theme={theme}
+                viewMode={viewMode}
+                f8Highlights={f8Highlights}
+                onToggleF8Term={onToggleF8Term}
+                onClearAllF8={onClearAllF8}
+                onOpenContextMenu={onOpenContextMenu}
+                onOpenLightbox={onOpenLightbox}
+                onOpenLink={onOpenLink}
+                onOpenSymbolContext={onOpenSymbolContext}
+                onFindReferences={onFindReferences}
+                onTrackSymbol={handleTrackPreviewSymbol}
+                editorRef={pmEditorRef}
+              />
+            </div>
+          )}
           <div
             ref={hostRef}
             className={`emde-ctx-code emde-cm-host is-full ${wrapCode ? "is-wrapped" : ""}`}
+            style={showRenderedMd ? { display: "none" } : undefined}
           />
         </div>
       </div>

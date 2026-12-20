@@ -336,8 +336,35 @@ fn find_param_in_function_declarator(
     None
 }
 
+fn is_top_level_extern_decl(node: Node, source: &[u8]) -> bool {
+    if node.kind() != "declaration" {
+        return false;
+    }
+    let is_top = node.parent().map_or(false, |p| {
+        matches!(
+            p.kind(),
+            "translation_unit" | "preproc_if" | "preproc_ifdef" | "preproc_else"
+        )
+    });
+    if !is_top {
+        return false;
+    }
+    let mut cur = node.walk();
+    let mut has_extern = false;
+    let mut has_init = false;
+    for ch in node.children(&mut cur) {
+        if ch.kind() == "storage_class_specifier" && node_text(ch, source).trim() == "extern" {
+            has_extern = true;
+        } else if ch.kind() == "init_declarator" {
+            has_init = true;
+        }
+    }
+    has_extern && !has_init
+}
+
 fn find_first_ast_decl(node: Node, source: &[u8], var_name: &str) -> Option<LocalDeclInfo> {
     if matches!(node.kind(), "declaration" | "parameter_declaration")
+        && !is_top_level_extern_decl(node, source)
         && decl_declares_name(node, source, var_name)
     {
         return Some(LocalDeclInfo {

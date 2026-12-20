@@ -181,6 +181,7 @@ uint16_t ccr_abc[3];
         signature: "typedef struct {".to_string(),
         context_lines: build_context_lines(header, 2, 8, 50),
         source_engine: "tree-sitter".to_string(),
+        language: None,
     };
     let peek_st = build_symbol_peek_info(
         "FocMotorConfig_t",
@@ -226,6 +227,7 @@ uint16_t ccr_abc[3];
         signature: "uint16_t phase_r_mohm; /* 相电阻 (mOhm) */".to_string(),
         context_lines: build_context_lines(header, 4, 4, 50),
         source_engine: "tree-sitter".to_string(),
+        language: None,
     };
     let peek_fld = build_symbol_peek_info(
         "phase_r_mohm",
@@ -256,6 +258,7 @@ uint16_t ccr_abc[3];
         signature: "uint32_t mode : 3;".to_string(),
         context_lines: build_context_lines(header, 6, 6, 50),
         source_engine: "tree-sitter".to_string(),
+        language: None,
     };
     let peek_bf = build_symbol_peek_info(
         "mode",
@@ -283,6 +286,7 @@ uint16_t ccr_abc[3];
         signature: "uint16_t ccr_abc[3];".to_string(),
         context_lines: build_context_lines(header, 7, 7, 50),
         source_engine: "tree-sitter".to_string(),
+        language: None,
     };
     let peek_arr_fld = build_symbol_peek_info(
         "ccr_abc",
@@ -381,6 +385,7 @@ uint16_t raw_angle;
         signature: "uint32_t reg_snapshot = 0x000000A1U;".to_string(),
         context_lines: build_context_lines(fn_src, 2, 2, 50),
         source_engine: "tree-sitter".to_string(),
+        language: None,
     };
     let peek_init = build_symbol_peek_info(
         "reg_snapshot",
@@ -409,6 +414,7 @@ uint16_t raw_angle;
         signature: "uint16_t raw_angle;".to_string(),
         context_lines: build_context_lines(fn_src, 3, 3, 50),
         source_engine: "tree-sitter".to_string(),
+        language: None,
     };
     let peek_uninit = build_symbol_peek_info(
         "raw_angle",
@@ -564,4 +570,297 @@ fn resolves_c_include_headers_across_include_dirs_and_siblings() {
     .is_none());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolves_cross_language_asm_linker_and_keil_inline_asm_symbols_and_peeks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("firmware/Core/Startup")).unwrap();
+    fs::create_dir_all(root.join("firmware/Core/Src")).unwrap();
+
+    let asm_src = r#"/* Startup */
+    .equ SCB_CPACR_ADDR, 0xE000ED88 ; FPU CPACR
+    .section .isr_vector, "a", %progbits
+g_pfnVectors:
+    .word _estack
+    .word Reset_Handler
+
+    .section .text.Reset_Handler
+    .type Reset_Handler, %function
+Reset_Handler: /* 复位入口 */
+    ldr r0, =_estack
+    bl  FOC_StepCurrentLoop
+    bx  lr
+    .size Reset_Handler, .-Reset_Handler
+
+SysTick_Handler PROC
+    push {r0-r3, lr}
+    pop  {r0-r3, pc}
+    ENDP
+"#;
+    let ld_src = r#"ENTRY(Reset_Handler)
+_estack = ORIGIN(RAM) + LENGTH(RAM); /* 主栈顶 */
+_Min_Heap_Size = 0x400;
+
+MEMORY
+{
+  RAM   (xrw) : ORIGIN = 0x20000000, LENGTH = 128K
+  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 1024K
+}
+"#;
+    let c_src = r#"extern uint32_t _estack;
+
+void FOC_StepCurrentLoop(void) {
+    (void)_estack;
+}
+
+__asm void PendSV_Handler(void) {
+    MRS r0, psp
+    BX  lr
+}
+"#;
+    fs::write(root.join("firmware/Core/Startup/startup.S"), asm_src).unwrap();
+    fs::write(root.join("firmware/STM32F407VG_FLASH.ld"), ld_src).unwrap();
+    fs::write(root.join("firmware/Core/Src/foc_core.c"), c_src).unwrap();
+
+    let abi = AbiSpec::default();
+    let defines = HashMap::new();
+
+    // 1. `_estack` in C (`extern uint32_t _estack;`) defers to Linker Script and evaluates `ORIGIN(RAM)+LENGTH(RAM)`
+    let estack_loc = find_symbol_in_project(root, None, "_estack", Some(c_src), "c")
+        .expect("should resolve _estack to .ld");
+    assert_eq!(estack_loc.rel_path, "firmware/STM32F407VG_FLASH.ld");
+    let estack_peek = build_symbol_peek_info(
+        "_estack",
+        Some(&estack_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        Some(c_src),
+    )
+    .expect("should build _estack peek");
+    assert_eq!(estack_peek.numeric_value, Some(0x2002_0000));
+    assert_eq!(estack_peek.scope_label.as_deref(), Some("STM32F407VG_FLASH.ld"));
+    assert_eq!(estack_peek.meta_right.as_deref(), Some("linker"));
+    assert_eq!(estack_peek.doc_comment.as_deref(), Some("主栈顶"));
+
+    // 2. `RAM` MEMORY region resolves with origin address + `MEMORY · 128K`
+    let ram_loc = find_symbol_in_project(root, None, "RAM", Some(ld_src), "ld")
+        .expect("should resolve RAM region");
+    assert_eq!(ram_loc.kind, "region");
+    let ram_peek = build_symbol_peek_info(
+        "RAM",
+        Some(&ram_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        Some(ld_src),
+    )
+    .unwrap();
+    assert_eq!(ram_peek.numeric_value, Some(0x2000_0000));
+    assert_eq!(ram_peek.meta_right.as_deref(), Some("MEMORY · 128K"));
+
+    // 3. `Reset_Handler` from `.ld` resolves to `.S` as function with doc comment
+    let reset_loc = find_symbol_in_project(root, None, "Reset_Handler", Some(ld_src), "ld")
+        .expect("should resolve Reset_Handler");
+    assert_eq!(reset_loc.rel_path, "firmware/Core/Startup/startup.S");
+    assert_eq!(reset_loc.kind, "function");
+    let reset_peek = build_symbol_peek_info(
+        "Reset_Handler",
+        Some(&reset_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        Some(ld_src),
+    )
+    .unwrap();
+    assert_eq!(reset_peek.kind, "fn");
+    assert_eq!(reset_peek.meta_right.as_deref(), Some("asm"));
+    assert_eq!(reset_peek.doc_comment.as_deref(), Some("复位入口"));
+
+    // 4. Data label `g_pfnVectors`, `.equ` constant `SCB_CPACR_ADDR`, Keil `SysTick_Handler PROC`, Keil C `__asm` fn
+    let vec_loc = find_symbol_in_project(root, None, "g_pfnVectors", None, "asm").unwrap();
+    assert_eq!(vec_loc.kind, "variable");
+
+    let equ_loc = find_symbol_in_project(root, None, "SCB_CPACR_ADDR", None, "asm").unwrap();
+    let equ_peek = build_symbol_peek_info(
+        "SCB_CPACR_ADDR",
+        Some(&equ_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(equ_peek.numeric_value, Some(0xE000_ED88));
+    assert_eq!(equ_peek.doc_comment.as_deref(), Some("FPU CPACR"));
+
+    let proc_loc = find_symbol_in_project(root, None, "SysTick_Handler", None, "asm").unwrap();
+    assert_eq!(proc_loc.kind, "function");
+    assert!(proc_loc.end_line > proc_loc.start_line);
+
+    let pendsv_loc = find_symbol_in_project(root, None, "PendSV_Handler", Some(c_src), "c")
+        .expect("should index Keil __asm function");
+    assert_eq!(pendsv_loc.kind, "function");
+    assert_eq!(pendsv_loc.rel_path, "firmware/Core/Src/foc_core.c");
+
+    // 5. `extract_symbol_source` supports ASM & LD anchors + `list_project_symbols` enumerates all 3 languages
+    let (s, e, snip) = extract_symbol_source("asm", asm_src, "Reset_Handler").unwrap();
+    assert!(e > s && snip.contains("Reset_Handler:") && snip.contains(".size Reset_Handler"));
+    let (_, _, ld_snip) = extract_symbol_source("ld", ld_src, "_estack").unwrap();
+    assert!(ld_snip.contains("ORIGIN(RAM)"));
+
+    let summary_names: Vec<String> = list_project_symbols(root, None, 100)
+        .into_iter()
+        .map(|x| x.name)
+        .collect();
+    assert!(summary_names.contains(&"Reset_Handler".to_string()));
+    assert!(summary_names.contains(&"_estack".to_string()));
+    assert!(summary_names.contains(&"PendSV_Handler".to_string()));
+}
+
+#[test]
+fn resolves_file_local_asm_labels_snippet_language_and_sysinc_stdint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("firmware/Core/Startup")).unwrap();
+    fs::create_dir_all(root.join(".emde/cache/sysinc")).unwrap();
+    fs::write(
+        root.join(".emde/cache/sysinc/stdint.h"),
+        "typedef unsigned int uint32_t;\n",
+    )
+    .unwrap();
+
+    let startup_a = r#"Reset_Handler:
+    bge .Lenter_main
+.Lenter_main: /* 进入主入口 */
+    bl  main
+    b   .
+"#;
+    let startup_b = r#"Other_Handler:
+.Lenter_main:
+    bx lr
+"#;
+    fs::write(root.join("firmware/Core/Startup/startup_a.S"), startup_a).unwrap();
+    fs::write(root.join("firmware/Core/Startup/startup_b.S"), startup_b).unwrap();
+
+    let abi = AbiSpec::default();
+    let defines = HashMap::new();
+
+    // 1. `.Lenter_main` resolves strictly inside its own anchored `.S` file (never leaks into project symbol list)
+    let local_loc = find_symbol_in_project_at(
+        root,
+        None,
+        ".Lenter_main",
+        Some(startup_a),
+        "asm",
+        Some(2),
+        Some(9),
+        Some("firmware/Core/Startup/startup_a.S"),
+        Some(1),
+    )
+    .expect("should resolve file-local .Lenter_main");
+    assert_eq!(local_loc.rel_path, "firmware/Core/Startup/startup_a.S");
+    assert_eq!(local_loc.kind, "label");
+    assert_eq!(local_loc.start_line, 3);
+    let local_peek = build_symbol_peek_info(
+        ".Lenter_main",
+        Some(&local_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        Some(startup_a),
+    )
+    .expect("should build .Lenter_main peek");
+    assert_eq!(local_peek.kind, "fn");
+    assert_eq!(local_peek.meta_right.as_deref(), Some("local"));
+    assert_eq!(local_peek.doc_comment.as_deref(), Some("进入主入口"));
+
+    // `.L*` labels must NEVER pollute global Ctrl+K symbol list
+    let listed: Vec<String> = list_project_symbols(root, None, 100)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(!listed.iter().any(|n| n.starts_with(".L")));
+
+    // 2. Unanchored inline ASM snippet preserves `language: Some("asm")` and produces ASM peek
+    let inline_asm = "SysTick_Handler PROC\n    EXPORT SysTick_Handler\n    ENDP\n";
+    let snip_loc = find_symbol_in_project(root, None, "SysTick_Handler", Some(inline_asm), "asm")
+        .expect("should resolve inline ASM symbol");
+    assert_eq!(snip_loc.rel_path, "当前代码块");
+    assert_eq!(snip_loc.language.as_deref(), Some("asm"));
+    let snip_peek = build_symbol_peek_info(
+        "SysTick_Handler",
+        Some(&snip_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        Some(inline_asm),
+    )
+    .expect("should build inline ASM peek");
+    assert_eq!(snip_peek.kind, "fn");
+    assert_eq!(snip_peek.meta_right.as_deref(), Some("asm"));
+
+    // 3. `uint32_t` resolves cleanly via configured `system_include_dirs` (Route B unified search),
+    //    displaying friendly `sysinc/stdint.h` and preferring real toolchain headers when present.
+    let c_snip = "static inline uint32_t foo(void) {\n    uint32_t x = 0U;\n    return x;\n}\n";
+    let sysinc_dir = root
+        .join(".emde/cache/sysinc")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let u32_loc = find_symbol_in_project_with_dirs(
+        root,
+        None,
+        "uint32_t",
+        Some(c_snip),
+        "c",
+        None,
+        None,
+        None,
+        None,
+        &[],
+        &[sysinc_dir.clone()],
+    )
+    .expect("should resolve uint32_t via configured system_include_dirs");
+    assert_eq!(u32_loc.rel_path, "sysinc/stdint.h");
+    assert_eq!(u32_loc.kind, "typedef");
+
+    // External toolchain header directory precedes sysinc shim and displays cleanly as `toolchain/stdint.h`
+    let tc_tmp = tempfile::tempdir().unwrap();
+    fs::write(tc_tmp.path().join("stdint.h"), "typedef unsigned int uint32_t;\n").unwrap();
+    let tc_dir = tc_tmp.path().to_string_lossy().replace('\\', "/");
+    let tc_loc = find_symbol_in_project_with_dirs(
+        root,
+        None,
+        "uint32_t",
+        Some(c_snip),
+        "c",
+        None,
+        None,
+        None,
+        None,
+        &[],
+        &[tc_dir, sysinc_dir],
+    )
+    .expect("should prefer real toolchain header over sysinc shim");
+    assert_eq!(tc_loc.rel_path, "toolchain/stdint.h");
 }

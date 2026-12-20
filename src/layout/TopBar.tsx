@@ -32,6 +32,8 @@ import { buildTabContextMenu } from "@/utils/contextMenuBuilder";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
 
+export type TopBarTab = Pick<OpenTab, "id" | "relPath" | "name" | "dirty">;
+
 interface TopBarProps {
   workspaceName: string;
   sidebarOpen: boolean;
@@ -39,7 +41,7 @@ interface TopBarProps {
   rightSidebarOpen: boolean;
   onToggleRightSidebar: () => void;
   onOpenWorkspace: () => void;
-  tabs: OpenTab[];
+  tabs: TopBarTab[];
   activeTabId: string | null;
   onMoveTab: (id: string, to: number) => void;
   onSelectTab: (id: string) => void;

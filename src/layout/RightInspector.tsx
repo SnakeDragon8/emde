@@ -15,6 +15,7 @@ import type {
   ProofreadIssue,
   StructLayout,
   SymbolLocation,
+  ThemeMode,
   ViewMode,
 } from "@/types/emde";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
@@ -36,8 +37,11 @@ interface RightInspectorProps {
   isExpandedWidth: boolean;
   onToggleExpandWidth: () => void;
   docKey: string;
+  theme: ThemeMode;
   viewMode: ViewMode;
   f8Highlights: F8HighlightEntry[];
+  onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
+  onOpenLink?: (href: string) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;
   activeTab: RightPanelTab;
@@ -76,8 +80,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
     isExpandedWidth,
     onToggleExpandWidth,
     docKey,
+    theme,
     viewMode,
     f8Highlights,
+    onOpenLightbox,
+    onOpenLink,
     onToggleF8Term,
     onClearAllF8,
     activeTab,
@@ -297,8 +304,11 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
               currentCtx={currentCtx}
               contextHistory={contextHistory}
               docKey={docKey}
+              theme={theme}
               viewMode={viewMode}
               f8Highlights={f8Highlights}
+              onOpenLightbox={onOpenLightbox}
+              onOpenLink={onOpenLink}
               isExpandedWidth={isExpandedWidth}
               copiedKey={copiedKey}
               scrollMemoryRef={scrollMemoryRef}

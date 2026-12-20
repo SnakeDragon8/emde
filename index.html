@@ -4,6 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>EMDE — 嵌入式 Markdown 编辑器</title>
+    <script>
+      (function () {
+        try {
+          var r = document.documentElement;
+          var t = localStorage.getItem("emde:theme");
+          if (t === "light" || t === "dark" || t === "sepia") r.setAttribute("data-theme", t);
+          var fp = localStorage.getItem("emde:fontPreset");
+          if (fp === "sans" || fp === "serif" || fp === "mono") r.setAttribute("data-font-preset", fp);
+          var rw = localStorage.getItem("emde:readingWidth");
+          if (rw === "standard" || rw === "wide") r.setAttribute("data-reading-width", rw);
+          var fs = Number(localStorage.getItem("emde:fontSize"));
+          if (Number.isFinite(fs) && fs >= 14 && fs <= 20) {
+            r.style.setProperty("--emde-doc-font-size", fs + "px");
+            r.style.setProperty("--emde-code-font-size", Math.max(13, fs - 1.5) + "px");
+          }
+          var bg = t === "dark" ? "#14171d" : t === "sepia" ? "#ede6d9" : "#f7f8fa";
+          r.style.backgroundColor = bg;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

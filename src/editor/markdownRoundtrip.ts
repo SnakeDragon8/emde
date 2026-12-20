@@ -34,11 +34,11 @@ function fingerprint(node: PMNode, serialized: string): string {
   return `${node.type.name}:${(h >>> 0).toString(16)}:${serialized.length}`;
 }
 
-function attachRoundtripMeta(node: PMNode, rawSource: string | null): PMNode {
+function attachRoundtripMeta(node: PMNode, rawSource: string | null, skipHash = false): PMNode {
   if (!rawSource || !("rawSource" in node.type.spec.attrs!)) {
     return node;
   }
-  const rawHash = computeNodeFingerprint(node);
+  const rawHash = skipHash ? null : computeNodeFingerprint(node);
   const tagged = node.type.create(
     {
       ...node.attrs,
@@ -48,7 +48,9 @@ function attachRoundtripMeta(node: PMNode, rawSource: string | null): PMNode {
     node.content,
     node.marks
   );
-  blockSources.set(tagged, rawSource);
+  if (!skipHash) {
+    blockSources.set(tagged, rawSource);
+  }
   return tagged;
 }
 
@@ -57,10 +59,14 @@ function attachRoundtripMeta(node: PMNode, rawSource: string | null): PMNode {
  * exact raw source slice (and preserving YAML Frontmatter, HTML comments, `#fragment` links,
  * math blocks, and `#emde=` sidecar diagrams).
  */
-export function parseMarkdownToDoc(markdown: string): {
+export function parseMarkdownToDoc(
+  markdown: string,
+  opts?: { readOnly?: boolean }
+): {
   doc: PMNode;
   ctx: RoundtripContext;
 } {
+  const skipHash = Boolean(opts?.readOnly);
   const eol: "\r\n" | "\n" = markdown.includes("\r\n") ? "\r\n" : "\n";
   const trailingNewline = markdown.endsWith("\n");
   const normalized = markdown.replace(/\r\n/g, "\n");
@@ -82,7 +88,7 @@ export function parseMarkdownToDoc(markdown: string): {
       const rawFm = allLines.slice(0, endIdx + 1).join("\n");
       const inner = allLines.slice(1, endIdx).join("\n");
       const fmNode = emdeSchema.nodes.frontmatter.create({ content: inner });
-      topBlocks.push(attachRoundtripMeta(fmNode, rawFm));
+      topBlocks.push(attachRoundtripMeta(fmNode, rawFm, skipHash));
       bodyStartLine = endIdx + 1;
       while (bodyStartLine < allLines.length && allLines[bodyStartLine].trim() === "") {
         bodyStartLine++;
@@ -100,14 +106,14 @@ export function parseMarkdownToDoc(markdown: string): {
     for (const seg of segments) {
       if (seg.kind === "math_block") {
         const node = emdeSchema.nodes.math_block.create({ latex: seg.inner });
-        topBlocks.push(attachRoundtripMeta(node, seg.raw));
+        topBlocks.push(attachRoundtripMeta(node, seg.raw, skipHash));
       } else if (seg.kind === "html_comment") {
         const node = emdeSchema.nodes.html_comment.create({ content: seg.raw.trim() });
-        topBlocks.push(attachRoundtripMeta(node, seg.raw));
+        topBlocks.push(attachRoundtripMeta(node, seg.raw, skipHash));
       } else {
         const segLines = seg.raw.split("\n");
         const tokens = md.parse(seg.raw, {});
-        const nodes = tokensToBlocks(tokens, segLines, true);
+        const nodes = tokensToBlocks(tokens, segLines, true, skipHash);
         topBlocks.push(...nodes);
       }
     }
@@ -218,7 +224,12 @@ function sliceLines(lines: string[], map: [number, number] | null): string | nul
   return lines.slice(start, actualEnd).join("\n");
 }
 
-function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean): PMNode[] {
+function tokensToBlocks(
+  tokens: Token[],
+  segLines: string[],
+  isTopLevel: boolean,
+  skipHash = false
+): PMNode[] {
   const result: PMNode[] = [];
   let i = 0;
 
@@ -230,7 +241,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
       const inlineTok = tokens[i + 1];
       const inlineContent = inlineTok ? parseInlineTokens(inlineTok.children || []) : [];
       let node = emdeSchema.nodes.heading.create({ level }, inlineContent);
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map));
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
       result.push(node);
       i += 3;
       continue;
@@ -244,7 +255,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
       const diagramMatch = tryExtractDiagramEmbed(inlineTok?.children || []);
       if (isTopLevel && diagramMatch) {
         let node = emdeSchema.nodes.diagram_embed.create(diagramMatch);
-        node = attachRoundtripMeta(node, rawSlice);
+        node = attachRoundtripMeta(node, rawSlice, skipHash);
         result.push(node);
         i += 3;
         continue;
@@ -252,7 +263,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
 
       const inlineContent = inlineTok ? parseInlineTokens(inlineTok.children || []) : [];
       let node = emdeSchema.nodes.paragraph.create(null, inlineContent);
-      if (isTopLevel) node = attachRoundtripMeta(node, rawSlice);
+      if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash);
       result.push(node);
       i += 3;
       continue;
@@ -269,7 +280,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
         { language, info, fence, live },
         textNode ? [textNode] : []
       );
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map));
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
       result.push(node);
       i += 1;
       continue;
@@ -277,7 +288,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
 
     if (tok.type === "hr") {
       let node = emdeSchema.nodes.horizontal_rule.create();
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map));
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
       result.push(node);
       i += 1;
       continue;
@@ -286,7 +297,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
     if (tok.type === "html_block") {
       const raw = (isTopLevel ? sliceLines(segLines, tok.map) : null) ?? tok.content.trimEnd();
       let node = emdeSchema.nodes.html_comment.create({ content: raw.trim() });
-      if (isTopLevel) node = attachRoundtripMeta(node, raw);
+      if (isTopLevel) node = attachRoundtripMeta(node, raw, skipHash);
       result.push(node);
       i += 1;
       continue;
@@ -294,12 +305,12 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
 
     if (tok.type === "blockquote_open") {
       const closeIdx = findClosingIndex(tokens, i, "blockquote_open", "blockquote_close");
-      const inner = tokensToBlocks(tokens.slice(i + 1, closeIdx), segLines, false);
+      const inner = tokensToBlocks(tokens.slice(i + 1, closeIdx), segLines, false, skipHash);
       let node = emdeSchema.nodes.blockquote.create(
         null,
         inner.length ? inner : [emdeSchema.nodes.paragraph.create()]
       );
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map));
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
       result.push(node);
       i = closeIdx + 1;
       continue;
@@ -319,7 +330,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
         const order = startAttr ? Number(startAttr) : 1;
         node = emdeSchema.nodes.ordered_list.create({ order }, listItems);
       }
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map));
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
       result.push(node);
       i = closeIdx + 1;
       continue;
@@ -330,7 +341,7 @@ function tokensToBlocks(tokens: Token[], segLines: string[], isTopLevel: boolean
       const rows = parseTableRows(tokens.slice(i + 1, closeIdx));
       if (rows.length > 0) {
         let node = emdeSchema.nodes.table.create(null, rows);
-        if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map));
+        if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
         result.push(node);
       }
       i = closeIdx + 1;

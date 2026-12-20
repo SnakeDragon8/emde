@@ -78,10 +78,21 @@ export interface OutlineItem {
   pos: number;
 }
 
+export type SyntaxNavRole = "symbol" | "include" | "number";
+
 export interface HighlightSpan {
   startByte: number;
   endByte: number;
   kind: string;
+  role?: SyntaxNavRole;
+}
+
+export interface FenceHighlightRequest {
+  language: string;
+  code: string;
+  byteOffset: number;
+  anchorSrc?: string;
+  anchorStartLine?: number;
 }
 
 export interface FoldRange {
@@ -163,13 +174,14 @@ export interface WorkspaceFsEvent {
 }
 
 export interface ProjectCompileInfo {
-  sourceKind: "compile_commands" | "keil_uvprojx" | "iar_ewp" | "none";
+  sourceKind: "compile_commands" | "keil_uvprojx" | "iar_ewp" | "auto_directory" | "none";
   ideProjectPath: string | null;
   compileCommandsPath: string | null;
   compatHeaderPath: string | null;
   targetTriple: string;
   defines: Array<[string, string]>;
   includeDirs: string[];
+  systemIncludeDirs?: string[];
   fileCount: number;
   regenerated: boolean;
 }
@@ -198,6 +210,7 @@ export interface SymbolLocation {
   signature: string;
   contextLines: ContextLine[];
   sourceEngine: "clangd" | "tree-sitter";
+  language?: string;
 }
 
 export interface SymbolSummary {

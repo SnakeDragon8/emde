@@ -4,6 +4,9 @@
   border-radius: var(--emde-radius-md);
   overflow: hidden;
   border: 1.5px solid transparent;
+  background: var(--emde-bg);
+  contain: layout style paint;
+  isolation: isolate;
   transition: border-color 0.15s;
 }
 
@@ -15,15 +18,21 @@
   width: 100%;
   border: none;
   display: block;
-  background: transparent;
+  background: var(--emde-bg);
   opacity: 0;
   transition:
     opacity var(--emde-motion-duration) var(--emde-motion-ease),
-    height var(--emde-motion-expand) var(--emde-motion-ease);
+    height var(--emde-motion-expand) var(--emde-motion-ease),
+    filter 0.14s ease;
 }
 
 .emde-sandbox-iframe.is-ready {
   opacity: 1;
+}
+
+:root[data-theme="dark"] .emde-sandbox-iframe[data-dark-adapt="invert"] {
+  background: #ffffff;
+  filter: invert(0.88) hue-rotate(180deg) saturate(1.08);
 }
 
 .emde-passthrough-shield {
@@ -51,6 +60,19 @@
   display: block;
   max-width: 100%;
   margin: 0 auto;
+  transition: filter 0.14s ease;
+}
+
+:root[data-theme="dark"] .emde-diagram-fallback img[data-dark-adapt="invert"] {
+  filter: invert(0.88) hue-rotate(180deg) saturate(1.1);
+}
+
+:root[data-theme="dark"] .emde-diagram-fallback img[data-dark-adapt="dim"] {
+  filter: brightness(0.88) contrast(1.04);
+}
+
+:root[data-theme="dark"] .emde-diagram-fallback img[data-dark-adapt="dim"]:hover {
+  filter: brightness(1);
 }
 
 /* Mermaid & Math */
@@ -275,7 +297,7 @@
 .emde-math-input-wrap.is-inline .emde-math-hl-clip {
   top: 50%;
   bottom: auto;
-  height: 28px;
+  height: 34px;
   transform: translateY(-50%);
 }
 
@@ -283,7 +305,7 @@
 .emde-math-editor-inline,
 .emde-math-editor-block {
   font-family: var(--emde-font-mono);
-  font-size: var(--emde-ui-mono-base);
+  font-size: calc(var(--emde-code-font-size) + 1px);
   font-weight: 500;
   line-height: 1.65;
   padding: 3px 4px;
@@ -335,7 +357,7 @@
 }
 
 .emde-math-editor-inline {
-  height: 28px;
+  height: 34px;
   align-self: center;
 }
 

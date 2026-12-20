@@ -629,8 +629,8 @@
 }
 
 .emde-math-popover-inline {
-  width: min(400px, calc(100vw - 24px));
-  height: 48px;
+  width: min(440px, calc(100vw - 24px));
+  height: 54px;
 }
 
 .emde-math-tools {
@@ -1107,6 +1107,7 @@
   position: fixed;
   top: 16px;
   right: 20px;
+  z-index: 3;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1318,27 +1319,52 @@
 }
 
 .emde-lightbox-stage {
-  max-width: 90vw;
-  max-height: 84vh;
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  width: 100vw;
+  height: 100vh;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
   user-select: none;
+  touch-action: none;
+  cursor: default;
+}
+
+.emde-lightbox-stage.is-zoomed {
+  cursor: grab;
+}
+
+.emde-lightbox-stage.is-dragging {
+  cursor: grabbing;
 }
 
 .emde-lightbox-stage img {
-  max-width: 88vw;
-  max-height: 82vh;
+  max-width: 90vw;
+  max-height: 84vh;
   border-radius: 8px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-  transition: transform 0.12s ease-out;
-  pointer-events: none;
+  transition: transform 0.12s ease-out, filter 0.14s ease;
+  transform-origin: center center;
+  cursor: grab;
+}
+
+.emde-lightbox-stage.is-dragging img {
+  transition: filter 0.14s ease;
+  cursor: grabbing;
+}
+
+:root[data-theme="dark"] .emde-lightbox-stage img[data-dark-adapt="invert"] {
+  filter: invert(0.88) hue-rotate(180deg) saturate(1.1);
 }
 
 .emde-lightbox-caption {
   position: fixed;
   bottom: 18px;
+  z-index: 2;
+  pointer-events: none;
   color: rgba(240, 244, 252, 0.82);
   font-size: 12.5px;
   padding: 4px 12px;

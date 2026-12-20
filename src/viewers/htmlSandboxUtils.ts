@@ -1,49 +1,139 @@
 import type { ThemeMode } from "@/types/emde";
+import {
+  shouldAutoAdaptSandboxInDark,
+  type MediaDarkOverride,
+  type SandboxDarkMode,
+} from "@/utils/darkMediaAdapt";
 
 export interface BuiltSandboxDoc {
   srcdoc: string;
   nonce: string;
   blockedExternalUrls: string[];
+  /** Effective dark-mode presentation for this sandbox ("native" in light/sepia or theme-aware dark). */
+  darkAdapt: SandboxDarkMode;
+  /** True when this HTML/SVG hardcodes light-only colors and benefits from dark-mode adaptation. */
+  autoDarkCandidate: boolean;
 }
 
 const EXTERNAL_TAG_RE =
   /<(script|link)\b[^>]*\b(?:src|href)\s*=\s*["'](https?:\/\/[^"']+)["'][^>]*>(?:<\/script>)?/gi;
 
+const HAS_CJK_SANS_RE =
+  /(?:HarmonyOS Sans|Noto Sans SC|Source Han Sans|PingFang SC|Hiragino Sans GB|Microsoft YaHei|WenQuanYi)/i;
+// Unquoted ASCII CSS <ident> sequences work safely inside <style>, style="...", style='...', and SVG attributes.
+const CJK_FALLBACK_IDENT =
+  "HarmonyOS Sans SC, Noto Sans SC, PingFang SC, Microsoft YaHei UI";
+
+function injectCjkBeforeMonospace(css: string): string {
+  return css.replace(
+    /(font-family\s*:\s*)([^;}\n]+?\bmonospace\b)/gi,
+    (full, prefix: string, value: string) => {
+      if (HAS_CJK_SANS_RE.test(value)) return full;
+      return `${prefix}${value.replace(/\bmonospace\b/i, `${CJK_FALLBACK_IDENT}, monospace`)}`;
+    }
+  );
+}
+
+/**
+ * Prevent Windows WebView2 from falling back to jagged SimSun (新宋体) whenever
+ * an HTML/SVG snippet declares `font-family: ..., monospace` without a CJK sans fallback.
+ */
+export function patchSandboxMonospaceCjkFallback(html: string): string {
+  // 1) <style>...</style> blocks
+  let out = html.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
+    (_full, open: string, body: string, close: string) =>
+      `${open}${injectCjkBeforeMonospace(body)}${close}`
+  );
+  // 2) Inline style="..." and style='...' attributes
+  out = out.replace(
+    /(style\s*=\s*")([^"]*)(")/gi,
+    (_full, open: string, body: string, close: string) =>
+      `${open}${injectCjkBeforeMonospace(body)}${close}`
+  );
+  out = out.replace(
+    /(style\s*=\s*')([^']*)(')/gi,
+    (_full, open: string, body: string, close: string) =>
+      `${open}${injectCjkBeforeMonospace(body)}${close}`
+  );
+  // 3) SVG font-family="..." / font-family='...' attributes
+  out = out.replace(
+    /(font-family\s*=\s*)(["'])([^"']*?\bmonospace\b[^"']*)\2/gi,
+    (full, prefix: string, q: string, value: string) => {
+      if (HAS_CJK_SANS_RE.test(value)) return full;
+      return `${prefix}${q}${value.replace(/\bmonospace\b/i, `${CJK_FALLBACK_IDENT}, monospace`)}${q}`;
+    }
+  );
+  return out;
+}
+
 export function buildSandboxedSrcdoc(
   rawHtml: string,
   lang: "html" | "svg",
-  theme: ThemeMode
+  theme: ThemeMode,
+  darkOverride?: MediaDarkOverride
 ): BuiltSandboxDoc {
   const nonce = `emde_${Math.random().toString(36).slice(2, 10)}`;
   const blockedExternalUrls: string[] = [];
 
-  const sanitized = rawHtml.replace(EXTERNAL_TAG_RE, (_full, _tag, url: string) => {
-    blockedExternalUrls.push(url);
-    return `<!-- blocked: ${url} -->`;
-  });
+  const sanitized = patchSandboxMonospaceCjkFallback(
+    rawHtml.replace(EXTERNAL_TAG_RE, (_full, _tag, url: string) => {
+      blockedExternalUrls.push(url);
+      return `<!-- blocked: ${url} -->`;
+    })
+  );
+
+  const autoDarkCandidate = shouldAutoAdaptSandboxInDark(sanitized, lang);
+  let darkAdapt: SandboxDarkMode = "native";
+  if (theme === "dark") {
+    if (darkOverride === "invert") darkAdapt = "invert";
+    else if (darkOverride === "original") darkAdapt = "original";
+    else darkAdapt = autoDarkCandidate ? "invert" : "native";
+  }
+
+  // Light-only external HTML/SVG needs a light base canvas so either:
+  // - `invert` cleanly maps white paper -> dark surface and black ink -> light ink, or
+  // - `original` preserves full legibility of dark text instead of black-on-black.
+  const useLightBaseInDark =
+    theme === "dark" &&
+    (darkAdapt === "invert" || (darkAdapt === "original" && autoDarkCandidate));
+  const effectivePalette: ThemeMode = useLightBaseInDark ? "light" : theme;
 
   const themeVars =
-    theme === "dark"
+    effectivePalette === "dark"
       ? `--emde-bg:#121419;--emde-surface:#171a22;--emde-fg:#dfe3ec;--emde-muted:#7f8798;--emde-border:#232834;--emde-accent:#58a6ff;`
-      : theme === "sepia"
+      : effectivePalette === "sepia"
       ? `--emde-bg:#f8f4ec;--emde-surface:#f0e9dc;--emde-fg:#2c261f;--emde-muted:#7a6f60;--emde-border:#e2d9c8;--emde-accent:#2c5d8f;`
       : `--emde-bg:#fcfcfd;--emde-surface:#f5f7fa;--emde-fg:#1d2430;--emde-muted:#6e7787;--emde-border:#e6e8ee;--emde-accent:#2563eb;`;
 
+  const colorScheme = effectivePalette === "dark" ? "dark" : "light";
+  const baseBg = darkAdapt === "invert" ? "#ffffff" : "var(--emde-bg)";
+
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none';">`;
+
+  const darkSmoothing =
+    effectivePalette === "dark" ? "-webkit-font-smoothing: antialiased;" : "";
 
   const themeStyle = `<style data-emde-injected="true">
 :root {
+  color-scheme: ${colorScheme};
   ${themeVars}
-  --emde-font-sans: "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", "Segoe UI Variable Text", system-ui, sans-serif;
-  --emde-font-mono: "JetBrains Mono", "JetBrainsMono NF", "Cascadia Code", Consolas, monospace;
+  --emde-font-sans: "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif;
+  --emde-font-mono: "JetBrains Mono", "JetBrainsMono NF", "Cascadia Code", Consolas, "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", monospace;
 }
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--emde-bg);
+  background: ${baseBg};
   color: var(--emde-fg);
   font-family: var(--emde-font-sans);
+  text-rendering: optimizeLegibility;
+  ${darkSmoothing}
   overflow-x: auto;
+}
+button, input, select, textarea {
+  color: inherit;
+  font-family: inherit;
 }
 svg { max-width: 100%; height: auto; }
 </style>`;
@@ -69,7 +159,7 @@ svg { max-width: 100%; height: auto; }
 
   let srcdoc: string;
   if (lang === "svg" && !/<html[\s>]/i.test(sanitized)) {
-    srcdoc = `<!doctype html><html><head><meta charset="utf-8">${cspMeta}${themeStyle}</head><body style="padding:12px;display:flex;justify-content:center;">${sanitized}${resizeScript}</body></html>`;
+    srcdoc = `<!doctype html><html data-emde-theme="${effectivePalette}"><head><meta charset="utf-8">${cspMeta}${themeStyle}</head><body style="padding:12px;display:flex;justify-content:center;">${sanitized}${resizeScript}</body></html>`;
   } else if (/<head[\s>]/i.test(sanitized)) {
     srcdoc = sanitized
       .replace(/<head([\s>])/i, `<head$1${cspMeta}${themeStyle}`)
@@ -78,10 +168,10 @@ svg { max-width: 100%; height: auto; }
       srcdoc += resizeScript;
     }
   } else {
-    srcdoc = `<!doctype html><html><head><meta charset="utf-8">${cspMeta}${themeStyle}</head><body>${sanitized}${resizeScript}</body></html>`;
+    srcdoc = `<!doctype html><html data-emde-theme="${effectivePalette}"><head><meta charset="utf-8">${cspMeta}${themeStyle}</head><body>${sanitized}${resizeScript}</body></html>`;
   }
 
-  return { srcdoc, nonce, blockedExternalUrls };
+  return { srcdoc, nonce, blockedExternalUrls, darkAdapt, autoDarkCandidate };
 }
 
 export async function generateStaticFallbackPng(
