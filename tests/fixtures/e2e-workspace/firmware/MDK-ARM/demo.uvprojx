@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Project>
+  <Targets><Target>
+    <TargetName>STM32F407_UART_DMA</TargetName>
+    <TargetOption>
+      <TargetCommonOption><Device>STM32F407VGTx</Device></TargetCommonOption>
+      <TargetArmAds><Cads><VariousControls>
+        <Define>USE_HAL_DRIVER, STM32F407xx, UART_DMA_ENABLE=1</Define>
+        <IncludePath>../Core/Inc</IncludePath>
+      </VariousControls></Cads></TargetArmAds>
+    </TargetOption>
+    <Groups><Group><Files>
+      <File><FilePath>../Core/Src/uart.c</FilePath></File>
+    </Files></Group></Groups>
+  </Target></Targets>
+</Project>

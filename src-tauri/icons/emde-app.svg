@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Main silicon body gradient -->
+    <linearGradient id="bodyGrad" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#13263E" />
+      <stop offset="48%" stop-color="#0D192B" />
+      <stop offset="100%" stop-color="#08101D" />
+    </linearGradient>
+
+    <!-- Soft ambient cyan glow inside chip die -->
+    <radialGradient id="dieGlow" cx="370" cy="130" r="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.28" />
+      <stop offset="55%" stop-color="#0284C7" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#0B1526" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Luminous rim highlight -->
+    <linearGradient id="rimGrad" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.68" />
+      <stop offset="45%" stop-color="#1E3A5F" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.52" />
+    </linearGradient>
+
+    <!-- Metallic chip lead pin gradient -->
+    <linearGradient id="pinH" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="50%" stop-color="#7DD3FC" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+    <linearGradient id="pinV" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="50%" stop-color="#7DD3FC" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+
+    <!-- Crisp white-ice gradient for M -->
+    <linearGradient id="mGrad" x1="120" y1="164" x2="290" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#D8EEFF" />
+    </linearGradient>
+
+    <!-- Vivid cyan gradient for arrow & circuit accent -->
+    <linearGradient id="arrowGrad" x1="340" y1="162" x2="395" y2="356" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="55%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+
+    <filter id="softShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020617" flood-opacity="0.55" />
+    </filter>
+  </defs>
+
+  <!-- IC / Chip Lead Pins (3 per side, thick & legible at 16px-256px) -->
+  <g fill="url(#pinV)">
+    <!-- Top pins -->
+    <rect x="164" y="20" width="28" height="44" rx="10" />
+    <rect x="242" y="20" width="28" height="44" rx="10" />
+    <rect x="320" y="20" width="28" height="44" rx="10" />
+    <!-- Bottom pins -->
+    <rect x="164" y="448" width="28" height="44" rx="10" />
+    <rect x="242" y="448" width="28" height="44" rx="10" />
+    <rect x="320" y="448" width="28" height="44" rx="10" />
+  </g>
+  <g fill="url(#pinH)">
+    <!-- Left pins -->
+    <rect x="20" y="164" width="44" height="28" rx="10" />
+    <rect x="20" y="242" width="44" height="28" rx="10" />
+    <rect x="20" y="320" width="44" height="28" rx="10" />
+    <!-- Right pins -->
+    <rect x="448" y="164" width="44" height="28" rx="10" />
+    <rect x="448" y="242" width="44" height="28" rx="10" />
+    <rect x="448" y="320" width="44" height="28" rx="10" />
+  </g>
+
+  <!-- Main Chip Package Squircle -->
+  <rect x="52" y="52" width="408" height="408" rx="88" fill="url(#bodyGrad)" stroke="url(#rimGrad)" stroke-width="10" />
+  <rect x="57" y="57" width="398" height="398" rx="83" fill="url(#dieGlow)" />
+
+  <!-- Subtle Inner Die Frame & PCB Corner Trace -->
+  <rect x="86" y="86" width="340" height="340" rx="56" fill="none" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="4" />
+
+  <!-- Pin-1 Orientation Dot (classic IC notch cue, top-left) -->
+  <circle cx="122" cy="122" r="12" fill="#22D3EE" fill-opacity="0.88" />
+  <!-- Subtle bottom-right trace -->
+  <path d="M 340 426 L 340 398 L 368 370 L 394 370" fill="none" stroke="#22D3EE" stroke-opacity="0.34" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="394" cy="370" r="7" fill="#38BDF8" fill-opacity="0.72" />
+
+  <!-- Hero Emblem: Bold Geometric M + Down Arrow (M↓) -->
+  <g filter="url(#softShadow)">
+    <!-- Crisp Geometric M (balanced left spacing, clean separation from arrow) -->
+    <path
+      d="M 110 342 L 110 174 C 110 166 116 160 124 160 L 146 160 C 152 160 157 163 160 169 L 196 234 L 232 169 C 235 163 240 160 246 160 L 268 160 C 276 160 282 166 282 174 L 282 342 C 282 349 276 354 269 354 L 251 354 C 244 354 239 349 239 342 L 239 246 L 209 300 C 205 307 200 310 196 310 C 192 310 187 307 183 300 L 153 246 L 153 342 C 153 349 148 354 141 354 L 123 354 C 116 354 110 349 110 342 Z"
+      fill="url(#mGrad)"
+    />
+
+    <!-- Bold Markdown Down Arrow ↓ (clear breathing room from M) -->
+    <path
+      d="M 358 176 C 367 176 374 183 374 192 L 374 292 L 395 271 C 401 265 411 265 417 271 C 423 277 423 287 417 293 L 369 341 C 363 347 353 347 347 341 L 299 293 C 293 287 293 277 299 271 C 305 265 315 265 321 271 L 342 292 L 342 192 C 342 183 349 176 358 176 Z"
+      fill="url(#arrowGrad)"
+    />
+  </g>
+</svg>

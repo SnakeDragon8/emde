@@ -546,6 +546,29 @@ fn collect_spans<'a>(
         return;
     }
 
+    // Lex opaque C/C++ `#define` macro bodies (`preproc_arg`) into full pp-token spans with
+    // authoritative navigation roles (`number`, `symbol`) so macro literals & references get
+    // real syntax colors, Ctrl+Hover numeric/macro peek, Ctrl+Click, and Shift+F12.
+    if matches!(lang, SupportedLang::C | SupportedLang::Cpp) && kind == "preproc_arg" {
+        let mut macro_params = HashSet::new();
+        if let Some(parent) = node.parent() {
+            if parent.kind() == "preproc_function_def" {
+                if let Some(params_node) = parent.child_by_field_name("parameters") {
+                    let mut pcur = params_node.walk();
+                    for ch in params_node.children(&mut pcur) {
+                        if ch.kind() == "identifier" {
+                            if let Ok(name) = ch.utf8_text(source) {
+                                macro_params.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        collect_preproc_arg_spans(node, lang, source, globals, &macro_params, out);
+        return;
+    }
+
     // Enter function scope for C/C++ parameter & local variable coloring
     if matches!(lang, SupportedLang::C | SupportedLang::Cpp) && kind == "function_definition" {
         let mut fn_scope = ScopeContext::default();
@@ -816,6 +839,9 @@ fn classify_node<'a>(
                             return Some(("preproc", Some("symbol")));
                         }
                     }
+                    "preproc_params" => {
+                        return Some(("parameter", None));
+                    }
                     "gnu_asm_output_operand" | "gnu_asm_input_operand" => {
                         if parent.child_by_field_name("symbol") == Some(node) {
                             // Symbolic operand alias (`: [pm] "=&r"(var)`) is NOT a C symbol
@@ -884,6 +910,296 @@ fn classify_node<'a>(
             None
         }
         _ => None,
+    }
+}
+
+fn next_non_ws_byte(bytes: &[u8]) -> Option<u8> {
+    bytes.iter().find(|&&b| !b.is_ascii_whitespace()).copied()
+}
+
+/// Lexes an opaque Tree-sitter C/C++ `preproc_arg` leaf (the RHS of `#define`) into non-overlapping,
+/// ascending UTF-8 byte spans following C11/C++ preprocessing token rules (`pp-tokens`), reusing
+/// the exact same C/C++ semantic classifier and authoritative navigation roles (`symbol`/`number`).
+fn collect_preproc_arg_spans<'a>(
+    node: Node<'a>,
+    lang: SupportedLang,
+    source: &'a [u8],
+    globals: &HashSet<&'a str>,
+    macro_params: &HashSet<&'a str>,
+    out: &mut Vec<HighlightSpan>,
+) {
+    let base = node.start_byte();
+    let end = node.end_byte();
+    if end <= base || end > source.len() {
+        return;
+    }
+    let slice = &source[base..end];
+    let text = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+
+        // 1. Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // 2. Line continuation backslash `\`
+        if b == b'\\' {
+            out.push(HighlightSpan::plain(base + i, base + i + 1, "preproc"));
+            i += 1;
+            continue;
+        }
+
+        // 3. Line comment `// ...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(HighlightSpan::plain(base + start, base + i, "comment"));
+            continue;
+        }
+
+        // 4. Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            out.push(HighlightSpan::plain(base + start, base + i, "comment"));
+            continue;
+        }
+
+        // 5. String or char literal (including optional C/C++ encoding prefix `u8`/`u`/`U`/`L`)
+        let str_prefix_len = if b == b'"' || b == b'\'' {
+            Some(0usize)
+        } else if b == b'u'
+            && i + 2 < len
+            && bytes[i + 1] == b'8'
+            && (bytes[i + 2] == b'"' || bytes[i + 2] == b'\'')
+        {
+            Some(2usize)
+        } else if matches!(b, b'L' | b'u' | b'U')
+            && i + 1 < len
+            && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
+        {
+            Some(1usize)
+        } else {
+            None
+        };
+        if let Some(plen) = str_prefix_len {
+            let start = i;
+            let quote = bytes[i + plen];
+            i += plen + 1;
+            while i < len {
+                let ch = bytes[i];
+                if ch == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if ch == quote || ch == b'\n' {
+                    break;
+                }
+            }
+            out.push(HighlightSpan::plain(base + start, base + i, "string"));
+            continue;
+        }
+
+        // 6. Numeric literal (hex, binary, octal, decimal, float, with suffixes like `UL`, `ULL`, `f`)
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X') {
+                i += 2;
+                while i < len {
+                    if bytes[i].is_ascii_hexdigit() || bytes[i] == b'_' {
+                        i += 1;
+                    } else if bytes[i] == b'\''
+                        && i + 1 < len
+                        && bytes[i + 1].is_ascii_hexdigit()
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if i < len && bytes[i] == b'.' && (i + 1 >= len || bytes[i + 1] != b'.') {
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if i < len && matches!(bytes[i], b'p' | b'P') {
+                    i += 1;
+                    if i < len && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+            } else if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'b' | b'B') {
+                i += 2;
+                while i < len {
+                    if matches!(bytes[i], b'0' | b'1' | b'_') {
+                        i += 1;
+                    } else if bytes[i] == b'\'' && i + 1 < len && matches!(bytes[i + 1], b'0' | b'1')
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while i < len {
+                    if bytes[i].is_ascii_digit() || bytes[i] == b'_' {
+                        i += 1;
+                    } else if bytes[i] == b'\'' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if i < len && bytes[i] == b'.' && (i + 1 >= len || bytes[i + 1] != b'.') {
+                    i += 1;
+                    while i < len {
+                        if bytes[i].is_ascii_digit() || bytes[i] == b'_' {
+                            i += 1;
+                        } else if bytes[i] == b'\'' && i + 1 < len && bytes[i + 1].is_ascii_digit()
+                        {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if i < len && matches!(bytes[i], b'e' | b'E') {
+                    let exp_start = i;
+                    i += 1;
+                    if i < len && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    let dig_start = i;
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    if i == dig_start {
+                        i = exp_start;
+                    }
+                }
+            }
+            // Integer / float literal suffixes (`U`, `UL`, `ULL`, `L`, `LL`, `f`, `F`, `z`, `uz`)
+            while i < len && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            out.push(HighlightSpan::with_role(
+                base + start,
+                base + i,
+                "number",
+                Some("number"),
+            ));
+            continue;
+        }
+
+        // 7. Identifier (reusing exact C/C++ semantic classifier + macro parameter awareness)
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let (tok_kind, role) = if macro_params.contains(ident) {
+                ("parameter", None)
+            } else if ident == "void" || is_keyword(lang, ident) {
+                ("keyword", None)
+            } else if is_c_language_primitive(ident) {
+                ("builtin-type", None)
+            } else if is_c_builtin_type(ident) {
+                ("builtin-type", Some("symbol"))
+            } else if ident.ends_with("_t") || ident.ends_with("_TypeDef") {
+                ("type", Some("symbol"))
+            } else if is_upper_macro_name(ident) {
+                ("preproc", Some("symbol"))
+            } else if next_non_ws_byte(&bytes[i..]) == Some(b'(') {
+                ("function", Some("symbol"))
+            } else if globals.contains(ident) || is_embedded_global_name(ident) {
+                ("global", Some("symbol"))
+            } else {
+                ("variable", Some("symbol"))
+            };
+            out.push(HighlightSpan::with_role(
+                base + start,
+                base + i,
+                tok_kind,
+                role,
+            ));
+            continue;
+        }
+
+        // 8. Preprocessor `#` / `##` operators
+        if b == b'#' {
+            let start = i;
+            i += if i + 1 < len && bytes[i + 1] == b'#' { 2 } else { 1 };
+            out.push(HighlightSpan::plain(base + start, base + i, "preproc"));
+            continue;
+        }
+
+        // 9. Multi-char & single-char C/C++ operators and punctuation
+        if b.is_ascii_punctuation() {
+            let start = i;
+            let step = if i + 2 < len
+                && matches!(&bytes[i..i + 3], b"<<=" | b">>=" | b"...")
+            {
+                3
+            } else if i + 1 < len
+                && matches!(
+                    &bytes[i..i + 2],
+                    b"<<"
+                        | b">>"
+                        | b"<="
+                        | b">="
+                        | b"=="
+                        | b"!="
+                        | b"&&"
+                        | b"||"
+                        | b"->"
+                        | b"++"
+                        | b"--"
+                        | b"+="
+                        | b"-="
+                        | b"*="
+                        | b"/="
+                        | b"%="
+                        | b"&="
+                        | b"|="
+                        | b"^="
+                        | b"::"
+                )
+            {
+                2
+            } else {
+                1
+            };
+            i += step;
+            out.push(HighlightSpan::plain(base + start, base + i, "operator"));
+            continue;
+        }
+
+        // 10. Any non-ASCII UTF-8 character (advance by full code point width)
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
 }
 
@@ -1369,5 +1685,68 @@ __asm void PendSV_Handler(void) {
         assert_eq!(find_role("int"), None);
         assert_eq!(find_role("x"), Some("symbol"));
         assert_eq!(find_role("42"), Some("number"));
+    }
+
+    #[test]
+    fn highlights_and_assigns_roles_inside_c_define_macro_bodies() {
+        let code = r#"#include <stdint.h>
+
+#define SPD_FPGA_BASE            (0x60010000UL)
+#define SPD_CNT_GATE_DEFAULT_MS  (1000U)   /* 默认 1.0s */
+#define SPD_STAT_SEQ_MASK        (0x0000FFFFUL)
+#define SPD_STAT_VALID_BIT       (1UL << 16)
+#define SPD_REG_CTRL             (*(volatile uint32_t *)(SPD_FPGA_BASE + 0x08U))
+#define SPD_BIT(n)               (1UL << (n))
+"#;
+        let spans = highlight_code("c", code);
+
+        // Verify strict non-overlapping ascending order
+        for pair in spans.windows(2) {
+            assert!(
+                pair[0].start_byte < pair[0].end_byte && pair[0].end_byte <= pair[1].start_byte,
+                "overlapping/unsorted spans: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let span_of = |needle: &str| {
+            let start = code.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| (s.kind.as_str(), s.role.as_deref()))
+        };
+
+        // Numeric literals inside `#define` bodies MUST be `number` with `role: Some("number")`
+        assert_eq!(span_of("0x60010000UL"), Some(("number", Some("number"))));
+        assert_eq!(span_of("1000U"), Some(("number", Some("number"))));
+        assert_eq!(span_of("0x0000FFFFUL"), Some(("number", Some("number"))));
+        assert_eq!(span_of("1UL"), Some(("number", Some("number"))));
+        assert_eq!(span_of("16"), Some(("number", Some("number"))));
+        assert_eq!(span_of("0x08U"), Some(("number", Some("number"))));
+
+        // Operators, keywords, types, and referenced macros inside `#define` bodies
+        assert_eq!(span_of("<<"), Some(("operator", None)));
+        assert_eq!(span_of("volatile"), Some(("keyword", None)));
+        assert_eq!(span_of("uint32_t"), Some(("builtin-type", Some("symbol"))));
+        let ref_base_pos = code.rfind("SPD_FPGA_BASE").unwrap();
+        let ref_base = spans
+            .iter()
+            .find(|s| s.start_byte == ref_base_pos && s.end_byte == ref_base_pos + 13)
+            .map(|s| (s.kind.as_str(), s.role.as_deref()));
+        assert_eq!(ref_base, Some(("preproc", Some("symbol"))));
+
+        // Function-like macro formal parameter `n` is `parameter` with `role: None` (both in params & body)
+        let def_bit_line = code.find("#define SPD_BIT(n)").unwrap();
+        let param_n_pos = def_bit_line + code[def_bit_line..].find("(n)").unwrap() + 1;
+        let body_n_pos = code.rfind("(n)").unwrap() + 1;
+        for pos in [param_n_pos, body_n_pos] {
+            let sp = spans
+                .iter()
+                .find(|s| s.start_byte == pos && s.end_byte == pos + 1)
+                .map(|s| (s.kind.as_str(), s.role.as_deref()));
+            assert_eq!(sp, Some(("parameter", None)));
+        }
     }
 }

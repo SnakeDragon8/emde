@@ -174,3 +174,63 @@ fn explicit_invalidate_workspace_is_scoped_and_validation_scope_deduplicates_saf
     );
     assert_eq!(evaluate_macro("WS_TAG", &a2).unwrap().numeric_value, Some(100));
 }
+
+#[test]
+fn gbk_headers_verbatim_invalidation_and_uncapped_220_file_scan() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // 1. GBK-encoded header with Chinese comments must decode cleanly instead of being silently skipped
+    let gbk_src = "/* 串口波特率配置 */\n#define GBK_UART_BAUD 115200U\n";
+    let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(gbk_src);
+    fs::write(root.join("gbk_uart.h"), &*gbk_bytes).unwrap();
+
+    // 2. Write 210 filler headers + a late header beyond the old 120/180 caps
+    for i in 0..210 {
+        fs::write(
+            root.join(format!("a_pad_{i:03}.h")),
+            format!("#define PAD_VAL_{i} {i}U\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("z_late_220.h"),
+        "#define LATE_FILE_MACRO 0xCAFEU\ntypedef struct { unsigned int late_field; } LateStruct_t;\n",
+    )
+    .unwrap();
+
+    let defs = collect_project_defines(root, None, &[], None);
+    assert_eq!(
+        evaluate_macro("GBK_UART_BAUD", &defs).and_then(|m| m.numeric_value),
+        Some(115200)
+    );
+    assert_eq!(
+        evaluate_macro("LATE_FILE_MACRO", &defs).and_then(|m| m.numeric_value),
+        Some(0xCAFE),
+        "project macro scan must not silently truncate beyond 180 files"
+    );
+
+    let sym = find_symbol_in_project_at(
+        root,
+        None,
+        "LateStruct_t",
+        None,
+        "c",
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("struct in file #212 must be found");
+    assert_eq!(sym.rel_path, "z_late_220.h");
+
+    // 3. Invalidating with canonicalized path (which has \\?\ prefix on Windows) must evict cache
+    let canon = fs::canonicalize(root).unwrap();
+    let shared1 = collect_project_defines_shared(root, None, &[], None);
+    invalidate_workspace(&canon);
+    let shared2 = collect_project_defines_shared(root, None, &[], None);
+    assert!(
+        !std::sync::Arc::ptr_eq(&shared1, &shared2),
+        "invalidate_workspace with canonical/verbatim path must match cached entries"
+    );
+}

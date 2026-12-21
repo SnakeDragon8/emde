@@ -48,13 +48,24 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
   iframe.srcdoc = built.srcdoc;
   iframe.style.height = `${opts.initialHeight}px`;
 
+  let destroyed = false;
+  let readyRaf = 0;
+  let readyTimer: number | null = null;
   const markReady = () => {
-    iframe.classList.add("is-ready");
+    if (readyTimer !== null) {
+      window.clearTimeout(readyTimer);
+      readyTimer = null;
+    }
+    if (!destroyed) iframe.classList.add("is-ready");
   };
   iframe.addEventListener("load", () => {
-    requestAnimationFrame(markReady);
+    if (readyRaf) cancelAnimationFrame(readyRaf);
+    readyRaf = requestAnimationFrame(() => {
+      readyRaf = 0;
+      markReady();
+    });
   });
-  window.setTimeout(markReady, 180);
+  readyTimer = window.setTimeout(markReady, 180);
 
   const shield = document.createElement("div");
   shield.className = "emde-passthrough-shield";
@@ -117,6 +128,15 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
     autoDarkCandidate: built.autoDarkCandidate,
     deactivate: () => setActive(false),
     destroy: () => {
+      destroyed = true;
+      if (readyRaf) {
+        cancelAnimationFrame(readyRaf);
+        readyRaf = 0;
+      }
+      if (readyTimer !== null) {
+        window.clearTimeout(readyTimer);
+        readyTimer = null;
+      }
       window.removeEventListener("message", messageHandler);
       window.removeEventListener("keydown", keydownEscHandler);
       document.removeEventListener("mousedown", outsideClickHandler);

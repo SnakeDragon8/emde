@@ -1,6 +1,13 @@
 import { fileLanguage } from "@/services/fileLanguage";
 import { isCLikeLang, isSymbolNavigableLang } from "@/codeblock/treeSitterPlugin";
 import { isAsmLocalLabel, isLinkerPath } from "@/utils/asmLdShared";
+import { parseSourceAnchorMeta } from "@/utils/anchorComment";
+import {
+  buildFallbackMacroLocation,
+  formatSymbolOriginLabel,
+  isRealFileOrigin,
+  isSnippetOrDocumentOrigin,
+} from "@/utils/symbolOrigin";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   documentReferences,
@@ -96,8 +103,9 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
   const ctxCodeForStruct = useMemo(() => {
     if (!currentCtxEntry) return null;
-    const rel = currentCtxEntry.location.relPath.toLowerCase();
-    const isCLikePath = rel === "当前代码块" || /\.(c|h|cpp|hpp|cc|hh|cxx)$/.test(rel);
+    const { origin, relPath } = currentCtxEntry.location;
+    const isCLikePath =
+      isSnippetOrDocumentOrigin(origin) || /\.(c|h|cpp|hpp|cc|hh|cxx)$/i.test(relPath);
     if (!isCLikePath) return null;
     const joined = currentCtxEntry.location.contextLines.map((l) => l.text).join("\n");
     return joined.includes("struct") ? joined : null;
@@ -123,7 +131,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     }
     const selAnchorFile =
       selection.kind === "code" && selection.sourceAnchor
-        ? selection.sourceAnchor.match(/emde:src="([^"]+)"/)?.[1] || ""
+        ? parseSourceAnchorMeta(selection.sourceAnchor)?.src || ""
         : "";
     const language = sourceFile && fileLanguage(sourceFile.relPath);
     const selCode = sourceFile
@@ -131,7 +139,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
         ? { code: sourceFile.content, language, label: sourceFile.relPath }
         : null
       : selection.kind === "code" &&
-      ["c", "cpp", "c++", "h", "hpp"].includes(selection.language.toLowerCase()) &&
+      isCLikeLang(selection.language) &&
       selection.code.includes("struct")
         ? {
             code: selection.code,
@@ -145,7 +153,9 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
           code: ctxCodeForStruct,
           language: "c",
           fromContext: true,
-          label: currentCtxEntry?.location.relPath || "当前代码块",
+          label: currentCtxEntry
+            ? formatSymbolOriginLabel(currentCtxEntry.location.origin, currentCtxEntry.location.relPath)
+            : "当前代码块",
         }
       : null;
     const chosen =
@@ -262,13 +272,10 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
       const relPath = location.relPath;
       const isRealCodeFile =
+        isRealFileOrigin(location.origin) &&
         Boolean(relPath) &&
         relPath.includes(".") &&
-        !markdownPath.test(relPath) &&
-        relPath !== "当前代码块" &&
-        relPath !== "宏定义" &&
-        relPath !== "workspace / IDE -D" &&
-        relPath !== "编译参数 (-D)";
+        !markdownPath.test(relPath);
 
       let origin: ReferenceQuery["origin"];
       if (isRealCodeFile) {
@@ -398,6 +405,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
           {
             name: activeSymbol,
             kind: "reference",
+            origin: { kind: "workspaceFile", relPath },
             filePath: relPath,
             relPath,
             startLine: line,
@@ -445,33 +453,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       if (res.definition) {
         handleOpenSymbolContext(res.definition, res.macroEval);
       } else if (res.macroEval) {
-        const isCliMacro =
-          res.macroEval.sourceFile === "workspace / IDE -D" || res.macroEval.sourceLine == null;
-        const displayRel =
-          res.macroEval.sourceFile === "workspace / IDE -D"
-            ? "编译参数 (-D)"
-            : res.macroEval.sourceFile || "宏定义";
-        const lineNo = isCliMacro ? 0 : (res.macroEval.sourceLine ?? 1);
-        handleOpenSymbolContext(
-          {
-            name: res.macroEval.name,
-            kind: "macro",
-            filePath: res.macroEval.sourceFile || "workspace",
-            relPath: displayRel,
-            startLine: lineNo,
-            endLine: lineNo,
-            signature: `#define ${res.macroEval.name} ${res.macroEval.rawBody}`,
-            contextLines: [
-              {
-                lineNo,
-                text: `#define ${res.macroEval.name} ${res.macroEval.rawBody}`,
-                highlight: true,
-              },
-            ],
-            sourceEngine: "tree-sitter",
-          },
-          res.macroEval
-        );
+        handleOpenSymbolContext(buildFallbackMacroLocation(res.macroEval), res.macroEval);
       }
     },
     [viewMode, engineStatus?.mode, refreshEngineStatus, handleOpenSymbolContext]
@@ -526,28 +508,28 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
   const handleSelectInspector = useCallback(
     (next: InspectorSelection) => {
-      setSelection((prev) => {
-        if (prev.kind === "none" && next.kind === "none") return prev;
-        if (
-          prev.kind === "code" &&
-          next.kind === "code" &&
-          prev.pos === next.pos &&
-          prev.sourceAnchor === next.sourceAnchor
-        ) {
-          return prev;
-        }
-        if (
-          next.kind === "code" &&
-          ["c", "cpp", "c++", "h", "hpp"].includes(next.language.toLowerCase()) &&
-          next.code.includes("struct")
-        ) {
-          setStructSourcePref("selection");
-        }
-        if (prev.kind === "diagram" && next.kind === "diagram" && prev.pos === next.pos) {
-          return prev;
-        }
-        return next;
-      });
+      const prev = selectionRef.current;
+      if (prev.kind === "none" && next.kind === "none") return;
+      if (
+        prev.kind === "code" &&
+        next.kind === "code" &&
+        prev.pos === next.pos &&
+        prev.sourceAnchor === next.sourceAnchor
+      ) {
+        return;
+      }
+      if (
+        next.kind === "code" &&
+        isCLikeLang(next.language) &&
+        next.code.includes("struct")
+      ) {
+        setStructSourcePref("selection");
+      }
+      if (prev.kind === "diagram" && next.kind === "diagram" && prev.pos === next.pos) {
+        return;
+      }
+      selectionRef.current = next;
+      setSelection(next);
     },
     [setSelection]
   );

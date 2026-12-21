@@ -61,7 +61,7 @@ export interface AnchorBox {
 }
 
 const NUMBER_TOKEN_RE =
-  /(?<![A-Za-z0-9_])(-?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|0[0-7]+|[0-9][0-9_]*)[uUlL]*)(?![A-Za-z0-9_])/g;
+  /(?<![A-Za-z0-9_])([+-]?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|0[0-7]+|[0-9][0-9_]*)[uUlL]*)(?![A-Za-z0-9_])/g;
 
 const ICON_HIGHLIGHTER_13 = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>`;
 
@@ -211,7 +211,8 @@ export function parseNumericLiteral(token: string): ParsedNumber | null {
   if (!raw) return null;
 
   const neg = raw.startsWith("-");
-  const stripped = (neg ? raw.slice(1) : raw).replace(/[uUlL]+$/g, "").replace(/_/g, "");
+  const hasSign = neg || raw.startsWith("+");
+  const stripped = (hasSign ? raw.slice(1) : raw).replace(/[uUlL]+$/g, "").replace(/[_']/g, "");
   if (!stripped) return null;
 
   let absVal: bigint;

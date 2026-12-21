@@ -89,7 +89,8 @@
   font-feature-settings: "kern" 1, "liga" 1;
 }
 
-/* Unified Ctrl+Hover jump affordance across Prose (ONLY verified navigable inline code via PM Decoration, links & source anchors) */
+/* Unified Ctrl+Hover jump affordance across Prose (ONLY verified navigable inline code / numbers via PM Decoration, links & source anchors) */
+html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .is-ctrl-navigable,
 html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror code.emde-inline-code .is-ctrl-navigable,
 html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror code.emde-inline-code.is-ctrl-navigable,
 html.emde-ctrl-pressed .ProseMirror a[href]:hover,
@@ -117,55 +118,142 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 .emde-pm-surface .ProseMirror h1,
 .emde-pm-surface .ProseMirror h2,
 .emde-pm-surface .ProseMirror h3,
-.emde-pm-surface .ProseMirror h4 {
+.emde-pm-surface .ProseMirror h4,
+.emde-pm-surface .ProseMirror h5,
+.emde-pm-surface .ProseMirror h6 {
   scroll-margin-top: 24px;
+  color: var(--emde-fg-strong, var(--emde-fg));
 }
 
 .emde-pm-surface .ProseMirror h1 {
-  font-size: 1.85em;
-  font-weight: 650;
+  font-size: 1.8em;
+  font-weight: var(--emde-weight-h1, 650);
   line-height: 1.3;
   letter-spacing: -0.02em;
-  margin: 0.25em 0 0.75em;
-  padding-bottom: 0.32em;
+  margin: 0.25em 0 0.85em;
+  padding-bottom: 0.34em;
   border-bottom: 1px solid var(--emde-border);
 }
 
 .emde-pm-surface .ProseMirror h2 {
-  font-size: 1.36em;
-  font-weight: 600;
-  line-height: 1.38;
-  letter-spacing: -0.012em;
-  margin: 2.05em 0 0.65em;
+  font-size: 1.38em;
+  font-weight: var(--emde-weight-heading, 600);
+  line-height: 1.36;
+  letter-spacing: -0.014em;
+  margin: 1.95em 0 0.72em;
+  padding-bottom: 0.26em;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 78%, transparent);
 }
 
 .emde-pm-surface .ProseMirror h3 {
-  font-size: 1.14em;
-  font-weight: 600;
+  font-size: 1.16em;
+  font-weight: var(--emde-weight-heading, 600);
   line-height: 1.42;
-  margin: 1.55em 0 0.5em;
+  letter-spacing: -0.008em;
+  margin: 1.55em 0 0.52em;
 }
 
 .emde-pm-surface .ProseMirror h4 {
-  font-size: 1.02em;
-  font-weight: 560;
-  margin: 1.3em 0 0.4em;
+  font-size: 1.04em;
+  font-weight: var(--emde-weight-heading, 600);
+  line-height: 1.46;
+  margin: 1.3em 0 0.42em;
 }
 
-.emde-pm-surface .ProseMirror h1 strong,
-.emde-pm-surface .ProseMirror h2 strong,
-.emde-pm-surface .ProseMirror h3 strong,
-.emde-pm-surface .ProseMirror h4 strong {
-  font-weight: 800;
+.emde-pm-surface .ProseMirror h5 {
+  font-size: 0.98em;
+  font-weight: var(--emde-weight-heading, 600);
+  line-height: 1.5;
+  color: var(--emde-fg-strong, var(--emde-fg));
+  margin: 1.15em 0 0.36em;
+}
+
+.emde-pm-surface .ProseMirror h6 {
+  font-size: 0.9em;
+  font-weight: var(--emde-weight-heading, 600);
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: var(--emde-fg-muted);
+  margin: 1.05em 0 0.32em;
+}
+
+/* Never synthesize 800-weight faux-black bold inside headings */
+.emde-pm-surface .ProseMirror :is(h1, h2, h3, h4, h5, h6) strong {
+  font-weight: inherit;
+  color: inherit;
 }
 
 .emde-pm-surface .ProseMirror p {
-  margin: 0.8em 0;
+  margin: 0.78em 0;
   color: var(--emde-fg);
 }
 
 .emde-pm-surface .ProseMirror strong {
-  font-weight: 700;
+  font-weight: var(--emde-weight-strong, 600);
+  color: var(--emde-fg-strong, var(--emde-fg));
+}
+
+.emde-pm-surface .ProseMirror em {
+  font-style: italic;
+  color: var(--emde-fg-secondary);
+}
+
+.emde-pm-surface .ProseMirror strong em,
+.emde-pm-surface .ProseMirror em strong {
+  font-weight: var(--emde-weight-strong, 600);
+  color: var(--emde-fg-strong, var(--emde-fg));
+}
+
+.emde-pm-surface .ProseMirror del {
+  color: var(--emde-fg-muted);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--emde-fg-muted) 68%, transparent);
+}
+
+.emde-pm-surface .ProseMirror u {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: color-mix(in srgb, var(--emde-accent) 55%, currentColor);
+}
+
+.emde-pm-surface .ProseMirror mark {
+  background: var(--emde-mark-bg, rgba(250, 204, 21, 0.34));
+  color: var(--emde-mark-fg, inherit);
+  border-radius: 3px;
+  padding: 0.05em 0.24em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.emde-pm-surface .ProseMirror kbd {
+  font-family: var(--emde-font-mono);
+  font-size: 0.82em;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--emde-fg-strong, var(--emde-fg));
+  background: var(--emde-kbd-bg, var(--emde-bg-subtle));
+  border: 1px solid var(--emde-kbd-border, var(--emde-border-strong));
+  border-radius: 5px;
+  padding: 0.12em 0.42em;
+  box-shadow: inset 0 -1.5px 0 var(--emde-kbd-shadow, rgba(15, 23, 42, 0.12));
+  vertical-align: 0.04em;
+}
+
+.emde-pm-surface .ProseMirror sub,
+.emde-pm-surface .ProseMirror sup {
+  font-size: 0.76em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+.emde-pm-surface .ProseMirror sup {
+  top: -0.44em;
+}
+
+.emde-pm-surface .ProseMirror sub {
+  bottom: -0.22em;
 }
 
 .emde-pm-surface .ProseMirror a {
@@ -181,26 +269,89 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 }
 
 .emde-pm-surface .ProseMirror blockquote {
-  margin: 1.1em 0;
-  padding: 2px 0 2px 16px;
-  border-left: 2.5px solid var(--emde-border-strong);
+  margin: 1.15em 0;
+  padding: 9px 16px;
+  border-left: 3px solid var(--emde-border-strong);
+  background: var(--emde-quote-bg, rgba(100, 116, 139, 0.055));
+  border-radius: 0 7px 7px 0;
   color: var(--emde-fg-secondary);
+}
+
+.emde-pm-surface .ProseMirror blockquote > :first-child {
+  margin-top: 0;
+}
+
+.emde-pm-surface .ProseMirror blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.emde-pm-surface .ProseMirror blockquote blockquote {
+  margin: 0.65em 0;
+  border-left-color: color-mix(in srgb, var(--emde-accent) 42%, var(--emde-border-strong));
+}
+
+/* GFM Callout Alerts (`> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`) */
+.emde-pm-surface .ProseMirror blockquote[data-callout] {
+  --emde-callout-color: var(--emde-callout-note, #2563eb);
+  border: 1px solid color-mix(in srgb, var(--emde-callout-color) 22%, transparent);
+  border-left: 3.5px solid var(--emde-callout-color);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--emde-callout-color) 7%, var(--emde-bg));
+  padding: 11px 16px 11px 16px;
+  color: var(--emde-fg);
+}
+
+.emde-pm-surface .ProseMirror blockquote[data-callout="note"] {
+  --emde-callout-color: var(--emde-callout-note, #2563eb);
+}
+
+.emde-pm-surface .ProseMirror blockquote[data-callout="tip"] {
+  --emde-callout-color: var(--emde-callout-tip, #059669);
+}
+
+.emde-pm-surface .ProseMirror blockquote[data-callout="important"] {
+  --emde-callout-color: var(--emde-callout-important, #7c3aed);
+}
+
+.emde-pm-surface .ProseMirror blockquote[data-callout="warning"] {
+  --emde-callout-color: var(--emde-callout-warning, #d97706);
+}
+
+.emde-pm-surface .ProseMirror blockquote[data-callout="caution"] {
+  --emde-callout-color: var(--emde-callout-caution, #dc2626);
+}
+
+.emde-pm-surface .ProseMirror blockquote[data-callout]::before {
+  content: attr(data-callout-label);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--emde-font-ui);
+  font-size: 0.88em;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  color: var(--emde-callout-color);
+  margin-bottom: 6px;
 }
 
 .emde-pm-surface .ProseMirror hr {
   border: none;
   border-top: 1px solid var(--emde-border);
-  margin: 1.8em 0;
+  margin: 1.9em 0;
 }
 
 .emde-pm-surface .ProseMirror code.emde-inline-code {
   font-family: var(--emde-font-mono);
-  font-size: 1em;
-  line-height: 1.3;
+  font-size: 0.875em;
+  font-weight: var(--emde-weight-inline-code, 400);
+  font-synthesis-weight: none;
+  line-height: 1.38;
+  color: var(--emde-inline-code-fg, var(--emde-fg));
   background: var(--emde-inline-code-bg, rgba(127, 135, 152, 0.12));
-  border: none;
+  border: 1px solid var(--emde-inline-code-border, transparent);
   border-radius: 5px;
-  padding: 0.08em 0.3em;
+  padding: 0.08em 0.36em;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
   vertical-align: baseline;
@@ -209,45 +360,135 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
   transition: background 0.14s ease, color 0.14s ease;
 }
 
+/* Bold or heading inline code uses REAL bundled JetBrains Mono 600 (zero faux-bold smearing) */
+.emde-pm-surface .ProseMirror strong code.emde-inline-code,
+.emde-pm-surface .ProseMirror :is(h1, h2, h3, h4, h5, h6) code.emde-inline-code {
+  font-weight: var(--emde-weight-inline-code-strong, 600);
+  color: var(--emde-fg-strong, var(--emde-fg));
+}
+
+.emde-pm-surface .ProseMirror :is(h1, h2, h3, h4, h5, h6) code.emde-inline-code {
+  font-size: 0.86em;
+  padding: 0.06em 0.32em;
+  vertical-align: 0.03em;
+}
+
 .emde-pm-surface .ProseMirror ul,
 .emde-pm-surface .ProseMirror ol {
-  padding-left: 1.45em;
-  margin: 0.7em 0;
+  padding-left: 1.55em;
+  margin: 0.68em 0;
+}
+
+.emde-pm-surface .ProseMirror ul {
+  list-style-type: disc;
+}
+
+.emde-pm-surface .ProseMirror ul ul {
+  list-style-type: circle;
+}
+
+.emde-pm-surface .ProseMirror ul ul ul {
+  list-style-type: square;
+}
+
+.emde-pm-surface .ProseMirror ol ol {
+  list-style-type: lower-alpha;
+}
+
+.emde-pm-surface .ProseMirror ol ol ol {
+  list-style-type: lower-roman;
 }
 
 .emde-pm-surface .ProseMirror li {
-  margin: 0.3em 0;
+  margin: 0.34em 0;
+  padding-left: 0.12em;
+}
+
+.emde-pm-surface .ProseMirror li::marker {
+  color: var(--emde-fg-muted);
+}
+
+.emde-pm-surface .ProseMirror ul > li::marker {
+  font-size: 0.88em;
+}
+
+.emde-pm-surface .ProseMirror ol > li::marker {
+  font-family: var(--emde-font-ui);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  font-size: 0.92em;
 }
 
 .emde-pm-surface .ProseMirror li > p {
-  margin: 0.25em 0;
+  margin: 0.2em 0;
+}
+
+.emde-pm-surface .ProseMirror li > ul,
+.emde-pm-surface .ProseMirror li > ol {
+  margin: 0.28em 0 0.2em;
+}
+
+.emde-pm-surface .ProseMirror li li {
+  margin: 0.22em 0;
 }
 
 .emde-pm-surface .ProseMirror table {
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   width: 100%;
-  margin: 1.3em 0;
-  font-size: 0.9em;
+  margin: 1.35em 0;
+  font-size: 0.91em;
+  line-height: 1.78;
   font-variant-numeric: tabular-nums;
+  border: 1px solid var(--emde-border);
+  border-radius: 8px;
+  overflow: hidden;
 }
 
 .emde-pm-surface .ProseMirror th,
 .emde-pm-surface .ProseMirror td {
   border-bottom: 1px solid var(--emde-border);
-  padding: 9px 12px;
+  border-right: 1px solid color-mix(in srgb, var(--emde-border) 58%, transparent);
+  padding: 8px 13px;
   text-align: left;
+  vertical-align: middle;
+}
+
+.emde-pm-surface .ProseMirror th:last-child,
+.emde-pm-surface .ProseMirror td:last-child {
+  border-right: none;
+}
+
+.emde-pm-surface .ProseMirror tr:last-child td {
+  border-bottom: none;
 }
 
 .emde-pm-surface .ProseMirror th {
-  font-weight: 600;
-  color: var(--emde-fg-muted);
-  font-size: 0.88em;
+  font-weight: var(--emde-weight-heading, 600);
+  color: var(--emde-fg-secondary);
+  background: var(--emde-table-head-bg, var(--emde-bg-subtle));
+  font-size: 0.92em;
   border-bottom: 1.5px solid var(--emde-border-strong);
+}
+
+/* Row 1 is the header row (`th`), so odd rows >= 3 are every second data row */
+.emde-pm-surface .ProseMirror tbody tr:nth-child(odd) td {
+  background: var(--emde-table-stripe-bg, transparent);
+}
+
+.emde-pm-surface .ProseMirror tbody tr:hover td {
+  background: var(--emde-table-hover-bg, transparent);
 }
 
 .emde-pm-surface .ProseMirror th p,
 .emde-pm-surface .ProseMirror td p {
   margin: 0;
+}
+
+.emde-pm-surface .ProseMirror td code.emde-inline-code,
+.emde-pm-surface .ProseMirror th code.emde-inline-code {
+  font-size: 0.9em;
+  padding: 0.06em 0.32em;
 }
 
 .emde-pm-surface .ProseMirror li.emde-task-item {

@@ -54,8 +54,8 @@ export const FindBar: React.FC<FindBarProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const releaseOverlay = registerBlockingOverlay("find-bar");
-    setTimeout(() => {
+    const releaseOverlay = registerBlockingOverlay("find-bar", { onEscape: onClose });
+    const raf = requestAnimationFrame(() => {
       if (showReplace && query.trim()) {
         replaceRef.current?.focus();
         replaceRef.current?.select();
@@ -63,21 +63,12 @@ export const FindBar: React.FC<FindBarProps> = ({
         inputRef.current?.focus();
         inputRef.current?.select();
       }
-    }, 10);
-    return releaseOverlay;
-  }, [open, showReplace]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      releaseOverlay();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, showReplace, onClose]);
 
   if (!open) return null;
 

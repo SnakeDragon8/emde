@@ -1,11 +1,13 @@
 mod commands;
 mod state;
 
-use commands::{code, document, platform, workspace};
+use commands::{code, desktop, document, platform, workspace};
 use emde_core::fs::resolve_within_workspace;
 use state::AppState;
+use std::path::PathBuf;
+use std::time::Duration;
 use tauri::http::{header::CONTENT_TYPE, Response, StatusCode};
-use tauri::Manager;
+use tauri::{Emitter, Manager, WindowEvent};
 
 fn guess_mime(path: &std::path::Path) -> &'static str {
     match path
@@ -19,6 +21,8 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("bmp") => "image/bmp",
         Some("html") | Some("htm") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
@@ -46,17 +50,68 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn resolve_external_asset(state: &AppState, raw_abs: &str) -> Option<PathBuf> {
+    let candidate = PathBuf::from(raw_abs);
+    if !candidate.is_file() {
+        return None;
+    }
+    let clean = desktop::canonical_clean(&candidate);
+    let allowed = state.allowed_external_dirs.lock().ok()?;
+    for dir in allowed.iter() {
+        if clean.starts_with(dir) {
+            return Some(clean);
+        }
+    }
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let cwd_path = PathBuf::from(&cwd);
+            let targets = desktop::parse_launch_args(args.iter().skip(1), Some(&cwd_path));
+
+            if let Some(win) = app.get_webview_window("main") {
+                if !targets.is_empty() {
+                    if win.is_visible().unwrap_or(false) {
+                        let _ = app.emit("emde:open-targets", &targets);
+                    } else if let Ok(mut pending) =
+                        app.state::<AppState>().pending_launch_targets.lock()
+                    {
+                        pending.extend(targets);
+                    }
+                }
+                if win.is_minimized().unwrap_or(false) {
+                    let _ = win.unminimize();
+                }
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .setup(|app| {
+            // Capture CLI arguments passed on initial launch (double-clicking .md, right-click menu, terminal)
+            let cwd = std::env::current_dir().ok();
+            let startup_args: Vec<String> = std::env::args().skip(1).collect();
+            let startup_targets = desktop::parse_launch_args(&startup_args, cwd.as_deref());
+            if !startup_targets.is_empty() {
+                if let Ok(mut pending) = app.state::<AppState>().pending_launch_targets.lock() {
+                    *pending = startup_targets;
+                }
+            }
+
+            // Restore last window size/position/maximized state before first paint reveal
+            if let Some(win) = app.get_webview_window("main") {
+                desktop::restore_window_geometry(app.handle(), &win);
+            }
+
             // Failsafe: main window starts hidden (`visible: false`) so first paint matches theme
             // with zero white flash; guarantee reveal even if WebView bootstrap stalls or errors.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(1200));
+                std::thread::sleep(Duration::from_millis(1200));
                 if let Some(win) = handle.get_webview_window("main") {
                     if !win.is_visible().unwrap_or(true) {
                         let _ = win.show();
@@ -65,27 +120,59 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    let app = window.app_handle();
+                    if let Some(win) = app.get_webview_window("main") {
+                        desktop::schedule_window_geometry_save(app, &win);
+                    }
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    let app = window.app_handle();
+                    if let Some(win) = app.get_webview_window("main") {
+                        desktop::save_window_geometry(app, &win);
+                    }
+                }
+                _ => {}
+            }
+        })
         .register_uri_scheme_protocol("emde-asset", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
-            let root = match state.workspace_root.lock().ok().and_then(|g| g.clone()) {
-                Some(r) => r,
-                None => {
-                    return Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(Vec::new())
-                        .unwrap();
-                }
-            };
-
             let raw_path = request.uri().path().trim_start_matches('/');
             let decoded = percent_decode(raw_path);
-            let resolved = match resolve_within_workspace(&root, &decoded) {
-                Ok(p) if p.is_file() => p,
-                _ => {
-                    return Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(Vec::new())
-                        .unwrap();
+
+            let resolved = if let Some(abs_part) = decoded.strip_prefix("__abs__/") {
+                match resolve_external_asset(&state, abs_part) {
+                    Some(p) => p,
+                    None => {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Vec::new())
+                            .unwrap();
+                    }
+                }
+            } else {
+                let root = match state.workspace_root.lock().ok().and_then(|g| g.clone()) {
+                    Some(r) => r,
+                    None => {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Vec::new())
+                            .unwrap();
+                    }
+                };
+                match resolve_within_workspace(&root, &decoded) {
+                    Ok(p) if p.is_file() => p,
+                    _ => {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Vec::new())
+                            .unwrap();
+                    }
                 }
             };
 
@@ -116,6 +203,11 @@ pub fn run() {
             workspace::save_pasted_asset,
             workspace::extract_html_diagram,
             workspace::read_diagram_source,
+            workspace::read_external_file,
+            workspace::write_external_file,
+            workspace::stat_external_file,
+            workspace::save_external_pasted_asset,
+            workspace::import_dropped_image,
             code::highlight_code,
             code::analyze_code_syntax,
             code::highlight_markdown_fences,
@@ -140,6 +232,16 @@ pub fn run() {
             platform::open_external_url,
             platform::reveal_main_window,
             platform::set_window_theme,
+            desktop::take_pending_launch_targets,
+            desktop::inspect_launch_path,
+            desktop::set_window_title,
+            desktop::toggle_window_fullscreen,
+            desktop::reveal_in_explorer,
+            desktop::get_windows_integration_status,
+            desktop::set_windows_file_associations,
+            desktop::set_windows_context_menu,
+            desktop::set_windows_cli_path,
+            desktop::open_windows_default_apps,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EMDE Tauri application");

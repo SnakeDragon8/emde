@@ -174,6 +174,9 @@ uint16_t ccr_abc[3];
     let struct_loc = SymbolLocation {
         name: "FocMotorConfig_t".to_string(),
         kind: "struct".to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
+        },
         file_path: "foc_types.h".to_string(),
         rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
         start_line: 2,
@@ -220,6 +223,9 @@ uint16_t ccr_abc[3];
     let field_loc = SymbolLocation {
         name: "FocMotorConfig_t.phase_r_mohm".to_string(),
         kind: "field".to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
+        },
         file_path: "foc_types.h".to_string(),
         rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
         start_line: 4,
@@ -251,6 +257,9 @@ uint16_t ccr_abc[3];
     let bf_loc = SymbolLocation {
         name: "FocMotorConfig_t.mode".to_string(),
         kind: "field".to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
+        },
         file_path: "foc_types.h".to_string(),
         rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
         start_line: 6,
@@ -279,6 +288,9 @@ uint16_t ccr_abc[3];
     let arr_fld_loc = SymbolLocation {
         name: "FocMotorConfig_t.ccr_abc".to_string(),
         kind: "field".to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
+        },
         file_path: "foc_types.h".to_string(),
         rel_path: "firmware/Core/Inc/foc_types.h".to_string(),
         start_line: 7,
@@ -378,6 +390,9 @@ uint16_t raw_angle;
     let init_loc = SymbolLocation {
         name: "reg_snapshot".to_string(),
         kind: "local".to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: "firmware/Core/Src/foc_core.c".to_string(),
+        },
         file_path: "foc_core.c".to_string(),
         rel_path: "firmware/Core/Src/foc_core.c".to_string(),
         start_line: 2,
@@ -407,6 +422,9 @@ uint16_t raw_angle;
     let uninit_loc = SymbolLocation {
         name: "raw_angle".to_string(),
         kind: "local".to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: "firmware/Core/Src/foc_core.c".to_string(),
+        },
         file_path: "foc_core.c".to_string(),
         rel_path: "firmware/Core/Src/foc_core.c".to_string(),
         start_line: 3,
@@ -440,6 +458,7 @@ uint16_t raw_angle;
         expanded: "(1U << 13)".to_string(),
         numeric_value: Some(8192),
         hex_value: Some("0x2000".to_string()),
+        origin: SymbolOrigin::MacroVirtual,
         source_file: None,
         source_line: None,
     };
@@ -466,6 +485,7 @@ uint16_t raw_angle;
         expanded: "0x3FFFU".to_string(),
         numeric_value: Some(0x3FFF),
         hex_value: Some("0x3FFF".to_string()),
+        origin: SymbolOrigin::MacroVirtual,
         source_file: None,
         source_line: None,
     };
@@ -863,4 +883,142 @@ fn resolves_file_local_asm_labels_snippet_language_and_sysinc_stdint() {
     )
     .expect("should prefer real toolchain header over sysinc shim");
     assert_eq!(tc_loc.rel_path, "toolchain/stdint.h");
+}
+
+#[test]
+fn lists_symbols_inside_header_guards_and_extern_c_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("driver.h"),
+        r#"#ifndef DRIVER_H
+#define DRIVER_H
+
+#define DRV_MAX_CH 4U
+
+typedef struct {
+    unsigned int baud;
+} DrvCfg_t;
+
+extern unsigned int g_drv_ready;
+unsigned char *DRV_ProtoOnly(void);
+
+static inline void DRV_Init(DrvCfg_t *cfg) {
+    (void)cfg;
+}
+
+#endif /* DRIVER_H */
+"#,
+    )
+    .unwrap();
+
+    let listed: Vec<String> = list_project_symbols(root, None, 100)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(listed.contains(&"DRV_MAX_CH".to_string()), "got {listed:?}");
+    assert!(listed.contains(&"DrvCfg_t".to_string()), "got {listed:?}");
+    assert!(listed.contains(&"g_drv_ready".to_string()), "got {listed:?}");
+    assert!(listed.contains(&"DRV_Init".to_string()), "got {listed:?}");
+    assert!(
+        !listed.contains(&"DRV_ProtoOnly".to_string()),
+        "pointer-returning prototype must not be indexed as a variable: {listed:?}"
+    );
+}
+
+#[test]
+fn typed_symbol_origin_ast_hidden_typedefs_in_comment_and_utf16_cjk_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("motor.h"),
+        r#"typedef struct {
+    // In milliseconds (ms)
+    uint32_t timeout_ms;
+    uint16_t vbus_mv;
+} MotorState_t;
+
+typedef uint32_t Tick_t; /* 1 * 1000 */
+typedef MotorState_t *MotorHandle_t;
+typedef void (*IrqCallback_t)(uint32_t status);
+"#,
+    )
+    .unwrap();
+
+    // 1. UTF-16 column after Chinese inline comment on the same line must resolve exact struct field
+    let c_code = "void step(MotorState_t *motor) {\n    /* 电机母线电压 */ uint16_t v = motor->vbus_mv;\n    (void)v;\n}\n";
+    let line2 = c_code.lines().nth(1).unwrap();
+    let byte_pos = line2.find("vbus_mv").unwrap();
+    let utf16_col_1based = line2[..byte_pos].encode_utf16().count() + 1;
+
+    let field_loc = find_symbol_in_project_at(
+        root,
+        None,
+        "vbus_mv",
+        Some(c_code),
+        "c",
+        Some(2),
+        Some(utf16_col_1based),
+        None,
+        None,
+    )
+    .expect("UTF-16 column after CJK comment must resolve struct field");
+    assert_eq!(field_loc.name, "MotorState_t.vbus_mv");
+    assert_eq!(
+        field_loc.origin,
+        SymbolOrigin::WorkspaceFile {
+            rel_path: "motor.h".to_string()
+        }
+    );
+
+    // 2. `// In milliseconds (ms)` doc comment must NOT be dropped by generic clean_comment_line
+    let timeout_loc = find_symbol_in_project_at(
+        root,
+        None,
+        "timeout_ms",
+        None,
+        "c",
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("timeout_ms field should resolve");
+    let abi = AbiSpec::default();
+    let defines = HashMap::new();
+    let timeout_peek = build_symbol_peek_info(
+        "timeout_ms",
+        Some(&timeout_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        root,
+        None,
+        None,
+    )
+    .expect("should build peek for timeout_ms");
+    assert_eq!(
+        timeout_peek.doc_comment.as_deref(),
+        Some("In milliseconds (ms)")
+    );
+
+    // 3. AST hidden pointer typedefs ignore `/* 1 * 1000 */` comments, while resolving pointers & fn pointers
+    let hidden = extract_hidden_pointer_typedefs_from_str(
+        &fs::read_to_string(root.join("motor.h")).unwrap(),
+    );
+    assert!(
+        !hidden.contains_key("Tick_t"),
+        "comment `*` must never register Tick_t as hidden pointer: {hidden:?}"
+    );
+    assert_eq!(
+        hidden.get("MotorHandle_t").map(String::as_str),
+        Some("MotorState_t *")
+    );
+    assert!(
+        hidden
+            .get("IrqCallback_t")
+            .is_some_and(|s| s.contains("(*)") && s.contains("uint32_t")),
+        "function pointer typedef should resolve cleanly: {hidden:?}"
+    );
 }

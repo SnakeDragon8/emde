@@ -19,6 +19,7 @@ import {
   type MarkdownFenceRegion,
 } from "./markdownFences";
 import { isAsmLocalLabel, isNonNavAsmWord, isNonNavLinkerWord } from "@/utils/asmLdShared";
+import { buildFallbackMacroLocation, isSnippetOrDocumentOrigin } from "@/utils/symbolOrigin";
 import { buildCodeBlockContextMenu, type CodeBlockContextMenuOptions } from "@/utils/contextMenuBuilder";
 import { hasBlockingOverlay, canShowPeek, getPopoverSettleDelayMs, onDismissPassivePopovers, dismissAllPassivePopovers } from "@/utils/overlayBus";
 import { referenceShortcut, type FindReferences } from "@/services/references";
@@ -188,6 +189,7 @@ interface ResolvedCodeContext {
   kind: "code" | "md-fence" | "md-inline";
   lang: string;
   code: string;
+  peerCode?: string;
   codeFrom: number;
   codeTo: number;
   localLine: number;
@@ -243,6 +245,7 @@ export interface CodeInteractionContext {
 interface Surface {
   language: () => string;
   anchor: () => { src: string; startLine?: number } | null;
+  peerCode?: () => string | undefined;
   menu: () => MenuExtras;
   preview?: () => boolean;
   file?: boolean;
@@ -290,12 +293,17 @@ export class CodeInteractions {
     const surfaceLang = this.surface.language();
 
     if (surfaceLang === "markdown") {
-      const fence = findMarkdownFenceAt(this.getMarkdownFences(), pos);
+      const fences = this.getMarkdownFences();
+      const fence = findMarkdownFenceAt(fences, pos);
       if (fence) {
+        const peerSnippets = fences
+          .filter((f) => f !== fence && isSymbolNavigableLang(f.language) && f.code.trim().length > 0)
+          .map((f) => f.code);
         return {
           kind: "md-fence",
           lang: fence.language,
           code: fence.code,
+          peerCode: peerSnippets.length > 0 ? peerSnippets.join("\n") : undefined,
           codeFrom: fence.contentFrom,
           codeTo: fence.contentTo,
           localLine: Math.max(1, line.number - fence.startLine + 1),
@@ -304,10 +312,14 @@ export class CodeInteractions {
       }
       const inlineHit = findMarkdownInlineCodeAt(line.text, pos - line.from);
       if (inlineHit) {
+        const allSnippets = fences
+          .filter((f) => isSymbolNavigableLang(f.language) && f.code.trim().length > 0)
+          .map((f) => f.code);
         return {
           kind: "md-inline",
           lang: "c",
           code: "",
+          peerCode: allSnippets.length > 0 ? allSnippets.join("\n") : undefined,
           codeFrom: line.from + inlineHit.start,
           codeTo: line.from + inlineHit.end,
           localLine: 1,
@@ -1113,9 +1125,12 @@ export class CodeInteractions {
       ctx.kind === "code" &&
       Boolean(this.surface.file || (this.surface.readOnly && anchor?.startLine === 1));
     try {
+      const peerCode = ctx.peerCode ?? this.surface.peerCode?.();
       return await bridge.lookupCodeSymbol({
         symbolName,
         code: virtual ? "" : ctx.code,
+        peerCode: peerCode || null,
+        docPath: this.ctx.getDocKey() || null,
         language: ctx.lang,
         line: virtual ? undefined : line,
         col: virtual ? undefined : col,
@@ -1141,38 +1156,12 @@ export class CodeInteractions {
     if (!res || this.disposed || doc !== this.cm.state.doc || this.ctx.getViewMode() === "write") return;
     if (res.definition) {
       const def =
-        res.definition.relPath === "当前代码块" && !res.definition.language
+        isSnippetOrDocumentOrigin(res.definition.origin) && !res.definition.language
           ? { ...res.definition, language: ctx.lang }
           : res.definition;
       this.ctx.onOpenSymbolContext?.(def, res.macroEval);
     } else if (res.macroEval) {
-      const isCliMacro =
-        res.macroEval.sourceFile === "workspace / IDE -D" || res.macroEval.sourceLine == null;
-      const displayRel =
-        res.macroEval.sourceFile === "workspace / IDE -D"
-          ? "编译参数 (-D)"
-          : res.macroEval.sourceFile || "宏定义";
-      const lineNo = isCliMacro ? 0 : (res.macroEval.sourceLine ?? 1);
-      this.ctx.onOpenSymbolContext?.(
-        {
-          name: res.macroEval.name,
-          kind: "macro",
-          filePath: res.macroEval.sourceFile || "workspace",
-          relPath: displayRel,
-          startLine: lineNo,
-          endLine: lineNo,
-          signature: `#define ${res.macroEval.name} ${res.macroEval.rawBody}`,
-          contextLines: [
-            {
-              lineNo,
-              text: `#define ${res.macroEval.name} ${res.macroEval.rawBody}`,
-              highlight: true,
-            },
-          ],
-          sourceEngine: "tree-sitter",
-        },
-        res.macroEval
-      );
+      this.ctx.onOpenSymbolContext?.(buildFallbackMacroLocation(res.macroEval), res.macroEval);
     }
   }
 }

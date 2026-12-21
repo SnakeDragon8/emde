@@ -3,7 +3,6 @@
  * - CodeMirror StreamLanguage grammars (`embeddedLanguages.ts`)
  * - Unified Ctrl+Hover / Ctrl+Click / Shift+F12 filtering (`codeInteractions.ts`, `references.ts`)
  * - C/C++ inline-assembly & single-line ASM/LD tokenizing (`syntaxHighlight.ts`)
- * - Web-preview fallback symbol/peek lookup (`phase2Fallback.ts`)
  */
 
 export function isAsmLang(lang: string): boolean {

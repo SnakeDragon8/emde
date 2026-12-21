@@ -98,20 +98,20 @@ function buildDecorations(view: EditorView, analysis: BracketGuideAnalysis): Dec
  * CodeMirror 6 extension adding Rainbow Brackets (`()`, `{}`, `[]`), active bracket pair highlight,
  * and subtle dashed vertical scope guides (`虚竖线配对`) aligned to 4-space monospace columns.
  */
-export function createBracketGuidesExtension(): Extension {
+export function createBracketGuidesExtension(language?: string): Extension {
   return ViewPlugin.fromClass(
     class {
       analysis: BracketGuideAnalysis;
       decorations: DecorationSet;
 
       constructor(view: EditorView) {
-        this.analysis = scanBracketGuides(view.state.doc.toString());
+        this.analysis = scanBracketGuides(view.state.doc.toString(), language);
         this.decorations = buildDecorations(view, this.analysis);
       }
 
       update(update: ViewUpdate) {
         if (update.docChanged) {
-          this.analysis = scanBracketGuides(update.state.doc.toString());
+          this.analysis = scanBracketGuides(update.state.doc.toString(), language);
         }
         if (
           update.docChanged ||

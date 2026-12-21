@@ -22,9 +22,25 @@
     --emde-code-kw-weight: 500;
     --emde-bg-elevated: #ffffff;
     --emde-bg-subtle: #f5f7fb;
-    --emde-fg: #090d16;
-    --emde-fg-secondary: #263244;
-    --emde-fg-muted: #475569;
+    --emde-fg: #1f2430;
+    --emde-fg-strong: #0d1320;
+    --emde-fg-secondary: #3b4559;
+    --emde-fg-muted: #5a667a;
+    --emde-inline-code-border: #dce3ee;
+    --emde-inline-code-fg: #1b2e4b;
+    --emde-table-head-bg: #f1f5f9;
+    --emde-table-stripe-bg: #f8fafc;
+    --emde-quote-bg: #f8fafc;
+    --emde-mark-bg: #fef08a;
+    --emde-mark-fg: #0d1320;
+    --emde-kbd-bg: #f4f6fa;
+    --emde-kbd-border: #cbd5e1;
+    --emde-kbd-shadow: rgba(15, 23, 42, 0.12);
+    --emde-callout-note: #1d4ed8;
+    --emde-callout-tip: #047857;
+    --emde-callout-important: #6d28d9;
+    --emde-callout-warning: #b45309;
+    --emde-callout-caution: #b91c1c;
     --emde-border: #d8e0ec;
     --emde-border-strong: #c2cddc;
     --emde-accent: #1d4ed8;
@@ -192,8 +208,14 @@
   h1,
   h2,
   h3,
-  h4 {
+  h4,
+  h5,
+  h6 {
     break-after: avoid;
+  }
+
+  blockquote {
+    break-inside: avoid;
   }
 
   p,

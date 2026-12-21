@@ -11,7 +11,7 @@ import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import { indentUnit } from "@codemirror/language";
 import { exitCode } from "prosemirror-commands";
 import { closeHistory, undo as pmUndo, redo as pmRedo } from "prosemirror-history";
-import { Selection, TextSelection } from "prosemirror-state";
+import { Selection } from "prosemirror-state";
 import type { Node as PMNode } from "prosemirror-model";
 import type { EditorView as PMView, NodeView } from "prosemirror-view";
 import type {
@@ -21,7 +21,6 @@ import type {
   ThemeMode,
   ViewMode,
 } from "@/types/emde";
-import { isTauriRuntime } from "@/services/bridge";
 import {
   createF8HighlightExtension,
   setF8HighlightsEffect,
@@ -30,36 +29,54 @@ import {
   createInactiveRegionsExtension,
   setInactiveRegionsEffect,
 } from "./inactiveRegions";
-import { notifySemanticsRefresh, syncCodeSemantics } from "./codeSemantics";
+import { syncCodeSemantics } from "./codeSemantics";
 import { buildCodeSurfaceLanguageExtension, isCLikeLang, syncTreeSitter } from "./treeSitterPlugin";
-import { generateStaticFallbackPng } from "@/viewers/htmlSandboxUtils";
+import { collectCLikePeerCode } from "./peerCode";
 import {
   ICON_CHEVRON_UP_13,
-  ICON_CODE_13,
   ICON_COPY_13,
   ICON_EXTRACT_12,
-  ICON_EYE_13,
-  ICON_MOON_13,
   ICON_STRUCT_12,
-  ICON_SUN_13,
-  ICON_SYNC_12,
   ICON_WRAP_13,
   copyWithInlineFeedback,
 } from "@/utils/icons";
-import type { MediaDarkOverride } from "@/utils/darkMediaAdapt";
+import { isSourceAnchorComment } from "@/utils/anchorComment";
 import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
 import { openCodeBlockLangPicker } from "./langPicker";
-import { getCachedMermaidSvg, mountMermaidSvgInto, renderMermaidToSvg } from "./mermaidPreview";
-import { mountHtmlSandboxPreview, type HtmlSandboxHandle } from "./htmlSandboxPreview";
-import { buildPrintSourcePre, renderDriftDrawerInto } from "./driftDrawer";
+import { buildPrintSourcePre } from "./driftDrawer";
 import { pulseSelectionCopy } from "@/utils/copyFeedback";
-import { getLastCtrlPointerCoords } from "./ctrlHoverPeek";
-import { scrollElementWithinContainer } from "@/utils/scrollWithin";
 import {
   claimInteractionFocus,
   createSurfaceId,
   registerInteractionSurface,
 } from "@/editor/interactionBus";
+import {
+  clearOtherCodeBlockSelections,
+  getLatestEditorAnchorChecks,
+  observeCodeBlockProximity,
+  registerCodeBlockView,
+  unregisterCodeBlockView,
+  type CodeBlockRegistryEntry,
+} from "./codeBlockRegistry";
+import { CodeBlockDriftController } from "./codeBlockDrift";
+import { CodeBlockPreviewController } from "./codeBlockPreview";
+
+export {
+  broadcastAnchorChecksToCodeBlocks,
+  broadcastF8Highlights,
+  broadcastThemeToCodeBlocks,
+  broadcastViewModeToCodeBlocks,
+  clearOtherCodeBlockSelections,
+  enterCodeBlockFromProse,
+  focusDriftDrawerForAnchor,
+  getCodeBlockViewForDom,
+  preparePrintSemantics,
+  preparePrintSources,
+  refreshCodeSemantics,
+  syncAllDriftedCodeBlocks,
+  syncSingleDriftAnchor,
+  toggleDriftDrawerForAnchor,
+} from "./codeBlockRegistry";
 
 export interface CodeBlockViewContext extends CodeInteractionContext {
   readOnly?: boolean;
@@ -75,140 +92,31 @@ export interface CodeBlockViewContext extends CodeInteractionContext {
   onAnchorSynced?: (label: string) => void;
 }
 
-const activeCodeBlockViews = new Set<CodeBlockNodeView>();
-const blocks = new WeakMap<Element, CodeBlockNodeView>();
-const proximityObservers = new WeakMap<Element, IntersectionObserver>();
-let fallbackProximityObserver: IntersectionObserver | undefined;
-const SCROLL_ROOT_SELECTOR = ".emde-document-scroll, .emde-ctx-md-rendered";
-
-function getProximityObserver(scrollRoot: Element | null): IntersectionObserver {
-  if (!scrollRoot) {
-    return (fallbackProximityObserver ??= new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) blocks.get(entry.target)?.startAnalysis();
-        }
-      },
-      { rootMargin: "800px 0px" }
-    ));
+/** Computes the minimal changed substring between `oldText` and `newText` to preserve CM6 folds & selections. */
+function computeMinimalDiff(oldText: string, newText: string): {
+  from: number;
+  toOld: number;
+  insert: string;
+} {
+  let start = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (start < minLen && oldText.charCodeAt(start) === newText.charCodeAt(start)) {
+    start++;
   }
-  let obs = proximityObservers.get(scrollRoot);
-  if (!obs) {
-    obs = new IntersectionObserver(
-      (entries) => {
-        if ((scrollRoot as HTMLElement).clientHeight === 0) return;
-        for (const entry of entries) {
-          if (entry.isIntersecting) blocks.get(entry.target)?.startAnalysis();
-        }
-      },
-      { root: scrollRoot, rootMargin: "800px 0px" }
-    );
-    proximityObservers.set(scrollRoot, obs);
+  let endOld = oldText.length;
+  let endNew = newText.length;
+  while (
+    endOld > start &&
+    endNew > start &&
+    oldText.charCodeAt(endOld - 1) === newText.charCodeAt(endNew - 1)
+  ) {
+    endOld--;
+    endNew--;
   }
-  return obs;
+  return { from: start, toOld: endOld, insert: newText.slice(start, endNew) };
 }
 
-function onCtrlPress(ev: KeyboardEvent) {
-  if (ev.repeat || (ev.key !== "Control" && ev.key !== "Meta")) return;
-  const pt = getLastCtrlPointerCoords();
-  if (!pt) return;
-  const hit = document.elementFromPoint(pt.x, pt.y);
-  const block = hit?.closest(".emde-codeblock-wrapper");
-  if (hit && block) blocks.get(block)?.hoverAtPointer(hit, pt);
-}
-
-export function refreshCodeSemantics() {
-  for (const block of activeCodeBlockViews) block.refreshSemantics();
-  notifySemanticsRefresh();
-}
-let latestAnchorChecks: AnchorCheckResult[] = [];
-
-// CodeMirror virtualizes long documents. Materialize text only during printing.
-export async function preparePrintSemantics() {
-  await Promise.all(
-    Array.from(activeCodeBlockViews)
-      .filter((b) => !b.isReadOnly)
-      .map((block) => block.ensurePrintSemantics())
-  );
-}
-
-export function preparePrintSources(printing: boolean) {
-  for (const view of activeCodeBlockViews) {
-    if (!view.isReadOnly) view.setPrintSource(printing);
-  }
-}
-
-export function broadcastF8Highlights(entries: F8HighlightEntry[]): void {
-  for (const nv of activeCodeBlockViews) {
-    nv.applyF8Highlights(entries);
-  }
-}
-
-export function broadcastThemeToCodeBlocks(theme: ThemeMode): void {
-  for (const nv of activeCodeBlockViews) {
-    nv.refreshTheme(theme);
-  }
-}
-
-export function broadcastViewModeToCodeBlocks(mode: ViewMode): void {
-  for (const nv of activeCodeBlockViews) {
-    nv.refreshViewMode(mode);
-  }
-}
-
-export function broadcastAnchorChecksToCodeBlocks(results: AnchorCheckResult[]): void {
-  latestAnchorChecks = results;
-  for (const nv of activeCodeBlockViews) {
-    if (!nv.isReadOnly) nv.applyAnchorChecks(results);
-  }
-}
-
-export function syncAllDriftedCodeBlocks(): number {
-  let count = 0;
-  for (const nv of Array.from(activeCodeBlockViews)) {
-    if (!nv.isReadOnly && nv.syncIfDrifted()) count += 1;
-  }
-  return count;
-}
-
-export function toggleDriftDrawerForAnchor(src: string, locatorLabel: string): boolean {
-  for (const nv of activeCodeBlockViews) {
-    if (!nv.isReadOnly && nv.matchesAnchor(src, locatorLabel)) {
-      nv.toggleDriftDrawerPublic();
-      return true;
-    }
-  }
-  return false;
-}
-
-export function focusDriftDrawerForAnchor(src: string, locatorLabel: string): boolean {
-  for (const nv of activeCodeBlockViews) {
-    if (!nv.isReadOnly && nv.matchesAnchor(src, locatorLabel)) {
-      nv.focusAndOpenDriftDrawerPublic();
-      return true;
-    }
-  }
-  return false;
-}
-
-export function syncSingleDriftAnchor(src: string, locatorLabel: string): boolean {
-  for (const nv of activeCodeBlockViews) {
-    if (!nv.isReadOnly && nv.matchesAnchor(src, locatorLabel)) {
-      return nv.syncIfDrifted();
-    }
-  }
-  return false;
-}
-
-export function clearOtherCodeBlockSelections(except?: CodeBlockNodeView): void {
-  for (const nv of activeCodeBlockViews) {
-    if (nv !== except) {
-      nv.clearSelectionIfInactive();
-    }
-  }
-}
-
-export class CodeBlockNodeView implements NodeView {
+export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   dom: HTMLElement;
   readonly isReadOnly: boolean;
   private node: PMNode;
@@ -238,32 +146,25 @@ export class CodeBlockNodeView implements NodeView {
   private langCompartment = new Compartment();
   private wrapCompartment = new Compartment();
   private updating = false;
-  private showingPreview = false;
   private collapsed = false;
   private wrapped = false;
-  private driftState: AnchorCheckResult | null = null;
   private inactiveLines = new Set<number>();
-  private driftDrawerOpen = false;
-  private driftEscHandler: ((ev: KeyboardEvent) => void) | null = null;
   private interactions: CodeInteractions;
+  private drift: CodeBlockDriftController;
+  private preview: CodeBlockPreviewController;
   private started = false;
   private syntaxTimer?: number;
   private syntaxVersion = 0;
   private semanticVersion = 0;
   private analyzedVersion = -1;
   private semanticTimer: number | null = null;
-  private mermaidCache: { key: string; svg: string } | null = null;
-  private previewRenderSeq = 0;
-  private lastSandboxHeight = 140;
+  private jumpFlashTimer: number | null = null;
   private closeLangPicker: (() => void) | null = null;
   private surfaceId: string;
   private unregisterSurface: (() => void) | null = null;
-  private inViewport = typeof IntersectionObserver === "undefined";
   private destroyed = false;
   private proximityObs: IntersectionObserver | null = null;
-  private observer: IntersectionObserver | null = null;
-  private sandboxHandle: HtmlSandboxHandle | null = null;
-  private darkOverride: MediaDarkOverride | undefined;
+  private anchorInitRaf = 0;
 
   constructor(
     node: PMNode,
@@ -325,7 +226,7 @@ export class CodeBlockNodeView implements NodeView {
     this.driftBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      this.toggleDriftDrawer();
+      this.drift.toggleDrawer();
     });
     actions.appendChild(this.driftBtn);
 
@@ -347,7 +248,10 @@ export class CodeBlockNodeView implements NodeView {
     actions.appendChild(this.structBtn);
     this.refreshStructBtnVisibility();
 
-    if (this.isHtmlOrSvg()) {
+    const isHtmlOrSvgInit = this.lang() === "html" || this.lang() === "svg";
+    const isPreviewableInit = isHtmlOrSvgInit || this.lang() === "mermaid";
+
+    if (isHtmlOrSvgInit) {
       this.escBtn = document.createElement("button");
       this.escBtn.type = "button";
       this.escBtn.className = "emde-tb-btn";
@@ -356,24 +260,24 @@ export class CodeBlockNodeView implements NodeView {
       this.escBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        this.sandboxHandle?.deactivate();
+        this.preview.deactivateSandbox();
       });
       actions.appendChild(this.escBtn);
     }
 
-    if (this.isPreviewable()) {
+    if (isPreviewableInit) {
       this.toggleBtn = document.createElement("button");
       this.toggleBtn.type = "button";
       this.toggleBtn.className = "emde-tb-btn";
       this.toggleBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        this.setPreviewMode(!this.showingPreview);
+        this.preview.setPreviewMode(!this.preview.isShowing);
       });
       actions.appendChild(this.toggleBtn);
     }
 
-    if (this.isHtmlOrSvg()) {
+    if (isHtmlOrSvgInit) {
       if (!this.isReadOnly) {
         this.extractBtn = document.createElement("button");
         this.extractBtn.type = "button";
@@ -383,7 +287,7 @@ export class CodeBlockNodeView implements NodeView {
         this.extractBtn.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          void this.triggerExtract();
+          void this.preview.triggerExtract();
         });
         actions.appendChild(this.extractBtn);
       }
@@ -396,7 +300,7 @@ export class CodeBlockNodeView implements NodeView {
       this.darkAdaptBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        this.toggleSandboxDarkAdapt();
+        this.preview.toggleDarkAdapt();
       });
       actions.appendChild(this.darkAdaptBtn);
     }
@@ -473,6 +377,54 @@ export class CodeBlockNodeView implements NodeView {
     this.bodyEl.appendChild(this.collapsedBar);
     this.dom.appendChild(this.bodyEl);
 
+    this.drift = new CodeBlockDriftController({
+      dom: this.dom,
+      bodyEl: this.bodyEl,
+      driftBtn: this.driftBtn,
+      driftDrawerEl: this.driftDrawerEl,
+      pmView: this.pmView,
+      getNode: () => this.node,
+      getPos: () => this.getPos(),
+      getLang: () => this.lang(),
+      ensureUncollapsedForDrawer: () => {
+        if (this.collapsed) {
+          this.collapsed = false;
+          this.dom.classList.remove("is-collapsed");
+          this.collapsedBar.style.display = "none";
+          this.cmContainer.style.display = "block";
+        }
+      },
+      onAnchorSynced: ctx.onAnchorSynced,
+    });
+
+    this.preview = new CodeBlockPreviewController({
+      dom: this.dom,
+      bodyEl: this.bodyEl,
+      cmContainer: this.cmContainer,
+      previewContainer: this.previewContainer,
+      cspBadge: this.cspBadge,
+      escBtn: this.escBtn,
+      toggleBtn: this.toggleBtn,
+      darkAdaptBtn: this.darkAdaptBtn,
+      isReadOnly: this.isReadOnly,
+      getLang: () => this.lang(),
+      getCode: () => this.node.textContent,
+      getTheme: () => this.ctx.getTheme(),
+      getPos: () => this.getPos(),
+      isCollapsed: () => this.collapsed,
+      uncollapseSilently: () => {
+        this.collapsed = false;
+        this.dom.classList.remove("is-collapsed");
+        this.collapseBtn.title = "折叠";
+        this.collapseBtn.setAttribute("aria-label", "折叠代码块");
+        this.collapsedBar.style.display = "none";
+      },
+      refreshWrapBtnVisibility: () => this.refreshWrapBtnVisibility(),
+      onNotifyInspector: () => this.notifyInspector(),
+      onFocusCode: () => this.cm.focus(),
+      onExtractDiagram: ctx.onExtractDiagram,
+    });
+
     this.dom.addEventListener("mousedown", () => {
       claimInteractionFocus(this.surfaceId);
       clearOtherCodeBlockSelections(this);
@@ -482,41 +434,39 @@ export class CodeBlockNodeView implements NodeView {
     this.interactions = new CodeInteractions(ctx, this.surfaceId, {
       readOnly: this.isReadOnly,
       language: () => this.lang(),
-      preview: () => this.showingPreview,
+      preview: () => this.preview.isShowing,
+      peerCode: () => this.collectPeerCode(),
       anchor: () => {
-        const anchor = this.getPairedAnchorComment();
+        const anchor = this.drift.getPairedAnchorComment();
         if (!anchor) return null;
         return {
           src: anchor.src,
-          startLine: this.driftState?.liveStartLine ?? (Number(anchor.locatorLabel.match(/^L(\d+)/)?.[1]) || undefined),
+          startLine:
+            this.drift.liveStartLine ??
+            (Number(anchor.locatorLabel.match(/^L(\d+)/)?.[1]) || undefined),
         };
       },
       menu: () => ({
         collapsed: this.collapsed,
-        isPreviewable: this.isPreviewable(),
-        isHtmlOrSvg: this.isHtmlOrSvg(),
+        isPreviewable: this.preview.isPreviewable(),
+        isHtmlOrSvg: this.preview.isHtmlOrSvg(),
         onCopyAll: () => {
           copyWithInlineFeedback(this.node.textContent, this.copyBtn, this.copyBtn, 13);
         },
         wrapped: this.wrapped,
         onToggleWrap: () => this.setWrapped(!this.wrapped),
         onToggleCollapse: () => this.setCollapsed(!this.collapsed),
-        onTogglePreview: () => this.setPreviewMode(!this.showingPreview),
-        onExtractDiagram: this.isReadOnly ? undefined : () => void this.triggerExtract(),
-        darkAdaptLabel:
-          this.sandboxHandle?.darkAdapt === "invert" ? "显示原色" : "暗色适配",
-        onToggleDarkAdapt:
-          this.isHtmlOrSvg() &&
-          this.showingPreview &&
-          this.ctx.getTheme() === "dark" &&
-          Boolean(this.sandboxHandle?.autoDarkCandidate || this.darkOverride !== undefined)
-            ? () => this.toggleSandboxDarkAdapt()
-            : undefined,
-        hasDrift: !this.isReadOnly && this.driftState?.status === "drifted",
-        onToggleDriftDiff: this.isReadOnly ? undefined : () => this.toggleDriftDrawer(),
+        onTogglePreview: () => this.preview.setPreviewMode(!this.preview.isShowing),
+        onExtractDiagram: this.isReadOnly ? undefined : () => void this.preview.triggerExtract(),
+        darkAdaptLabel: this.preview.darkAdaptLabel,
+        onToggleDarkAdapt: this.preview.canToggleDarkAdapt()
+          ? () => this.preview.toggleDarkAdapt()
+          : undefined,
+        hasDrift: !this.isReadOnly && this.drift.hasDrift,
+        onToggleDriftDiff: this.isReadOnly ? undefined : () => this.drift.toggleDrawer(),
       }),
     });
-    this.dom.addEventListener("contextmenu", e => this.interactions.openMenu(e));
+    this.dom.addEventListener("contextmenu", (e) => this.interactions.openMenu(e));
 
     const startState = EditorState.create({
       doc: this.node.textContent,
@@ -539,27 +489,32 @@ export class CodeBlockNodeView implements NodeView {
         this.interactions.extensions(),
         createInactiveRegionsExtension(),
         createF8HighlightExtension(this.ctx.getF8Highlights(), this.ctx.onToggleF8Term),
-        cmKeymap.of([
-          ...this.boundaryKeymap(),
-          {
-            key: "Mod-z",
-            run: () => pmUndo(this.pmView.state, this.pmView.dispatch),
-          },
-          {
-            key: "Mod-y",
-            run: () => pmRedo(this.pmView.state, this.pmView.dispatch),
-          },
-          {
-            key: "Shift-Mod-z",
-            run: () => pmRedo(this.pmView.state, this.pmView.dispatch),
-          },
-          indentWithTab,
-          ...defaultKeymap,
-        ]),
+        cmKeymap.of(
+          this.isReadOnly
+            ? [...this.boundaryKeymap()]
+            : [
+                ...this.boundaryKeymap(),
+                {
+                  key: "Mod-z",
+                  run: () => pmUndo(this.pmView.state, this.pmView.dispatch),
+                },
+                {
+                  key: "Mod-y",
+                  run: () => pmRedo(this.pmView.state, this.pmView.dispatch),
+                },
+                {
+                  key: "Shift-Mod-z",
+                  run: () => pmRedo(this.pmView.state, this.pmView.dispatch),
+                },
+                indentWithTab,
+                ...defaultKeymap,
+              ]
+        ),
         CMView.updateListener.of((update) => this.forwardUpdate(update)),
         CMView.domEventHandlers({
           keydown: (ev, view) => {
             if (
+              !this.isReadOnly &&
               document.documentElement.getAttribute("data-caret-mode") === "overtype" &&
               !ev.isComposing &&
               !ev.ctrlKey &&
@@ -613,42 +568,92 @@ export class CodeBlockNodeView implements NodeView {
       { passive: false }
     );
 
-    blocks.set(this.dom, this);
-    if (!activeCodeBlockViews.size) window.addEventListener("keydown", onCtrlPress);
+    registerCodeBlockView(this, this.pmView);
     this.interactions.attach(this.cm);
 
     this.unregisterSurface = registerInteractionSurface(this.surfaceId, () => {
       this.clearSelectionForce();
     });
 
-    if (typeof IntersectionObserver === "undefined") {
+    this.proximityObs = observeCodeBlockProximity(this.dom, this.pmView);
+    if (!this.proximityObs) {
       this.startAnalysis();
-    } else {
-      // One observer per scroll container (main document OR sidebar read-only Markdown preview).
-      const scrollRoot = this.pmView.dom.closest(SCROLL_ROOT_SELECTOR);
-      const obs = getProximityObserver(scrollRoot);
-      this.proximityObs = obs;
-      obs.observe(this.dom);
     }
 
     const autoPreview =
-      (this.isHtmlOrSvg() && Boolean(this.node.attrs.live)) || this.lang() === "mermaid";
-    this.setupIntersectionObserver();
-    this.setPreviewMode(autoPreview, false);
+      (this.preview.isHtmlOrSvg() && Boolean(this.node.attrs.live)) || this.lang() === "mermaid";
+    this.preview.setupIntersectionObserver();
+    this.preview.setPreviewMode(autoPreview, false);
 
-    activeCodeBlockViews.add(this);
-    if (!this.isReadOnly && latestAnchorChecks.length > 0) {
-      requestAnimationFrame(() => this.applyAnchorChecks(latestAnchorChecks));
+    const cachedAnchorChecks = getLatestEditorAnchorChecks(this.pmView);
+    if (!this.isReadOnly && cachedAnchorChecks && cachedAnchorChecks.length > 0) {
+      this.anchorInitRaf = requestAnimationFrame(() => {
+        this.anchorInitRaf = 0;
+        const latest = getLatestEditorAnchorChecks(this.pmView);
+        if (!this.destroyed && latest && latest.length > 0) {
+          this.applyAnchorChecks(latest);
+        }
+      });
     }
   }
 
-  hoverAtPointer(hit: Element, pt: { x: number; y: number }) {
-    if (!this.showingPreview && !this.collapsed && this.cm.contentDOM.contains(hit)) {
+  /**
+   * Scroll the enclosing document container to a 1-based line inside this code block using
+   * CodeMirror 6's native line-height model (works accurately even for virtualized offscreen lines).
+   */
+  public scrollToCodeLine(
+    oneBasedLine: number,
+    scrollContainer: HTMLElement | null,
+    opts?: { instant?: boolean; flash?: boolean }
+  ): boolean {
+    if (this.destroyed || this.collapsed || this.preview.isShowing) return false;
+    const clampedLine = Math.max(1, Math.min(this.cm.state.doc.lines, oneBasedLine));
+    const lineInfo = this.cm.state.doc.line(clampedLine);
+    const block = this.cm.lineBlockAt(lineInfo.from);
+    if (scrollContainer) {
+      const containerRect = scrollContainer.getBoundingClientRect();
+      const contentRect = this.cm.contentDOM.getBoundingClientRect();
+      const targetTopInViewport = contentRect.top + block.top + block.height / 2;
+      const desiredTop =
+        scrollContainer.scrollTop +
+        (targetTopInViewport - containerRect.top) -
+        containerRect.height / 2;
+      scrollContainer.scrollTo({
+        top: Math.max(0, desiredTop),
+        behavior: opts?.instant ? "auto" : "smooth",
+      });
+    }
+    if (opts?.flash !== false) {
+      const domAt = this.cm.domAtPos(lineInfo.from);
+      const lineEl =
+        domAt.node instanceof HTMLElement
+          ? domAt.node.closest<HTMLElement>(".cm-line")
+          : domAt.node.parentElement?.closest<HTMLElement>(".cm-line");
+      if (lineEl) {
+        lineEl.classList.remove("emde-jump-flash");
+        void lineEl.offsetWidth;
+        lineEl.classList.add("emde-jump-flash");
+        if (this.jumpFlashTimer !== null) window.clearTimeout(this.jumpFlashTimer);
+        this.jumpFlashTimer = window.setTimeout(() => {
+          this.jumpFlashTimer = null;
+          lineEl.classList.remove("emde-jump-flash");
+        }, 1100);
+      }
+    }
+    return true;
+  }
+
+  public isCodeEditable(): boolean {
+    return !this.destroyed && !this.collapsed && !this.preview.isShowing;
+  }
+
+  public hoverAtPointer(hit: Element, pt: { x: number; y: number }): void {
+    if (!this.preview.isShowing && !this.collapsed && this.cm.contentDOM.contains(hit)) {
       this.interactions.updateCtrlHoverAt(pt.x, pt.y);
     }
   }
 
-  public startAnalysis() {
+  public startAnalysis(): void {
     if (this.started) return;
     this.started = true;
     this.proximityObs?.unobserve(this.dom);
@@ -657,20 +662,19 @@ export class CodeBlockNodeView implements NodeView {
     this.scheduleSemanticsRefresh();
   }
 
-  private scheduleSyntax(immediate: boolean) {
+  private scheduleSyntax(immediate: boolean): void {
     const version = ++this.syntaxVersion;
     window.clearTimeout(this.syntaxTimer);
-    if (!isTauriRuntime() && !isCLikeLang(this.lang())) return;
     const run = () => {
-      const paired = this.getPairedAnchorComment();
+      const paired = this.drift.getPairedAnchorComment();
       const anchor = paired?.src ? { anchorSrc: paired.src } : undefined;
       void syncTreeSitter(this.cm, this.lang(), () => version === this.syntaxVersion, anchor);
     };
     if (immediate) run();
-    else this.syntaxTimer = window.setTimeout(run, isTauriRuntime() ? 90 : 40);
+    else this.syntaxTimer = window.setTimeout(run, 90);
   }
 
-  refreshSemantics() {
+  public refreshSemantics(): void {
     if (this.started) this.scheduleSemanticsRefresh();
     else ++this.semanticVersion;
   }
@@ -680,20 +684,10 @@ export class CodeBlockNodeView implements NodeView {
   }
 
   private isCStyleLang(): boolean {
-    const l = this.lang();
-    return l === "c" || l === "cpp" || l === "c++" || l === "h" || l === "hpp" || ["cc", "cxx", "hh", "hxx"].includes(l);
+    return isCLikeLang(this.lang());
   }
 
-  private isHtmlOrSvg(): boolean {
-    const l = this.lang();
-    return l === "html" || l === "svg";
-  }
-
-  private isPreviewable(): boolean {
-    return this.isHtmlOrSvg() || this.lang() === "mermaid";
-  }
-
-  private refreshStructBtnVisibility() {
+  private refreshStructBtnVisibility(): void {
     const show =
       this.isCStyleLang() &&
       this.ctx.getViewMode() !== "write" &&
@@ -713,7 +707,7 @@ export class CodeBlockNodeView implements NodeView {
       const idx = $pos.index(0);
       if (idx > 0) {
         const prev = this.pmView.state.doc.child(idx - 1);
-        if (prev.type.name === "html_comment" && /emde:src=/.test(String(prev.attrs.content))) {
+        if (prev.type.name === "html_comment" && isSourceAnchorComment(String(prev.attrs.content))) {
           sourceAnchor = String(prev.attrs.content);
         }
       }
@@ -732,21 +726,21 @@ export class CodeBlockNodeView implements NodeView {
     };
   }
 
-  private notifyInspector() {
+  private notifyInspector(): void {
     const sel = this.buildInspectorSelection();
     if (sel) {
       this.ctx.onSelectInspector(sel);
     }
   }
 
-  private refreshWrapBtnVisibility() {
-    this.wrapBtn.style.display = this.showingPreview || this.collapsed ? "none" : "";
+  private refreshWrapBtnVisibility(): void {
+    this.wrapBtn.style.display = this.preview.isShowing || this.collapsed ? "none" : "";
   }
 
-  private setWrapped(next: boolean) {
+  private setWrapped(next: boolean): void {
     if (this.wrapped === next) return;
     const fromHeight =
-      !this.collapsed && !this.showingPreview
+      !this.collapsed && !this.preview.isShowing
         ? this.bodyEl.getBoundingClientRect().height
         : 0;
     this.wrapped = next;
@@ -761,7 +755,7 @@ export class CodeBlockNodeView implements NodeView {
     }
   }
 
-  private setCollapsed(next: boolean) {
+  private setCollapsed(next: boolean): void {
     if (this.collapsed === next) return;
     const fromHeight = this.bodyEl.getBoundingClientRect().height;
     this.collapsed = next;
@@ -778,12 +772,10 @@ export class CodeBlockNodeView implements NodeView {
       replayViewFadeIn(this.collapsedBar);
     } else {
       this.collapsedBar.style.display = "none";
-      if (this.showingPreview) {
+      if (this.preview.isShowing) {
         this.cmContainer.style.display = "none";
         this.previewContainer.style.display = "block";
-        if (this.previewContainer.childElementCount === 0) {
-          this.renderPreview(false);
-        }
+        this.preview.ensureRenderedWhenUncollapsed();
         replayViewFadeIn(this.previewContainer);
       } else {
         this.previewContainer.style.display = "none";
@@ -794,7 +786,7 @@ export class CodeBlockNodeView implements NodeView {
     animateHeightTransition(this.bodyEl, fromHeight);
   }
 
-  private openLangPicker() {
+  private openLangPicker(): void {
     if (this.closeLangPicker) {
       this.closeLangPicker();
       return;
@@ -824,251 +816,12 @@ export class CodeBlockNodeView implements NodeView {
     });
   }
 
-  private async triggerExtract() {
-    const pos = this.getPos();
-    if (pos === undefined || !this.isHtmlOrSvg()) return;
-    const lang = this.lang() as "html" | "svg";
-    const code = this.node.textContent;
-    const pngBase64 = await generateStaticFallbackPng(code, lang, lang.toUpperCase());
-    await this.ctx.onExtractDiagram(pos, lang, code, pngBase64);
-  }
-
-  private setupIntersectionObserver() {
-    if (!this.isPreviewable() || typeof IntersectionObserver === "undefined") return;
-    const attach = () => {
-      if (this.destroyed || !this.dom.isConnected || this.observer) return;
-      const scrollRoot = this.dom.closest(SCROLL_ROOT_SELECTOR) as HTMLElement | null;
-      const margin = this.isReadOnly ? "320px 0px 320px 0px" : "900px 0px 900px 0px";
-      this.observer = new IntersectionObserver(
-        (entries) => {
-          // Ignore transient callbacks while a container (such as sidebar Rendered mode) is hidden via `display: none`
-          // so live previews stay warm without destroying & recreating WebView2 sandbox iframes on toggle.
-          if (this.destroyed || (scrollRoot && scrollRoot.clientHeight === 0)) return;
-          const entry = entries[entries.length - 1];
-          if (!entry) return;
-          const visible = entry.isIntersecting;
-          if (visible !== this.inViewport) {
-            this.inViewport = visible;
-            if (this.showingPreview && !this.collapsed) {
-              this.renderPreview(false);
-            }
-          }
-        },
-        { root: scrollRoot, rootMargin: margin }
-      );
-      this.observer.observe(this.dom);
-    };
-    queueMicrotask(() => {
-      if (this.destroyed) return;
-      if (this.dom.isConnected) attach();
-      else requestAnimationFrame(attach);
-    });
-  }
-
-  private setPreviewMode(show: boolean, animate = true) {
-    const nextPreview = show && this.isPreviewable();
-    const fromHeight = animate ? this.bodyEl.getBoundingClientRect().height : 0;
-    this.showingPreview = nextPreview;
-    if (this.escBtn) this.escBtn.style.display = "none";
-    this.cspBadge.style.display = "none";
-
-    // Switching preview/source while collapsed automatically unfolds smoothly
-    if (this.collapsed) {
-      this.collapsed = false;
-      this.dom.classList.remove("is-collapsed");
-      this.collapseBtn.title = "折叠";
-      this.collapseBtn.setAttribute("aria-label", "折叠代码块");
-      this.collapsedBar.style.display = "none";
-    }
-
-    if (this.toggleBtn) {
-      this.toggleBtn.innerHTML = this.showingPreview
-        ? `${ICON_CODE_13}<span>源码</span>`
-        : `${ICON_EYE_13}<span>预览</span>`;
-      this.toggleBtn.title = this.showingPreview ? "查看源码" : "返回预览";
-      this.toggleBtn.setAttribute("aria-label", this.showingPreview ? "源码" : "预览");
-    }
-    this.refreshWrapBtnVisibility();
-
-    if (this.showingPreview) {
-      if (this.lang() === "mermaid") {
-        // Zero-flicker Mermaid handoff: uses synchronous SVG cache when unchanged,
-        // or pre-renders off-screen BEFORE hiding CodeMirror when edited!
-        const cachedSvg = getCachedMermaidSvg(this.node.textContent, this.ctx.getTheme());
-        if (this.inViewport || cachedSvg !== undefined) {
-          this.renderMermaidPreview(animate, fromHeight);
-        } else {
-          this.cmContainer.style.display = "none";
-          this.previewContainer.style.display = "block";
-          this.renderPreview(animate);
-        }
-        return;
-      }
-      this.cmContainer.style.display = "none";
-      this.previewContainer.style.display = "block";
-      this.renderPreview(animate);
-      if (animate) {
-        animateHeightTransition(this.bodyEl, fromHeight);
-        replayViewFadeIn(this.previewContainer);
-      }
-    } else {
-      this.previewRenderSeq += 1;
-      this.cleanupSandboxListeners();
-      this.refreshDarkAdaptBtn();
-      this.previewContainer.innerHTML = "";
-      this.previewContainer.style.display = "none";
-      this.cmContainer.style.display = "block";
-      if (animate) {
-        animateHeightTransition(this.bodyEl, fromHeight);
-        replayViewFadeIn(this.cmContainer);
-      }
-    }
-  }
-
-  private cleanupSandboxListeners() {
-    this.sandboxHandle?.destroy();
-    this.sandboxHandle = null;
-  }
-
-  private toggleSandboxDarkAdapt() {
-    if (!this.isHtmlOrSvg() || !this.showingPreview) return;
-    const isInverted = this.sandboxHandle?.darkAdapt === "invert";
-    this.darkOverride = isInverted ? "original" : "invert";
-    this.renderPreview(false);
-  }
-
-  private refreshDarkAdaptBtn() {
-    if (!this.darkAdaptBtn) return;
-    const handle = this.sandboxHandle;
-    const show =
-      this.isHtmlOrSvg() &&
-      this.showingPreview &&
-      this.ctx.getTheme() === "dark" &&
-      Boolean(handle && (handle.autoDarkCandidate || this.darkOverride !== undefined));
-    if (!show || !handle) {
-      this.darkAdaptBtn.style.display = "none";
-      return;
-    }
-    const isInverted = handle.darkAdapt === "invert";
-    this.darkAdaptBtn.style.display = "inline-flex";
-    this.darkAdaptBtn.innerHTML = isInverted ? ICON_SUN_13 : ICON_MOON_13;
-    this.darkAdaptBtn.title = isInverted ? "显示原色" : "暗色适配";
-    this.darkAdaptBtn.setAttribute("aria-label", isInverted ? "显示原色" : "暗色适配");
-  }
-
-  private renderPreview(animate = false) {
-    this.cleanupSandboxListeners();
-
-    // Off-screen skeleton without noisy technical copy (avoids eager WebView2 OOPIF creation off-screen)
-    if (!this.inViewport) {
-      this.refreshDarkAdaptBtn();
-      this.previewContainer.innerHTML = "";
-      const skeleton = document.createElement("div");
-      skeleton.className = "emde-lazy-skeleton";
-      skeleton.style.height = `${this.lastSandboxHeight}px`;
-      this.previewContainer.appendChild(skeleton);
-      return;
-    }
-
-    if (this.lang() === "mermaid") {
-      this.refreshDarkAdaptBtn();
-      this.renderMermaidPreview(animate, this.bodyEl.getBoundingClientRect().height);
-      return;
-    }
-
-    this.previewContainer.innerHTML = "";
-    if (this.isHtmlOrSvg()) {
-      this.sandboxHandle = mountHtmlSandboxPreview({
-        code: this.node.textContent,
-        lang: this.lang() as "html" | "svg",
-        theme: this.ctx.getTheme(),
-        darkOverride: this.darkOverride,
-        previewContainer: this.previewContainer,
-        cspBadge: this.cspBadge,
-        escBtn: this.escBtn,
-        initialHeight: this.lastSandboxHeight,
-        onHeightChange: (h) => {
-          this.lastSandboxHeight = h;
-        },
-        onNotifyInspector: () => this.notifyInspector(),
-        onDoubleClickToSource: () => {
-          this.setPreviewMode(false);
-          this.cm.focus();
-        },
-      });
-    }
-    this.refreshDarkAdaptBtn();
-  }
-
-  private mountMermaidSvg(svgHtml: string, isError: boolean, animate: boolean, fromHeight: number) {
-    mountMermaidSvgInto({
-      previewContainer: this.previewContainer,
-      cmContainer: this.cmContainer,
-      bodyEl: this.bodyEl,
-      svgHtml,
-      isError,
-      animate,
-      fromHeight,
-      onDoubleClickToSource: () => {
-        this.setPreviewMode(false);
-        this.cm.focus();
-      },
-    });
-  }
-
-  private renderMermaidPreview(animate = false, fromHeight = 0) {
-    const seq = ++this.previewRenderSeq;
-    const theme = this.ctx.getTheme();
-    const code = this.node.textContent;
-    const cacheKey = `${theme}\0${code}`;
-
-    // Instant 0ms synchronous path when SVG is already cached locally or globally -> ZERO blank flash!
-    if (this.mermaidCache && this.mermaidCache.key === cacheKey) {
-      this.mountMermaidSvg(this.mermaidCache.svg, false, animate, fromHeight);
-      return;
-    }
-    const sharedCached = getCachedMermaidSvg(code, theme);
-    if (sharedCached !== undefined) {
-      this.mermaidCache = { key: cacheKey, svg: sharedCached };
-      this.mountMermaidSvg(sharedCached, false, animate, fromHeight);
-      return;
-    }
-
-    if (!animate) {
-      this.cmContainer.style.display = "none";
-      this.previewContainer.style.display = "block";
-    }
-
-    void (async () => {
-      try {
-        const svg = await renderMermaidToSvg(code, theme);
-        if (seq !== this.previewRenderSeq || !this.showingPreview || this.collapsed || !this.dom.isConnected) {
-          return;
-        }
-        this.mermaidCache = { key: cacheKey, svg };
-        const liveFromHeight = animate ? this.bodyEl.getBoundingClientRect().height : 0;
-        this.mountMermaidSvg(svg, false, animate, liveFromHeight);
-      } catch (err) {
-        if (seq !== this.previewRenderSeq || !this.showingPreview || this.collapsed || !this.dom.isConnected) {
-          return;
-        }
-        const liveFromHeight = animate ? this.bodyEl.getBoundingClientRect().height : 0;
-        this.mountMermaidSvg(String(err), true, animate, liveFromHeight);
-      }
-    })();
-  }
-
-  public applyF8Highlights(entries: F8HighlightEntry[]) {
+  public applyF8Highlights(entries: F8HighlightEntry[]): void {
     this.cm.dispatch({ effects: setF8HighlightsEffect.of(entries) });
   }
 
-  public refreshTheme(_theme: ThemeMode) {
-    this.mermaidCache = null;
-    if (this.showingPreview && !this.collapsed) {
-      this.renderPreview(false);
-    } else {
-      this.refreshDarkAdaptBtn();
-    }
+  public refreshTheme(_theme: ThemeMode): void {
+    this.preview.onThemeChanged();
   }
 
   private boundaryKeymap() {
@@ -1115,7 +868,7 @@ export class CodeBlockNodeView implements NodeView {
     ];
   }
 
-  private forwardUpdate(update: { docChanged: boolean; state: EditorState; view: CMView }) {
+  private forwardUpdate(update: { docChanged: boolean; state: EditorState; view: CMView }): void {
     if (this.isReadOnly || this.updating || !update.docChanged) return;
     const pos = this.getPos();
     if (pos === undefined) return;
@@ -1126,11 +879,12 @@ export class CodeBlockNodeView implements NodeView {
     if (newText !== oldText) {
       this.updating = true;
       try {
+        const diff = computeMinimalDiff(oldText, newText);
         const tr = this.pmView.state.tr;
-        const start = offset;
-        const end = offset + oldText.length;
-        if (newText.length > 0) {
-          tr.replaceWith(start, end, this.pmView.state.schema.text(newText));
+        const start = offset + diff.from;
+        const end = offset + diff.toOld;
+        if (diff.insert.length > 0) {
+          tr.replaceWith(start, end, this.pmView.state.schema.text(diff.insert));
         } else {
           tr.delete(start, end);
         }
@@ -1141,9 +895,9 @@ export class CodeBlockNodeView implements NodeView {
     }
   }
 
-  setSelection(anchor: number, head: number) {
+  public setSelection(anchor: number, head: number): void {
     // Never auto-explode a live HTML/SVG/Mermaid preview into raw source on stray selection sync
-    if (this.showingPreview) {
+    if (this.preview.isShowing) {
       return;
     }
     this.cm.focus();
@@ -1155,7 +909,7 @@ export class CodeBlockNodeView implements NodeView {
     }
   }
 
-  update(node: PMNode): boolean {
+  public update(node: PMNode): boolean {
     if (node.type !== this.node.type) return false;
     const prevLang = this.lang();
     const prevText = this.node.textContent;
@@ -1172,11 +926,13 @@ export class CodeBlockNodeView implements NodeView {
     }
 
     const newText = node.textContent;
-    if (!this.updating && newText !== this.cm.state.doc.toString()) {
+    const currentCmText = this.cm.state.doc.toString();
+    if (!this.updating && newText !== currentCmText) {
       this.updating = true;
       try {
+        const diff = computeMinimalDiff(currentCmText, newText);
         this.cm.dispatch({
-          changes: { from: 0, to: this.cm.state.doc.length, insert: newText },
+          changes: { from: diff.from, to: diff.toOld, insert: diff.insert },
         });
       } finally {
         this.updating = false;
@@ -1184,11 +940,8 @@ export class CodeBlockNodeView implements NodeView {
     }
 
     if (newText !== prevText || this.lang() !== prevLang) {
-      this.mermaidCache = null;
       this.refreshStructBtnVisibility();
-      if (this.showingPreview && !this.collapsed) {
-        this.renderPreview(false);
-      }
+      this.preview.onContentChanged();
       if (!this.started) this.startAnalysis();
       else {
         this.scheduleSyntax(this.lang() !== prevLang);
@@ -1199,13 +952,17 @@ export class CodeBlockNodeView implements NodeView {
     return true;
   }
 
-  private scheduleSemanticsRefresh() {
+  private scheduleSemanticsRefresh(): void {
     const version = ++this.semanticVersion;
     if (this.semanticTimer !== null) {
       window.clearTimeout(this.semanticTimer);
       this.semanticTimer = null;
     }
-    if (!this.isCStyleLang() || this.ctx.getViewMode() === "write" || !this.node.textContent.includes("#if")) {
+    if (
+      !this.isCStyleLang() ||
+      this.ctx.getViewMode() === "write" ||
+      !this.node.textContent.includes("#if")
+    ) {
       if (!this.inactiveLines.size) return;
       this.inactiveLines.clear();
       this.cm.dispatch({ effects: setInactiveRegionsEffect.of([]) });
@@ -1217,15 +974,25 @@ export class CodeBlockNodeView implements NodeView {
     }, 80);
   }
 
-  async ensurePrintSemantics() {
-    if (!this.isCStyleLang() || this.ctx.getViewMode() === "write" ||
-        !this.node.textContent.includes("#if") || this.analyzedVersion === this.semanticVersion) return;
+  public async ensurePrintSemantics(): Promise<void> {
+    if (
+      !this.isCStyleLang() ||
+      this.ctx.getViewMode() === "write" ||
+      !this.node.textContent.includes("#if") ||
+      this.analyzedVersion === this.semanticVersion
+    ) {
+      return;
+    }
     if (this.semanticTimer !== null) window.clearTimeout(this.semanticTimer);
     this.semanticTimer = null;
     await this.analyzeRegions(this.semanticVersion);
   }
 
-  private async analyzeRegions(version: number) {
+  private collectPeerCode(): string | undefined {
+    return collectCLikePeerCode(this.pmView.state.doc, this.getPos());
+  }
+
+  private async analyzeRegions(version: number): Promise<void> {
     if (!this.dom.isConnected) return;
     const current = () =>
       version === this.semanticVersion &&
@@ -1233,6 +1000,8 @@ export class CodeBlockNodeView implements NodeView {
       this.ctx.getViewMode() !== "write";
     const ok = await syncCodeSemantics(this.cm, current, {
       language: this.lang(),
+      peerCode: this.collectPeerCode(),
+      docPath: this.ctx.getDocKey() || null,
       allowClangd: this.ctx.getViewMode() !== "write",
       showInactive: this.ctx.getViewMode() !== "write",
       includeSyntax: false,
@@ -1243,53 +1012,14 @@ export class CodeBlockNodeView implements NodeView {
     }
   }
 
-  public refreshViewMode(_mode: ViewMode) {
+  public refreshViewMode(_mode: ViewMode): void {
     this.refreshStructBtnVisibility();
     this.refreshSemantics();
   }
 
-  private getPairedAnchorComment(): {
-    commentPos: number;
-    commentNode: PMNode;
-    src: string;
-    locatorLabel: string;
-  } | null {
-    const pos = this.getPos();
-    if (pos === undefined) return null;
-    try {
-      const $pos = this.pmView.state.doc.resolve(pos);
-      const idx = $pos.index(0);
-      if (idx <= 0) return null;
-      const prev = this.pmView.state.doc.child(idx - 1);
-      if (prev.type.name !== "html_comment") return null;
-      const raw = String(prev.attrs.content || "");
-      const srcM = raw.match(/emde:src="([^"]+)"/);
-      if (!srcM) return null;
-      const symM = raw.match(/symbol="([^"]+)"/);
-      const regM = raw.match(/region="([^"]+)"/);
-      const linesM = raw.match(/lines="([^"]+)"/);
-      const locatorLabel = symM?.[1]
-        ? symM[1]
-        : regM?.[1]
-        ? `#${regM[1]}`
-        : linesM?.[1]
-        ? `L${linesM[1]}`
-        : "";
-      if (!locatorLabel) return null;
-      return {
-        commentPos: pos - prev.nodeSize,
-        commentNode: prev,
-        src: srcM[1],
-        locatorLabel,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  setPrintSource(printing: boolean) {
+  public setPrintSource(printing: boolean): void {
     this.dom.querySelector(".emde-print-source")?.remove();
-    if (!printing || (this.showingPreview && !this.collapsed)) return;
+    if (!printing || (this.preview.isShowing && !this.collapsed)) return;
     const pre = buildPrintSourcePre(
       this.cm.state.doc.toString(),
       this.lang() || "text",
@@ -1299,154 +1029,36 @@ export class CodeBlockNodeView implements NodeView {
     this.dom.appendChild(pre);
   }
 
-  public applyAnchorChecks(results: AnchorCheckResult[]) {
-    const paired = this.getPairedAnchorComment();
-    if (!paired) {
-      this.driftState = null;
-      this.driftBtn.style.display = "none";
-      this.dom.classList.remove("is-drifted");
-      if (this.driftDrawerOpen) this.setDriftDrawerOpen(false);
-      return;
-    }
-    const hit =
-      results.find(
-        (r) => r.src === paired.src && r.locatorLabel === paired.locatorLabel
-      ) ?? null;
-    this.driftState = hit;
-    if (hit && hit.status === "drifted") {
-      const stats = hit.diff ? ` +${hit.diff.added}/-${hit.diff.removed}` : "";
-      this.driftBtn.innerHTML = `${ICON_SYNC_12}<span>对比 / 同步${stats}</span>`;
-      this.driftBtn.title = `${hit.src} › ${hit.locatorLabel}`;
-      this.driftBtn.style.display = "inline-flex";
-      this.dom.classList.add("is-drifted");
-      if (this.driftDrawerOpen) this.renderDriftDrawer();
-    } else {
-      this.driftBtn.style.display = "none";
-      this.dom.classList.remove("is-drifted");
-      if (this.driftDrawerOpen) this.setDriftDrawerOpen(false);
-    }
+  public applyAnchorChecks(results: AnchorCheckResult[]): void {
+    this.drift.applyAnchorChecks(results);
   }
 
   public matchesAnchor(src: string, locatorLabel: string): boolean {
-    const paired = this.getPairedAnchorComment();
-    return Boolean(
-      paired &&
-        paired.src === src &&
-        paired.locatorLabel === locatorLabel &&
-        this.driftState?.status === "drifted"
-    );
+    return this.drift.matchesAnchor(src, locatorLabel);
   }
 
   public toggleDriftDrawerPublic(): void {
-    this.toggleDriftDrawer();
+    this.drift.toggleDrawer();
   }
 
   public focusAndOpenDriftDrawerPublic(): void {
-    if (!this.driftState || this.driftState.status !== "drifted") return;
-    if (!this.driftDrawerOpen) {
-      this.setDriftDrawerOpen(true);
-    }
-    const scroller = this.dom.closest(SCROLL_ROOT_SELECTOR) as HTMLElement | null;
-    scrollElementWithinContainer(this.dom, scroller, { block: "center", behavior: "smooth" });
+    this.drift.focusAndOpenDrawer();
   }
 
-  private toggleDriftDrawer() {
-    if (!this.driftState || this.driftState.status !== "drifted") return;
-    this.setDriftDrawerOpen(!this.driftDrawerOpen);
-  }
-
-  private cleanupDriftEscHandler() {
-    if (this.driftEscHandler) {
-      window.removeEventListener("keydown", this.driftEscHandler);
-      this.driftEscHandler = null;
-    }
-  }
-
-  private setDriftDrawerOpen(open: boolean) {
-    if (this.driftDrawerOpen === open) return;
-    const fromHeight = this.bodyEl.getBoundingClientRect().height;
-    this.driftDrawerOpen = open;
-    this.cleanupDriftEscHandler();
-    if (open) {
-      if (this.collapsed) {
-        this.collapsed = false;
-        this.dom.classList.remove("is-collapsed");
-        this.collapsedBar.style.display = "none";
-        this.cmContainer.style.display = "block";
-      }
-      this.renderDriftDrawer();
-      this.driftDrawerEl.style.display = "block";
-      replayViewFadeIn(this.driftDrawerEl);
-      this.driftEscHandler = (ev: KeyboardEvent) => {
-        if (ev.key === "Escape" && this.driftDrawerOpen) {
-          ev.preventDefault();
-          this.setDriftDrawerOpen(false);
-        }
-      };
-      window.addEventListener("keydown", this.driftEscHandler);
-    } else {
-      this.driftDrawerEl.style.display = "none";
-      this.driftDrawerEl.innerHTML = "";
-    }
-    animateHeightTransition(this.bodyEl, fromHeight);
-  }
-
-  private renderDriftDrawer() {
-    this.driftDrawerEl.innerHTML = "";
-    const st = this.driftState;
-    if (!st || st.status !== "drifted") return;
-    renderDriftDrawerInto(
-      this.driftDrawerEl,
-      st,
-      this.lang() || "c",
-      () => {
-        this.syncIfDrifted();
-      },
-      () => this.setDriftDrawerOpen(false)
-    );
-  }
-
-  /** Atomically replaces BOTH code_block text and paired html_comment hash in ONE Ctrl+Z transaction. */
   public syncIfDrifted(): boolean {
-    const st = this.driftState;
-    if (!st || st.status !== "drifted" || st.liveCode === null) return false;
-    const pos = this.getPos();
-    const paired = this.getPairedAnchorComment();
-    if (pos === undefined) return false;
-
-    const tr = this.pmView.state.tr;
-    // Update code block body first (higher position, so lower comment pos doesn't shift!)
-    const start = pos + 1;
-    const end = start + this.node.textContent.length;
-    if (st.liveCode.length > 0) {
-      tr.replaceWith(start, end, this.pmView.state.schema.text(st.liveCode));
-    } else {
-      tr.delete(start, end);
-    }
-
-    if (paired && st.updatedComment) {
-      tr.setNodeMarkup(paired.commentPos, undefined, {
-        ...paired.commentNode.attrs,
-        content: st.updatedComment,
-      });
-    }
-
-    this.pmView.dispatch(closeHistory(tr));
-    this.setDriftDrawerOpen(false);
-    this.ctx.onAnchorSynced?.(`${st.src} › ${st.locatorLabel}`);
-    return true;
+    return this.drift.syncIfDrifted();
   }
 
-  selectNode() {
+  public selectNode(): void {
     this.dom.classList.add("ProseMirror-selectednode");
     this.notifyInspector();
   }
 
-  deselectNode() {
+  public deselectNode(): void {
     this.dom.classList.remove("ProseMirror-selectednode");
   }
 
-  clearSelectionIfInactive(): void {
+  public clearSelectionIfInactive(): void {
     if (!this.cm || this.cm.hasFocus) return;
     this.clearSelectionForce();
   }
@@ -1459,52 +1071,39 @@ export class CodeBlockNodeView implements NodeView {
     }
   }
 
-  stopEvent(event: Event): boolean {
+  public stopEvent(event: Event): boolean {
     return this.dom.contains(event.target as Node);
   }
 
-  ignoreMutation(): boolean {
+  public ignoreMutation(): boolean {
     return true;
   }
 
-  destroy() {
+  public destroy(): void {
     this.destroyed = true;
     this.interactions.destroy();
     if (this.semanticTimer !== null) {
       window.clearTimeout(this.semanticTimer);
       this.semanticTimer = null;
     }
+    if (this.jumpFlashTimer !== null) {
+      window.clearTimeout(this.jumpFlashTimer);
+      this.jumpFlashTimer = null;
+    }
     this.closeLangPicker?.();
-    this.cleanupDriftEscHandler();
+    this.drift.destroy();
+    this.preview.destroy();
     window.clearTimeout(this.syntaxTimer);
     ++this.syntaxVersion;
     ++this.semanticVersion;
+    if (this.anchorInitRaf) {
+      cancelAnimationFrame(this.anchorInitRaf);
+      this.anchorInitRaf = 0;
+    }
     this.proximityObs?.unobserve(this.dom);
     this.proximityObs = null;
-    blocks.delete(this.dom);
     this.unregisterSurface?.();
-    activeCodeBlockViews.delete(this);
-    if (!activeCodeBlockViews.size) {
-      window.removeEventListener("keydown", onCtrlPress);
-      fallbackProximityObserver?.disconnect();
-      fallbackProximityObserver = undefined;
-    }
-    this.cleanupSandboxListeners();
-    this.observer?.disconnect();
+    unregisterCodeBlockView(this, this.pmView);
     this.cm.destroy();
   }
-}
-
-export function enterCodeBlockFromProse(pmView: PMView, dir: -1 | 1): boolean {
-  const { $head, empty } = pmView.state.selection;
-  if (!empty) return false;
-  const pos = dir > 0 ? $head.after() : $head.before();
-  if (pos < 0 || pos > pmView.state.doc.content.size) return false;
-  const target = dir > 0 ? pmView.state.doc.nodeAt(pos) : pmView.state.doc.resolve(pos).nodeBefore;
-  if (target && target.type.name === "code_block") {
-    const inside = dir > 0 ? pos + 1 : pos - 1;
-    pmView.dispatch(pmView.state.tr.setSelection(TextSelection.create(pmView.state.doc, inside)));
-    return true;
-  }
-  return false;
 }

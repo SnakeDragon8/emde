@@ -739,7 +739,7 @@
   position: fixed;
   inset: 0;
   background: rgba(15, 18, 25, 0.26);
-  z-index: 50;
+  z-index: var(--emde-z-palette);
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -859,7 +859,7 @@
 /* ==================== Context Menu ==================== */
 .emde-context-menu {
   position: fixed;
-  z-index: 60;
+  z-index: var(--emde-z-context-menu);
   min-width: 188px;
   border: 1px solid var(--emde-border-strong);
   background: var(--emde-surface-glass);
@@ -917,7 +917,7 @@
   position: fixed;
   right: 16px;
   bottom: 36px;
-  z-index: 45;
+  z-index: var(--emde-z-toast);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1093,7 +1093,7 @@
 .emde-lightbox-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: var(--emde-z-lightbox);
   background: rgba(10, 12, 18, 0.78);
   backdrop-filter: blur(8px);
   display: flex;

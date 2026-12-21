@@ -24,12 +24,12 @@ export const LinkPopover: React.FC<LinkPopoverProps> = ({ state, onConfirm, onCl
 
   useEffect(() => {
     if (!state) return;
-    const releaseOverlay = registerBlockingOverlay("link-popover");
+    const releaseOverlay = registerBlockingOverlay("link-popover", { onEscape: onClose });
     setHref(state.initialHref || "https://");
-    const t = window.setTimeout(() => {
+    const raf = requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
-    }, 10);
+    });
 
     const onOutsideDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
@@ -38,7 +38,7 @@ export const LinkPopover: React.FC<LinkPopoverProps> = ({ state, onConfirm, onCl
     };
     window.addEventListener("mousedown", onOutsideDown, true);
     return () => {
-      window.clearTimeout(t);
+      cancelAnimationFrame(raf);
       window.removeEventListener("mousedown", onOutsideDown, true);
       releaseOverlay();
     };

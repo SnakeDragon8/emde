@@ -61,4 +61,15 @@ describe("Typography & Monospace Guardrails", () => {
       );
     }
   });
+
+  it("bundles real JetBrains Mono 600 weight and bans faux-bold inline code or 800-weight heading escalation", () => {
+    const mainTsx = fs.readFileSync(path.join(ROOT, "src/main.tsx"), "utf8");
+    expect(mainTsx).toContain("@fontsource/jetbrains-mono/latin-600.css");
+
+    const editorCss = fs.readFileSync(path.join(ROOT, "src/styles/editor.css"), "utf8");
+    expect(editorCss).toContain("font-synthesis-weight: none;");
+    expect(editorCss).not.toMatch(/font-weight:\s*800/);
+    expect(editorCss).toMatch(/\.ProseMirror h5\s*\{/);
+    expect(editorCss).toMatch(/\.ProseMirror h6\s*\{/);
+  });
 });

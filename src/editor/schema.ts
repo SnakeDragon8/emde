@@ -1,8 +1,33 @@
 import { Schema, type MarkSpec, type NodeSpec } from "prosemirror-model";
+import { isSourceAnchorComment } from "@/utils/anchorComment";
+
+export type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
+
+export const CALLOUT_LABELS: Record<CalloutKind, string> = {
+  note: "说明 · NOTE",
+  tip: "提示 · TIP",
+  important: "重要 · IMPORTANT",
+  warning: "注意 · WARNING",
+  caution: "警告 · CAUTION",
+};
+
+export function normalizeCalloutKind(raw: string | null | undefined): CalloutKind | null {
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (
+    lower === "note" ||
+    lower === "tip" ||
+    lower === "important" ||
+    lower === "warning" ||
+    lower === "caution"
+  ) {
+    return lower;
+  }
+  return null;
+}
 
 const blockMetaAttrs = {
-  rawSource: { default: null as string | null },
-  rawHash: { default: null as string | null },
+  rawId: { default: null as number | null },
 };
 
 const nodes: Record<string, NodeSpec> = {
@@ -37,7 +62,7 @@ const nodes: Record<string, NodeSpec> = {
     parseDOM: [{ tag: "div[data-emde-comment]" }],
     toDOM(node) {
       const content = String(node.attrs.content || "");
-      const isEmdeSrc = /emde:src=/.test(content);
+      const isEmdeSrc = isSourceAnchorComment(content);
       return [
         "div",
         {
@@ -63,9 +88,31 @@ const nodes: Record<string, NodeSpec> = {
     group: "block",
     defining: true,
     selectable: false,
-    attrs: { ...blockMetaAttrs },
-    parseDOM: [{ tag: "blockquote" }],
-    toDOM() {
+    attrs: {
+      callout: { default: null as CalloutKind | null },
+      ...blockMetaAttrs,
+    },
+    parseDOM: [
+      {
+        tag: "blockquote",
+        getAttrs(dom) {
+          const el = dom as HTMLElement;
+          return { callout: normalizeCalloutKind(el.getAttribute("data-callout")) };
+        },
+      },
+    ],
+    toDOM(node) {
+      const callout = normalizeCalloutKind(node.attrs.callout as string | null);
+      if (callout) {
+        return [
+          "blockquote",
+          {
+            "data-callout": callout,
+            "data-callout-label": CALLOUT_LABELS[callout],
+          },
+          0,
+        ];
+      }
       return ["blockquote", 0];
     },
   },
@@ -302,9 +349,20 @@ const nodes: Record<string, NodeSpec> = {
     inline: true,
     group: "inline",
     selectable: false,
-    parseDOM: [{ tag: "br" }],
-    toDOM() {
-      return ["br"];
+    attrs: {
+      asHtml: { default: false },
+    },
+    parseDOM: [
+      {
+        tag: "br",
+        getAttrs(dom) {
+          const el = dom as HTMLElement;
+          return { asHtml: el.getAttribute("data-br-html") === "true" };
+        },
+      },
+    ],
+    toDOM(node) {
+      return node.attrs.asHtml ? ["br", { "data-br-html": "true" }] : ["br"];
     },
   },
   image: {
@@ -407,6 +465,38 @@ const marks: Record<string, MarkSpec> = {
     parseDOM: [{ tag: "s" }, { tag: "del" }],
     toDOM() {
       return ["del", 0];
+    },
+  },
+  highlight: {
+    parseDOM: [{ tag: "mark" }],
+    toDOM() {
+      return ["mark", 0];
+    },
+  },
+  underline: {
+    parseDOM: [{ tag: "u" }],
+    toDOM() {
+      return ["u", 0];
+    },
+  },
+  kbd: {
+    parseDOM: [{ tag: "kbd" }],
+    toDOM() {
+      return ["kbd", 0];
+    },
+  },
+  sub: {
+    excludes: "sup",
+    parseDOM: [{ tag: "sub" }],
+    toDOM() {
+      return ["sub", 0];
+    },
+  },
+  sup: {
+    excludes: "sub",
+    parseDOM: [{ tag: "sup" }],
+    toDOM() {
+      return ["sup", 0];
     },
   },
   code: {

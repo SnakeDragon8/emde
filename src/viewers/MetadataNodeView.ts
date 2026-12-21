@@ -8,6 +8,7 @@ import {
 } from "@/editor/nodeViewGuards";
 import { clearChipSelection } from "@/editor/chipSelectionPlugin";
 import { toggleDriftDrawerForAnchor } from "@/codeblock/CodeBlockNodeView";
+import { parseSourceAnchorMeta } from "@/utils/anchorComment";
 import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
 import { inputCaretController } from "@/utils/inputCaretController";
 
@@ -252,12 +253,18 @@ export class FrontmatterNodeView implements NodeView {
   }
 }
 
-const activeCommentViews = new Set<HtmlCommentNodeView>();
-let latestAnchorResults: AnchorCheckResult[] = [];
+const commentsByEditor = new WeakMap<EditorView, Set<HtmlCommentNodeView>>();
+const latestAnchorResultsByEditor = new WeakMap<EditorView, AnchorCheckResult[]>();
 
-export function broadcastAnchorChecksToComments(results: AnchorCheckResult[]): void {
-  latestAnchorResults = results;
-  for (const v of activeCommentViews) {
+export function broadcastAnchorChecksToComments(
+  results: AnchorCheckResult[],
+  pmView?: EditorView | null
+): void {
+  if (!pmView) return;
+  latestAnchorResultsByEditor.set(pmView, results);
+  const views = commentsByEditor.get(pmView);
+  if (!views) return;
+  for (const v of views) {
     if (v.isEditable) v.applyAnchorResults(results);
   }
 }
@@ -301,10 +308,16 @@ export class HtmlCommentNodeView implements NodeView {
         this.render();
       }
     });
-    activeCommentViews.add(this);
+    let editorSet = commentsByEditor.get(this.view);
+    if (!editorSet) {
+      editorSet = new Set();
+      commentsByEditor.set(this.view, editorSet);
+    }
+    editorSet.add(this);
     this.render();
-    if (this.view.editable && latestAnchorResults.length > 0) {
-      this.applyAnchorResults(latestAnchorResults);
+    const cachedResults = latestAnchorResultsByEditor.get(this.view);
+    if (this.view.editable && cachedResults && cachedResults.length > 0) {
+      this.applyAnchorResults(cachedResults);
     }
   }
 
@@ -362,8 +375,9 @@ export class HtmlCommentNodeView implements NodeView {
           this.view.dispatch(tr);
         }
         this.render();
-        if (latestAnchorResults.length > 0) {
-          this.applyAnchorResults(latestAnchorResults);
+        const cachedResults = latestAnchorResultsByEditor.get(this.view);
+        if (this.view.editable && cachedResults && cachedResults.length > 0) {
+          this.applyAnchorResults(cachedResults);
         }
       };
 
@@ -383,8 +397,9 @@ export class HtmlCommentNodeView implements NodeView {
           this.clearOutside();
           this.editing = false;
           this.render();
-          if (latestAnchorResults.length > 0) {
-            this.applyAnchorResults(latestAnchorResults);
+          const cachedResults = latestAnchorResultsByEditor.get(this.view);
+          if (this.view.editable && cachedResults && cachedResults.length > 0) {
+            this.applyAnchorResults(cachedResults);
           }
           this.view.focus();
         }
@@ -399,21 +414,12 @@ export class HtmlCommentNodeView implements NodeView {
       return;
     }
 
-    const srcMatch = content.match(/emde:src="([^"]+)"/);
+    const anchorMeta = parseSourceAnchorMeta(content);
 
-    if (srcMatch) {
-      const fullSrc = srcMatch[1];
+    if (anchorMeta) {
+      const fullSrc = anchorMeta.src;
       const fileName = fullSrc.split("/").pop() || fullSrc;
-      const symMatch = content.match(/symbol="([^"]+)"/);
-      const regMatch = content.match(/region="([^"]+)"/);
-      const linesMatch = content.match(/lines="([^"]+)"/);
-      const target = symMatch?.[1]
-        ? symMatch[1]
-        : regMatch?.[1]
-        ? `#${regMatch[1]}`
-        : linesMatch
-        ? `L${linesMatch[1]}`
-        : "";
+      const target = anchorMeta.locatorLabel;
 
       this.anchorKey = { src: fullSrc, target };
       this.dom.className = "emde-src-anchor";
@@ -457,7 +463,7 @@ export class HtmlCommentNodeView implements NodeView {
         e.preventDefault();
         e.stopPropagation();
         if (this.anchorKey && badge.classList.contains("is-drifted")) {
-          toggleDriftDrawerForAnchor(this.anchorKey.src, this.anchorKey.target);
+          toggleDriftDrawerForAnchor(this.anchorKey.src, this.anchorKey.target, this.view);
         }
       });
       this.dom.appendChild(badge);
@@ -507,8 +513,9 @@ export class HtmlCommentNodeView implements NodeView {
     this.node = node;
     if (prev !== next) {
       this.render();
-      if (latestAnchorResults.length > 0) {
-        this.applyAnchorResults(latestAnchorResults);
+      const cachedResults = latestAnchorResultsByEditor.get(this.view);
+      if (this.view.editable && cachedResults && cachedResults.length > 0) {
+        this.applyAnchorResults(cachedResults);
       }
     }
     return true;
@@ -516,7 +523,11 @@ export class HtmlCommentNodeView implements NodeView {
 
   destroy(): void {
     this.clearOutside();
-    activeCommentViews.delete(this);
+    const editorSet = commentsByEditor.get(this.view);
+    if (editorSet) {
+      editorSet.delete(this);
+      if (editorSet.size === 0) commentsByEditor.delete(this.view);
+    }
   }
 
   stopEvent(event: Event): boolean {

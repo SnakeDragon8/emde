@@ -107,11 +107,11 @@ export function createSmartPastePlugin(callbacks: SmartPasteCallbacks): Plugin {
 
         // 3. Large contiguous hex byte dump
         if (detectHexDump(text)) {
+          event.preventDefault();
           const insertPos = view.state.selection.from;
-          setTimeout(() => {
-            callbacks.onHexDumpPasted(insertPos, text.trim());
-          }, 30);
-          return false;
+          view.dispatch(view.state.tr.insertText(text).scrollIntoView());
+          callbacks.onHexDumpPasted(insertPos, text.trim());
+          return true;
         }
 
         return false;

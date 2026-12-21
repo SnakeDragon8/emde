@@ -1,5 +1,5 @@
 import { markdownPath } from "@/services/fileLanguage";
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ChevronRight,
   FileCode2,
@@ -31,6 +31,8 @@ interface LeftSidebarProps {
   onCreateDir: (relPath: string) => void;
   onRenameEntry: (oldRelPath: string, newRelPath: string) => void;
   onDeleteEntry: (relPath: string, isDir: boolean) => void;
+  onRevealInExplorer?: (relPath: string) => void;
+  onCopyFullPath?: (relPath: string) => void;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
   onJumpOutline: (pos: number) => void;
   onCycleF8Term: (term: string) => void;
@@ -81,6 +83,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   onCreateDir,
   onRenameEntry,
   onDeleteEntry,
+  onRevealInExplorer,
+  onCopyFullPath,
   onOpenContextMenu,
   onJumpOutline,
   onCycleF8Term,
@@ -106,7 +110,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   const [editMode, setEditMode] = useState<InlineEditMode>(null);
   const [draftName, setDraftName] = useState("");
 
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
   const startVerticalResize = (startY: number) => {
+    dragCleanupRef.current?.();
     const startH = outlineHeight;
     const totalH = sidebarRef.current?.clientHeight ?? 680;
     const maxH = Math.max(150, Math.min(460, totalH - 160));
@@ -120,17 +132,23 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
       setOutlineHeight(latestH);
     };
 
-    const onUp = () => {
+    const cleanup = (persist: boolean) => {
+      dragCleanupRef.current = null;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
-      try {
-        localStorage.setItem("emde:leftOutlineHeight", String(latestH));
-      } catch {
-        // ignore
+      if (persist) {
+        try {
+          localStorage.setItem("emde:leftOutlineHeight", String(latestH));
+        } catch {
+          // ignore
+        }
       }
     };
+
+    const onUp = () => cleanup(true);
+    dragCleanupRef.current = () => cleanup(false);
 
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -201,10 +219,30 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
     }
 
     items.push(
+      ...(onRevealInExplorer
+        ? [
+            {
+              id: "tree-reveal-explorer",
+              label: "在资源管理器中显示",
+              dividerBefore: items.length > 0,
+              run: () => onRevealInExplorer(node.relPath),
+            },
+          ]
+        : []),
+      ...(onCopyFullPath
+        ? [
+            {
+              id: "tree-copy-full-path",
+              label: "复制完整路径",
+              dividerBefore: items.length > 0 && !onRevealInExplorer,
+              run: () => onCopyFullPath(node.relPath),
+            },
+          ]
+        : []),
       {
         id: "tree-rename",
         label: "重命名",
-        dividerBefore: items.length > 0,
+        dividerBefore: items.length > 0 || Boolean(onRevealInExplorer || onCopyFullPath),
         run: () => startRename(node),
       },
       {

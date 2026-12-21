@@ -1,6 +1,6 @@
 import { test, expect } from "./fixtures";
 
-test("reloads tabs and independent reading positions, skips missing entries", async ({ page }) => {
+test("reloads tabs and independent reading positions, skips missing entries", async ({ page, workspace }) => {
   await page.goto("/");
   const scroll = page.locator(".emde-document-scroll");
   const first = page.locator(".emde-tab", { hasText: "uart_design.md" });
@@ -40,7 +40,7 @@ test("reloads tabs and independent reading positions, skips missing entries", as
   await page.keyboard.press("Control+k");
   await page.locator(".emde-palette-input-row input").fill("最近工作区");
   await expect(page.locator(".emde-palette-item")).toHaveCount(1);
-  await expect(page.locator(".emde-palette-item")).toContainText("/demo-workspace");
+  await expect(page.locator(".emde-palette-item")).toContainText(workspace.root);
   await expect(page.locator(".emde-toast")).toHaveCount(0);
 });
 
@@ -48,9 +48,12 @@ test("switches recent desktop roots with the same document path via the Tauri br
   await page.addInitScript(() => {
     const roots = ["D:/alpha", "D:/beta"];
     const key = "emde:sessions:v1";
-    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(roots.map(root => ({
-      root, tabs: [{ path: "notes.md", ratio: 0 }], active: "notes.md",
-    }))));
+    if (!sessionStorage.getItem("__emde_alpha_seeded")) {
+      sessionStorage.setItem("__emde_alpha_seeded", "1");
+      localStorage.setItem(key, JSON.stringify(roots.map(root => ({
+        root, tabs: [{ path: "notes.md", ratio: 0 }], active: "notes.md",
+      }))));
+    }
     let root = "";
     Object.assign(window, {
       __TAURI_INTERNALS__: {
@@ -61,7 +64,16 @@ test("switches recent desktop roots with the same document path via the Tauri br
             root = args.path;
             return { workspaceRoot: root, config: {}, hasConfig: false };
           }
+          if (cmd === "open_workspace_bundle") {
+            root = args.path;
+            return {
+              discovery: { workspaceRoot: root, config: {}, hasConfig: false },
+              tree: [{ name: "notes.md", relPath: "notes.md", isDir: false, children: [] }],
+              files: { "notes.md": "# " + root },
+            };
+          }
           if (cmd === "list_workspace_tree") return [{ name: "notes.md", relPath: "notes.md", isDir: false, children: [] }];
+          if (cmd === "analyze_code_syntax") return { spans: [], folds: [] };
           if (cmd === "read_markdown_file") return "# " + root;
           if (cmd === "stat_workspace_file") return { exists: true, mtimeMs: 0 };
           if (cmd === "get_code_engine_status") return { mode: "static-fallback" };

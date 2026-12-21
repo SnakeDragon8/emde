@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0",
+  "projectRoot": "./firmware",
+  "code": {
+    "ideProject": "./firmware/MDK-ARM/demo.uvprojx",
+    "extraArgs": ["-DUSE_HAL_DRIVER", "-DUART_DMA_ENABLE=1"],
+    "defaultHeaders": ["Core/Inc/uart.h"]
+  },
+  "hardware": {
+    "svdPaths": ["./firmware/CMSIS/STM32F407.svd"],
+    "defaultAbi": {
+      "pointerBits": 32,
+      "endian": "little"
+    }
+  }
+}

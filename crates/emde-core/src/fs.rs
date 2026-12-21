@@ -295,6 +295,103 @@ pub fn save_pasted_asset(
     })
 }
 
+/// Save a pasted/dropped image next to a standalone external `.md` file inside `./assets/`,
+/// avoiding polluting loose directories (like Desktop) with a `.emde/` config folder.
+pub fn save_external_pasted_asset(
+    doc_abs_path: &Path,
+    ext: &str,
+    base64_data: &str,
+) -> Result<SavedAsset> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_data.trim())
+        .map_err(|e| EmdeError::InvalidPath(format!("Invalid base64 image data: {e}")))?;
+    save_external_asset_bytes(doc_abs_path, ext, &bytes)
+}
+
+pub fn save_external_asset_bytes(
+    doc_abs_path: &Path,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<SavedAsset> {
+    let doc_dir = doc_abs_path
+        .parent()
+        .ok_or_else(|| EmdeError::InvalidPath(doc_abs_path.display().to_string()))?;
+    let assets_dir = doc_dir.join("assets");
+    fs::create_dir_all(&assets_dir)?;
+
+    let clean_ext = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let ext_final = if clean_ext.is_empty() {
+        "png".to_string()
+    } else {
+        clean_ext.to_lowercase()
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let hash_hex = format!("{:x}", hasher.finalize());
+    let short_hash = &hash_hex[..8];
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let file_name = format!("paste_{stamp}_{short_hash}.{ext_final}");
+    let target = assets_dir.join(&file_name);
+    fs::write(&target, bytes)?;
+
+    Ok(SavedAsset {
+        abs_path: normalize_slashes(&target),
+        markdown_path: format!("assets/{file_name}"),
+        file_name,
+    })
+}
+
+pub fn save_workspace_asset_bytes(
+    workspace_root: &Path,
+    current_doc_path: Option<&str>,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<SavedAsset> {
+    let emde_dir = ensure_emde_layout(workspace_root)?;
+    let clean_ext = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let ext_final = if clean_ext.is_empty() {
+        "png".to_string()
+    } else {
+        clean_ext.to_lowercase()
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let hash_hex = format!("{:x}", hasher.finalize());
+    let short_hash = &hash_hex[..8];
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let file_name = format!("paste_{stamp}_{short_hash}.{ext_final}");
+    let target = emde_dir.join("assets").join(&file_name);
+    fs::write(&target, bytes)?;
+
+    let doc_dir = match current_doc_path {
+        Some(doc) => {
+            let resolved = resolve_within_workspace(workspace_root, doc)?;
+            resolved
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| workspace_root.to_path_buf())
+        }
+        None => workspace_root.to_path_buf(),
+    };
+
+    let markdown_path = relative_posix_path(&doc_dir, &target);
+    Ok(SavedAsset {
+        abs_path: normalize_slashes(&target),
+        markdown_path,
+        file_name,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

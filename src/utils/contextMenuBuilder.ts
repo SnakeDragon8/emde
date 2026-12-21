@@ -46,6 +46,8 @@ export interface ProseContextMenuOptions {
   onBold: () => void;
   onItalic: () => void;
   onStrike: () => void;
+  onHighlight?: () => void;
+  onUnderline?: () => void;
   onInlineCode: () => void;
   onOpenLink?: () => void;
   onEditLink: () => void;
@@ -86,6 +88,26 @@ export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMen
         shortcut: "Alt+Shift+5",
         run: opts.onStrike,
       },
+      ...(opts.onUnderline
+        ? [
+            {
+              id: "fmt-underline",
+              label: "下划线",
+              shortcut: "Ctrl+U",
+              run: opts.onUnderline,
+            },
+          ]
+        : []),
+      ...(opts.onHighlight
+        ? [
+            {
+              id: "fmt-highlight",
+              label: "高亮",
+              shortcut: "==",
+              run: opts.onHighlight,
+            },
+          ]
+        : []),
       {
         id: "fmt-code",
         label: "行内代码",
@@ -543,6 +565,10 @@ export interface TabContextMenuOptions {
   onCloseTab: () => void;
   onCloseOthers: () => void;
   onCopyPath: () => void;
+  onCopyFullPath?: () => void;
+  onRevealInExplorer?: () => void;
+  onSwitchToFileFolder?: () => void;
+  onSaveAs?: () => void;
   onPrint?: () => void;
 }
 
@@ -551,6 +577,7 @@ export function buildTabContextMenu(opts: TabContextMenuOptions): ContextMenuAct
     {
       id: "tab-close",
       label: "关闭",
+      shortcut: "Ctrl+W",
       run: opts.onCloseTab,
     },
     {
@@ -559,18 +586,51 @@ export function buildTabContextMenu(opts: TabContextMenuOptions): ContextMenuAct
       disabled: !opts.canCloseOthers,
       run: opts.onCloseOthers,
     },
-    {
-      id: "tab-copy-path",
-      label: "复制路径",
-      dividerBefore: true,
-      run: opts.onCopyPath,
-    },
   ];
+  if (opts.onSwitchToFileFolder) {
+    items.push({
+      id: "tab-switch-folder",
+      label: "切换到所在目录工作区",
+      dividerBefore: true,
+      run: opts.onSwitchToFileFolder,
+    });
+  }
+  if (opts.onRevealInExplorer) {
+    items.push({
+      id: "tab-reveal-explorer",
+      label: "在资源管理器中显示",
+      dividerBefore: !opts.onSwitchToFileFolder,
+      run: opts.onRevealInExplorer,
+    });
+  }
+  items.push({
+    id: "tab-copy-path",
+    label: "复制路径",
+    dividerBefore: !opts.onSwitchToFileFolder && !opts.onRevealInExplorer,
+    run: opts.onCopyPath,
+  });
+  if (opts.onCopyFullPath) {
+    items.push({
+      id: "tab-copy-full-path",
+      label: "复制完整路径",
+      run: opts.onCopyFullPath,
+    });
+  }
+  if (opts.onSaveAs) {
+    items.push({
+      id: "tab-save-as",
+      label: "另存为…",
+      shortcut: "Ctrl+Shift+S",
+      dividerBefore: true,
+      run: opts.onSaveAs,
+    });
+  }
   if (opts.onPrint) {
     items.push({
       id: "tab-print",
       label: "打印 / 导出 PDF",
       shortcut: "Ctrl+P",
+      dividerBefore: !opts.onSaveAs,
       run: opts.onPrint,
     });
   }

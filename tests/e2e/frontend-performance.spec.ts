@@ -15,6 +15,13 @@ test("late save keeps newer edits dirty and offscreen C++ gets syntax and semant
         unregisterCallback() {},
         invoke: async (cmd: string, args: { content: string; code: string }) => {
           if (cmd === "open_workspace") return { workspaceRoot: root, config: {}, hasConfig: false };
+          if (cmd === "open_workspace_bundle") {
+            return {
+              discovery: { workspaceRoot: root, config: {}, hasConfig: false },
+              tree: [{ name: path, relPath: path, isDir: false, children: [] }],
+              files: { [path]: doc },
+            };
+          }
           if (cmd === "list_workspace_tree") return [{ name: path, relPath: path, isDir: false, children: [] }];
           if (cmd === "read_markdown_file") return doc;
           if (cmd === "write_markdown_file") {
@@ -28,6 +35,10 @@ test("late save keeps newer edits dirty and offscreen C++ gets syntax and semant
           if (cmd === "stat_workspace_file") return { exists: true, mtimeMs: 1 };
           if (cmd === "get_input_method_state") return null;
           if (cmd === "get_code_engine_status") return { mode: "static-fallback" };
+          if (cmd === "analyze_code_syntax") {
+            if (args.code.includes("x59")) sessionStorage.setItem("last", "yes");
+            return { spans: [{ startByte: 6, endByte: 9, kind: "keyword" }], folds: [] };
+          }
           if (cmd === "highlight_code") {
             if (args.code.includes("x59")) sessionStorage.setItem("last", "yes");
             return [{ startByte: 6, endByte: 9, kind: "keyword" }];

@@ -1,0 +1,149 @@
+import { closeHistory } from "prosemirror-history";
+import type { Node as PMNode } from "prosemirror-model";
+import type { NodeViewConstructor } from "prosemirror-view";
+import type { FindReferences } from "@/services/references";
+import type {
+  ContextMenuAction,
+  F8HighlightEntry,
+  InspectorSelection,
+  MacroEvalResult,
+  SymbolLocation,
+  ThemeMode,
+  ViewMode,
+} from "@/types/emde";
+import { CodeBlockNodeView } from "@/codeblock/CodeBlockNodeView";
+import { bridge } from "@/services/bridge";
+import {
+  getMediaDarkOverride,
+  makeMediaAdaptKey,
+  resolveImageDarkMode,
+  subscribeMediaDarkAdapt,
+} from "@/utils/darkMediaAdapt";
+import { DiagramEmbedNodeView } from "@/viewers/DiagramEmbedNodeView";
+import { MathNodeView } from "@/viewers/MathNodeView";
+import { FrontmatterNodeView, HtmlCommentNodeView } from "@/viewers/MetadataNodeView";
+import { emdeSchema } from "./schema";
+
+export interface EmdeNodeViewDeps {
+  readOnly: boolean;
+  getDocKey: () => string;
+  getViewMode: () => ViewMode;
+  getTheme: () => ThemeMode;
+  getF8Highlights: () => F8HighlightEntry[];
+  onInspectSourceAnchor: (raw: string) => void;
+  onFindReferences: FindReferences;
+  onToggleF8Term: (term: string, clearOnly: boolean) => void;
+  onClearAllF8: () => void;
+  onSelectInspector: (sel: InspectorSelection) => void;
+  onExtractDiagram: (
+    pos: number,
+    lang: "html" | "svg",
+    code: string,
+    pngBase64: string | null
+  ) => Promise<void>;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
+  onOpenStructLayout?: (sel: InspectorSelection) => void;
+  onAnchorSynced?: (label: string) => void;
+}
+
+export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, NodeViewConstructor> {
+  return {
+    frontmatter: (node, v, getPos) => new FrontmatterNodeView(node, v, getPos),
+    html_comment: (node, v, getPos) =>
+      new HtmlCommentNodeView(node, v, getPos, (raw) => deps.onInspectSourceAnchor(raw)),
+    code_block: (node, v, getPos) =>
+      new CodeBlockNodeView(node, v, getPos, {
+        readOnly: deps.readOnly,
+        getDocKey: deps.getDocKey,
+        onFindReferences: (query) => deps.onFindReferences(query),
+        getViewMode: deps.getViewMode,
+        getTheme: deps.getTheme,
+        getF8Highlights: deps.getF8Highlights,
+        onToggleF8Term: (term, clearOnly) => deps.onToggleF8Term(term, clearOnly),
+        onClearAllF8: () => deps.onClearAllF8(),
+        onSelectInspector: (sel) => deps.onSelectInspector(sel),
+        onExtractDiagram: (pos, lang, code, png) => deps.onExtractDiagram(pos, lang, code, png),
+        onOpenContextMenu: (x, y, items) => deps.onOpenContextMenu(x, y, items),
+        onOpenSymbolContext: (loc, macro) => deps.onOpenSymbolContext?.(loc, macro),
+        onOpenStructLayout: (sel) => deps.onOpenStructLayout?.(sel),
+        onAnchorSynced: (label) => deps.onAnchorSynced?.(label),
+      }),
+    math_block: (node, v, getPos) => new MathNodeView(node, v, getPos, true),
+    math_inline: (node, v, getPos) => new MathNodeView(node, v, getPos, false),
+    image: (node) => {
+      const img = document.createElement("img");
+      img.className = "emde-inline-image";
+      img.draggable = false;
+      let currentRaw = "";
+      let currentResolved = "";
+      let currentAdaptKey = "";
+      const syncDarkAdapt = () => {
+        const mode = resolveImageDarkMode(
+          currentRaw,
+          currentResolved,
+          getMediaDarkOverride(currentAdaptKey)
+        );
+        img.setAttribute("data-dark-adapt", mode);
+      };
+      const apply = (n: PMNode) => {
+        currentRaw = String(n.attrs.src || "");
+        currentResolved = bridge.resolveAssetUrl(deps.getDocKey(), currentRaw);
+        currentAdaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${currentRaw}`);
+        img.src = currentResolved;
+        img.setAttribute("data-raw-src", currentRaw);
+        img.setAttribute("data-adapt-key", currentAdaptKey);
+        img.alt = String(n.attrs.alt || "");
+        if (n.attrs.title) img.title = String(n.attrs.title);
+        else img.removeAttribute("title");
+        syncDarkAdapt();
+      };
+      apply(node);
+      const unsub = subscribeMediaDarkAdapt((key) => {
+        if (key === currentAdaptKey) syncDarkAdapt();
+      });
+      return {
+        dom: img,
+        update(next) {
+          if (next.type !== node.type) return false;
+          const prevRaw = img.getAttribute("data-raw-src") || "";
+          const nextRaw = String(next.attrs.src || "");
+          const nextAlt = String(next.attrs.alt || "");
+          const nextTitle = next.attrs.title ? String(next.attrs.title) : "";
+          if (prevRaw !== nextRaw || img.alt !== nextAlt || img.title !== nextTitle) {
+            apply(next);
+          }
+          return true;
+        },
+        selectNode() {
+          img.draggable = false;
+          img.classList.add("ProseMirror-selectednode");
+        },
+        deselectNode() {
+          img.draggable = false;
+          img.classList.remove("ProseMirror-selectednode");
+        },
+        destroy() {
+          unsub();
+        },
+      };
+    },
+    diagram_embed: (node, v, getPos) =>
+      new DiagramEmbedNodeView(node, v, getPos, {
+        getCurrentDocPath: deps.getDocKey,
+        getTheme: deps.getTheme,
+        onSelectInspector: (sel) => deps.onSelectInspector(sel),
+        onOpenContextMenu: (x, y, items) => deps.onOpenContextMenu(x, y, items),
+        onRestoreInline: (pos, htmlSource) => {
+          const target = v.state.doc.nodeAt(pos);
+          if (!target || target.type !== emdeSchema.nodes.diagram_embed) return;
+          const codeNode = emdeSchema.nodes.code_block.create(
+            { language: "html", info: "html live", fence: "```", live: true },
+            htmlSource ? [emdeSchema.text(htmlSource)] : []
+          );
+          const tr = closeHistory(v.state.tr.replaceWith(pos, pos + target.nodeSize, codeNode));
+          v.dispatch(tr);
+        },
+      }),
+  };
+}

@@ -69,8 +69,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = React.memo(
 
     useEffect(() => {
       if (!open) return;
-      return registerBlockingOverlay("command-palette");
-    }, [open]);
+      return registerBlockingOverlay("command-palette", { onEscape: onClose });
+    }, [open, onClose]);
 
     const indexedCommands = useMemo(
       () => commands.map((c) => ({

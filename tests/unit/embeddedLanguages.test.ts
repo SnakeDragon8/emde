@@ -7,11 +7,6 @@ import { Language } from "@codemirror/language";
 import { emdeHighlightStyle } from "@/codeblock/treeSitterPlugin";
 import { fileLanguage } from "@/services/fileLanguage";
 import { highlightCLikeWithInlineAsm } from "@/utils/syntaxHighlight";
-import {
-  buildSymbolPeekFallback,
-  findSymbolFallback,
-  listSymbolsFallback,
-} from "@/services/phase2Fallback";
 import { identifierAt, scanReferences } from "@/services/references";
 
 function inspectHighlights(lang: string, doc: string) {
@@ -260,7 +255,7 @@ describe("Embedded Languages Highlighting & Folding", () => {
     expect(spanAt("lr", true)).toBe("parameter");
   });
 
-  it("resolves ASM <-> C <-> Linker Script symbols, radices, and references in Web fallback", () => {
+  it("extracts ASM / Linker Script identifiers, references, and CodeMirror language instances", () => {
     const asmSrc = [
       ".equ SCB_CPACR_ADDR, 0xE000ED88 ; FPU CPACR",
       ".type Reset_Handler, %function",
@@ -275,30 +270,6 @@ describe("Embedded Languages Highlighting & Folding", () => {
       "  RAM (xrw) : ORIGIN = 0x20000000, LENGTH = 128K",
       "}",
     ].join("\n");
-    const cSrc = "extern uint32_t _estack;\nvoid FOC_Step(void) { (void)_estack; }\n";
-    const files = new Map<string, string>([
-      ["firmware/Core/Startup/startup.S", asmSrc],
-      ["firmware/STM32F407VG_FLASH.ld", ldSrc],
-      ["firmware/Core/Src/foc.c", cSrc],
-    ]);
-    const abi = { pointerBits: 32 as const, endian: "little" as const, pack: null };
-
-    // `_estack` defers past `extern` in C to `.ld` and evaluates 0x20000000 + 128K = 0x20020000
-    const estackLoc = findSymbolFallback(files, "_estack", cSrc, "c");
-    expect(estackLoc?.relPath).toBe("firmware/STM32F407VG_FLASH.ld");
-    const estackPeek = buildSymbolPeekFallback("_estack", estackLoc, null, files, abi, cSrc);
-    expect(estackPeek?.numericValue).toBe(0x20020000);
-    expect(estackPeek?.metaRight).toBe("linker");
-
-    // `Reset_Handler` from `.ld` resolves to `.S`
-    const resetLoc = findSymbolFallback(files, "Reset_Handler", ldSrc, "ld");
-    expect(resetLoc?.relPath).toBe("firmware/Core/Startup/startup.S");
-    expect(resetLoc?.kind).toBe("function");
-
-    // `SCB_CPACR_ADDR` `.equ` evaluates to 0xE000ED88
-    const equLoc = findSymbolFallback(files, "SCB_CPACR_ADDR", asmSrc, "asm");
-    const equPeek = buildSymbolPeekFallback("SCB_CPACR_ADDR", equLoc, null, files, abi, asmSrc);
-    expect(equPeek?.numericValue).toBe(0xe000ed88);
 
     // ASM registers/mnemonics are excluded from identifierAt; symbols are included
     expect(identifierAt("ldr r0, =_estack", 1, "asm")).toBeNull();
@@ -307,34 +278,17 @@ describe("Embedded Languages Highlighting & Folding", () => {
     expect(identifierAt("ENTRY(Reset_Handler)", 1, "ld")).toBeNull();
     expect(identifierAt("ENTRY(Reset_Handler)", 9, "ld")?.symbol).toBe("Reset_Handler");
 
-    // Cross-file listSymbolsFallback & scanReferences
-    const listed = listSymbolsFallback(files).map((s) => s.name);
-    expect(listed).toEqual(expect.arrayContaining(["Reset_Handler", "SCB_CPACR_ADDR", "_estack", "RAM", "FOC_Step"]));
-
     const asmRefs = scanReferences("firmware/Core/Startup/startup.S", asmSrc, "Reset_Handler");
     const ldRefs = scanReferences("firmware/STM32F407VG_FLASH.ld", ldSrc, "Reset_Handler");
     expect(asmRefs.some((h) => h.definition)).toBe(true);
     expect(ldRefs.some((h) => !h.definition)).toBe(true);
 
-    // GAS file-local `.L*` labels resolve strictly within current file/snippet & support references
+    // GAS file-local `.L*` labels extract cleanly in identifierAt and scanReferences
     const localAsm = "Reset_Handler:\n  bge .Lenter_main\n.Lenter_main: /* 进入入口 */\n  bl main\n";
     expect(identifierAt(localAsm, localAsm.indexOf(".Lenter_main") + 3, "asm")?.symbol).toBe(".Lenter_main");
-    const localLoc = findSymbolFallback(files, ".Lenter_main", localAsm, "asm", "firmware/Core/Startup/startup.S");
-    expect(localLoc?.kind).toBe("label");
-    expect(localLoc?.startLine).toBe(3);
-    const localPeek = buildSymbolPeekFallback(".Lenter_main", localLoc, null, files, abi, localAsm);
-    expect(localPeek?.metaRight).toBe("local");
-    expect(localPeek?.docComment).toBe("进入入口");
     const localRefs = scanReferences("firmware/Core/Startup/startup.S", localAsm, ".Lenter_main");
     expect(localRefs).toHaveLength(2);
     expect(localRefs.filter((r) => r.definition)).toHaveLength(1);
-
-    // Inline unanchored ASM snippet preserves `language: "asm"` for ContextWindowPane highlighting
-    const inlineAsm = "SysTick_Handler PROC\n  EXPORT SysTick_Handler\n  ENDP\n";
-    const inlineLoc = findSymbolFallback(files, "SysTick_Handler", inlineAsm, "asm");
-    expect(inlineLoc?.relPath).toBe("当前代码块");
-    expect(inlineLoc?.language).toBe("asm");
-    expect(buildSymbolPeekFallback("SysTick_Handler", inlineLoc, null, files, abi, inlineAsm)?.metaRight).toBe("asm");
 
     // Nested Markdown fenced language helper returns real CodeMirror Language instances
     expect(getEmbeddedCmLanguage("asm")).toBeInstanceOf(Language);

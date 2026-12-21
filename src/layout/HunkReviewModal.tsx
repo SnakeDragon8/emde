@@ -10,12 +10,14 @@ export type HunkReviewMode =
   | null
   | {
       kind: "external";
+      tabId: string;
       docRelPath: string;
       localContent: string;
       diskContent: string;
     }
   | {
       kind: "history";
+      tabId: string;
       docRelPath: string;
       currentContent: string;
     };
@@ -39,18 +41,7 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
 
   useEffect(() => {
     if (!mode) return;
-    const releaseOverlay = registerBlockingOverlay("hunk-review");
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      releaseOverlay();
-    };
+    return registerBlockingOverlay("hunk-review", { onEscape: onClose });
   }, [mode, onClose]);
 
   useEffect(() => {
@@ -62,23 +53,35 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
       return;
     }
 
+    let cancelled = false;
     if (mode.kind === "external") {
-      void bridge.computeTextDiff(mode.localContent, mode.diskContent, 2).then((res) => {
-        setDiff(res);
-        setSelectedHunks(new Set(res.hunks.map((h) => h.id)));
-      });
+      void bridge
+        .computeTextDiff(mode.localContent, mode.diskContent, 2)
+        .then((res) => {
+          if (cancelled) return;
+          setDiff(res);
+          setSelectedHunks(new Set(res.hunks.map((h) => h.id)));
+        })
+        .catch(() => {});
     } else {
-      void bridge.listDocSnapshots(mode.docRelPath).then((list) => {
-        setSnapshots(list);
-        if (list.length > 0) {
-          setActiveSnapId(list[0].id);
-        } else {
-          setActiveSnapId(null);
-          setActiveSnapContent(null);
-          setDiff(null);
-        }
-      });
+      void bridge
+        .listDocSnapshots(mode.docRelPath)
+        .then((list) => {
+          if (cancelled) return;
+          setSnapshots(list);
+          if (list.length > 0) {
+            setActiveSnapId(list[0].id);
+          } else {
+            setActiveSnapId(null);
+            setActiveSnapContent(null);
+            setDiff(null);
+          }
+        })
+        .catch(() => {});
     }
+    return () => {
+      cancelled = true;
+    };
   }, [mode]);
 
   useEffect(() => {
@@ -148,7 +151,13 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
   };
 
   const reasonLabel = (r: string) =>
-    r === "external" ? "外部变更" : r === "sync" ? "源码同步" : "保存";
+    r === "external"
+      ? "外部变更"
+      : r === "sync"
+        ? "源码同步"
+        : r === "manual"
+          ? "手动快照"
+          : "保存";
 
   const diffLang = fileLanguage(mode.docRelPath);
 

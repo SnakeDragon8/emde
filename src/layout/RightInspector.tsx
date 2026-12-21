@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Code2, Layers, RefreshCw, Waypoints, X } from "lucide-react";
 import type {
   FindReferences,
@@ -19,14 +19,16 @@ import type {
   ViewMode,
 } from "@/types/emde";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
+import { isRealFileOrigin } from "@/utils/symbolOrigin";
 import { ProofreadPane } from "./inspector/ProofreadPane";
 import { ContextWindowPane } from "./inspector/ContextWindowPane";
 import { StructLayoutPane } from "./inspector/StructLayoutPane";
-import type {
-  ContextHistoryState,
-  ContextScrollMemory,
-  ContextWindowEntry,
-  RightPanelTab,
+import {
+  buildContextFocusKey,
+  type ContextHistoryState,
+  type ContextScrollMemory,
+  type ContextWindowEntry,
+  type RightPanelTab,
 } from "./inspector/types";
 
 export type { ContextWindowEntry, ContextHistoryState, RightPanelTab };
@@ -168,6 +170,24 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
       );
     }, [structLayouts, focusedStructTarget?.structName, focusedStructTarget?.fieldName]);
 
+    const prevShownCtxKeyRef = useRef<string>("");
+    const currentCtxFocusKey = currentCtx
+      ? buildContextFocusKey(currentCtx, contextHistory.index, contextHistory.focusSeq)
+      : "";
+    const isShowingContext =
+      viewMode !== "write" && open && !showProofread && effectiveView === "context" && Boolean(currentCtx);
+
+    // Record a focus key as already-flashed only when actually leaving that context view,
+    // avoiding StrictMode double-effect / rAF races on initial mount.
+    useLayoutEffect(() => {
+      const prev = prevShownCtxKeyRef.current;
+      const next = isShowingContext ? currentCtxFocusKey : "";
+      if (prev && prev !== next) {
+        scrollMemoryRef.current.lastFlashedFocusKey = prev;
+      }
+      prevShownCtxKeyRef.current = next;
+    }, [isShowingContext, currentCtxFocusKey]);
+
     if (viewMode === "write" || !open) return null;
 
     const handleSelectStruct = (name: string) => {
@@ -183,13 +203,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
         const curCtxStruct = currentCtx?.location.name.split(".")[0] ?? "";
         if (picked && currentCtx && picked !== curCtxStruct) {
           const anchorSrc =
-            ctxRelPath &&
-            ctxRelPath !== "当前代码块" &&
-            ctxRelPath !== "宏定义" &&
-            ctxRelPath !== "workspace / IDE -D" &&
-            ctxRelPath !== "编译参数 (-D)"
-              ? ctxRelPath
-              : undefined;
+            isRealFileOrigin(currentCtx.location.origin) && ctxRelPath ? ctxRelPath : undefined;
           onChangeTab("context");
           onTrackSymbol(picked, ctxFullCode, anchorSrc ? { anchorSrc } : undefined);
           return;

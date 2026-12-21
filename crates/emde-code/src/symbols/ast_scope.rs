@@ -1,6 +1,39 @@
-use super::{extract_declarator_ident, node_line_range, node_text, symbol_name_and_kind};
+use super::{
+    extract_declarator_ident, is_function_declarator, node_line_range, node_text,
+    symbol_name_and_kind,
+};
 use crate::{with_parser, SupportedLang};
 use tree_sitter::Node;
+
+/// Convert a 1-based UTF-16 code-unit column (frontend CodeMirror / LSP convention) on
+/// `line_1based` into a 0-based UTF-8 byte column required by Tree-sitter `Point`.
+pub(super) fn utf16_col1_to_utf8_byte_col0(
+    source: &str,
+    line_1based: usize,
+    utf16_col_1based: usize,
+) -> usize {
+    let target_u16 = utf16_col_1based.saturating_sub(1);
+    let Some(line_str) = source.lines().nth(line_1based.saturating_sub(1)) else {
+        return target_u16;
+    };
+    let mut u16_acc = 0usize;
+    for (byte_idx, ch) in line_str.char_indices() {
+        if u16_acc >= target_u16 {
+            return byte_idx;
+        }
+        u16_acc += ch.len_utf16();
+    }
+    line_str.len()
+}
+
+/// Locate the deepest AST node covering 0-based `(row, utf8_byte_col)`.
+fn node_at_byte_point<'a>(root: Node<'a>, row0: usize, byte_col0: usize) -> Option<Node<'a>> {
+    let pt = tree_sitter::Point {
+        row: row0,
+        column: byte_col0,
+    };
+    root.descendant_for_point_range(pt, pt)
+}
 
 /// Enrich a single-line LSP (`clangd`) definition location using Tree-sitter AST:
 /// - Expands `typedef struct { ... } Name;` / `struct Name { ... };` / `enum` / `union` definitions
@@ -26,14 +59,12 @@ pub fn enrich_definition_span(
     };
     let bytes = source.as_bytes();
     let line_str = source.lines().nth(line_1based.saturating_sub(1)).unwrap_or("");
-    let col_1based = col_1based_hint.unwrap_or_else(|| {
-        line_str
-            .find(symbol_name)
-            .map(|i| i + 1)
-            .unwrap_or(1)
-    });
+    let byte_col0 = match col_1based_hint {
+        Some(utf16_col_1based) => utf16_col1_to_utf8_byte_col0(source, line_1based, utf16_col_1based),
+        None => line_str.find(symbol_name).unwrap_or(0),
+    };
 
-    let Some(mut cur) = node_at_line_col(tree.root_node(), line_1based, col_1based) else {
+    let Some(mut cur) = node_at_byte_point(tree.root_node(), line_1based.saturating_sub(1), byte_col0) else {
         return default;
     };
 
@@ -58,7 +89,7 @@ pub fn enrich_definition_span(
             "declaration" => {
                 let is_fn_proto = cur
                     .child_by_field_name("declarator")
-                    .map_or(false, |d| d.kind() == "function_declarator");
+                    .map_or(false, is_function_declarator);
                 if is_fn_proto {
                     return (
                         symbol_name.to_string(),
@@ -234,27 +265,18 @@ pub(super) struct LocalDeclInfo {
     pub(super) kind: &'static str, // "parameter" | "local"
 }
 
-/// Locate the deepest AST node covering 1-based `(line, col)`.
-fn node_at_line_col<'a>(root: Node<'a>, line_1based: usize, col_1based: usize) -> Option<Node<'a>> {
-    let pt = tree_sitter::Point {
-        row: line_1based.saturating_sub(1),
-        column: col_1based.saturating_sub(1),
-    };
-    root.descendant_for_point_range(pt, pt)
-}
-
 /// Walk enclosing lexical scopes (compound blocks -> for loops -> function parameters) from `cursor_node`
-/// upward to find the true AST declaration of `var_name`. Zero fragile string-splitting!
+/// upward to find the true AST declaration of `var_name`. Coordinates are 0-based `(row, utf8_byte_col)`.
 pub(super) fn find_local_decl_in_scope(
     root: Node,
     source: &[u8],
     var_name: &str,
-    cursor_line_1based: Option<usize>,
-    cursor_col_1based: Option<usize>,
+    cursor_row0: Option<usize>,
+    cursor_byte_col0: Option<usize>,
 ) -> Option<LocalDeclInfo> {
-    let cursor_row = cursor_line_1based.map(|l| l.saturating_sub(1));
-    let start_node = match (cursor_line_1based, cursor_col_1based) {
-        (Some(l), Some(c)) => node_at_line_col(root, l, c),
+    let cursor_row = cursor_row0;
+    let start_node = match (cursor_row0, cursor_byte_col0) {
+        (Some(row), Some(col)) => node_at_byte_point(root, row, col),
         _ => None,
     };
 
@@ -418,8 +440,14 @@ pub(super) fn inspect_cursor_ast_context(
     let mut is_field_access = false;
     let mut receiver_struct_type: Option<String> = None;
 
-    if let (Some(l), Some(c)) = (cursor_line, cursor_col) {
-        if let Some(node) = node_at_line_col(root, l, c) {
+    let cursor_row0 = cursor_line.map(|l| l.saturating_sub(1));
+    let cursor_byte_col0 = match (cursor_line, cursor_col) {
+        (Some(l), Some(c)) => Some(utf16_col1_to_utf8_byte_col0(code, l, c)),
+        _ => None,
+    };
+
+    if let (Some(row0), Some(byte_col0)) = (cursor_row0, cursor_byte_col0) {
+        if let Some(node) = node_at_byte_point(root, row0, byte_col0) {
             // Check if cursor is on `field_identifier` inside `field_expression` (`a->field` / `a.field`)
             // OR directly on a struct/union member declaration (`uint16_t raw_angle;`).
             if node.kind() == "field_identifier" {
@@ -429,9 +457,13 @@ pub(super) fn inspect_cursor_ast_context(
                         if let Some(arg) = parent.child_by_field_name("argument") {
                             let recv_ident = extract_receiver_base_ident(arg, bytes);
                             if let Some(recv) = recv_ident {
-                                if let Some(decl) =
-                                    find_local_decl_in_scope(root, bytes, &recv, Some(l), Some(c))
-                                {
+                                if let Some(decl) = find_local_decl_in_scope(
+                                    root,
+                                    bytes,
+                                    &recv,
+                                    Some(row0),
+                                    Some(byte_col0),
+                                ) {
                                     receiver_struct_type = decl
                                         .type_name
                                         .filter(|t| !is_builtin_c_type(t.as_str()));
@@ -481,7 +513,7 @@ pub(super) fn inspect_cursor_ast_context(
     let local_decl = if is_field_access {
         None
     } else {
-        find_local_decl_in_scope(root, bytes, symbol_name, cursor_line, cursor_col)
+        find_local_decl_in_scope(root, bytes, symbol_name, cursor_row0, cursor_byte_col0)
     };
 
     Some(CursorAstContext {
@@ -517,11 +549,15 @@ pub(super) fn infer_receiver_struct_type_ast(root: Node, source: &[u8], field_na
                 if node_text(fld, source) == field_name {
                     if let Some(arg) = node.child_by_field_name("argument") {
                         if let Some(recv) = extract_receiver_base_ident(arg, source) {
-                            let ln = node.start_position().row + 1;
-                            let col = node.start_position().column + 1;
-                            if let Some(decl) =
-                                find_local_decl_in_scope(root, source, &recv, Some(ln), Some(col))
-                            {
+                            let row0 = node.start_position().row;
+                            let byte_col0 = node.start_position().column;
+                            if let Some(decl) = find_local_decl_in_scope(
+                                root,
+                                source,
+                                &recv,
+                                Some(row0),
+                                Some(byte_col0),
+                            ) {
                                 if let Some(ty) = decl.type_name {
                                     if !is_builtin_c_type(&ty) {
                                         return Some(ty);

@@ -23,6 +23,7 @@ pub fn reveal_main_window(app: AppHandle, theme: String) {
         let _ = win.set_background_color(Some(theme_bg_color(&theme)));
         if !win.is_visible().unwrap_or(false) {
             let _ = win.show();
+            let _ = win.set_focus();
         }
     }
 }

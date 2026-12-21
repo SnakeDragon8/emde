@@ -72,4 +72,39 @@ describe("Rainbow Brackets & Dashed Vertical Scope Guides", () => {
     expect(isPosInCommentOrString(code, code.indexOf("comment"))).toBe(true);
     expect(isPosInCommentOrString(code, code.indexOf("hello"))).toBe(true);
   });
+
+  it("respects language-specific comments, C++14 digit separators, and Rust lifetimes", () => {
+    // Python `#` comment must hide unmatched parens while preserving real code parens
+    const py = "def calc(x): # unmatched ([\n    return (x + 1)\n";
+    const pyRes = scanBracketGuides(py, "python");
+    expect(pyRes.byPos.has(py.indexOf("(["))).toBe(false);
+    expect(pyRes.byPos.get(py.indexOf("(x + 1)"))?.matchPos).toBe(py.lastIndexOf(")"));
+    expect(isPosInCommentOrString(py, py.indexOf("unmatched"), "python")).toBe(true);
+
+    // ASM `;` comment hides unmatched braces while preserving real register list `{r0-r3, lr}`
+    const asm = "push {r0-r3, lr} ; comment with ([\n";
+    const asmRes = scanBracketGuides(asm, "armasm");
+    expect(asmRes.byPos.has(asm.indexOf("(["))).toBe(false);
+    expect(asmRes.byPos.get(asm.indexOf("{"))?.matchPos).toBe(asm.indexOf("}"));
+
+    // C++14 digit separator `1'000'000` must NOT start a char literal that swallows `(a + b)`
+    const cpp = "int hz = 1'000'000 + (a + b);\n";
+    const cppRes = scanBracketGuides(cpp, "cpp");
+    expect(cppRes.byPos.get(cpp.indexOf("(a"))?.matchPos).toBe(cpp.indexOf(")"));
+    expect(isPosInCommentOrString(cpp, cpp.indexOf("a + b"), "cpp")).toBe(false);
+
+    // Rust lifetime `'a` must NOT swallow `&'a [u8]` brackets, while char literal `'('` IS skipped
+    const rs = "fn parse<'a>(buf: &'a [u8]) -> bool { buf[0] == b'(' }\n";
+    const rsRes = scanBracketGuides(rs, "rust");
+    expect(rsRes.byPos.get(rs.indexOf("(buf"))?.matchPos).toBe(rs.indexOf(") ->"));
+    expect(rsRes.byPos.get(rs.indexOf("[u8]"))?.matchPos).toBe(rs.indexOf("])"));
+    expect(rsRes.byPos.has(rs.indexOf("'('") + 1)).toBe(false);
+    expect(isPosInCommentOrString(rs, rs.indexOf("u8"), "rust")).toBe(false);
+
+    // SQL `--` line comment hides unmatched parens
+    const sql = "SELECT (1 + 2) -- ignored ([\nFROM regs;\n";
+    const sqlRes = scanBracketGuides(sql, "sql");
+    expect(sqlRes.byPos.has(sql.indexOf("(["))).toBe(false);
+    expect(sqlRes.byPos.get(sql.indexOf("(1"))?.matchPos).toBe(sql.indexOf("2)") + 1);
+  });
 });

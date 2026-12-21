@@ -32,14 +32,19 @@ impl Drop for WorkspaceWatcher {
 }
 
 fn should_ignore_path(path: &Path) -> bool {
+    let mut prev_is_emde = false;
     for comp in path.components() {
         let name = comp.as_os_str().to_string_lossy();
+        if prev_is_emde && matches!(name.as_ref(), "cache" | "history") {
+            return true;
+        }
         if matches!(
             name.as_ref(),
-            ".git" | "node_modules" | "target" | "dist" | "cache" | "Debug" | "Release" | "Objects"
+            ".git" | "node_modules" | "target" | "dist" | "Debug" | "Release" | "Objects"
         ) {
             return true;
         }
+        prev_is_emde = name.as_ref() == ".emde";
     }
     false
 }
@@ -167,5 +172,19 @@ impl WorkspaceWatcher {
             _watcher: watcher,
             stop_tx: Some(stop_tx),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_emde_cache_but_keeps_user_cache_source_dirs() {
+        assert!(should_ignore_path(Path::new("/ws/.emde/cache/compile_commands.json")));
+        assert!(should_ignore_path(Path::new("/ws/.emde/history/snap.json")));
+        assert!(should_ignore_path(Path::new("/ws/.git/HEAD")));
+        assert!(!should_ignore_path(Path::new("/ws/src/cache/lru.c")));
+        assert!(!should_ignore_path(Path::new("/ws/.emde/workspace.json")));
     }
 }

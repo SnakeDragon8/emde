@@ -7,6 +7,8 @@ import { isCLikeLang, syncTreeSitter } from "./treeSitterPlugin";
 export interface SyncCodeSemanticsOptions {
   language: string;
   relPath?: string | null;
+  peerCode?: string | null;
+  docPath?: string | null;
   anchorSrc?: string | null;
   anchorStartLine?: number | null;
   allowClangd?: boolean;
@@ -47,6 +49,8 @@ export async function syncCodeSemantics(
   const {
     language,
     relPath,
+    peerCode,
+    docPath,
     anchorSrc,
     anchorStartLine,
     allowClangd = false,
@@ -105,6 +109,8 @@ export async function syncCodeSemantics(
     const result = await bridge.analyzeCodeSemantics(
       {
         code,
+        peerCode: peerCode ?? undefined,
+        docPath: docPath ?? undefined,
         language,
         relPath: relPath ?? undefined,
         allowClangd,

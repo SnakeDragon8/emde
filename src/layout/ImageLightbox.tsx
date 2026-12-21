@@ -93,7 +93,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
     setLocalOverride(undefined);
     dragRef.current = null;
 
-    const release = registerBlockingOverlay("image-lightbox");
+    const release = registerBlockingOverlay("image-lightbox", { onEscape: onClose });
     const unsub = image.adaptKey
       ? subscribeMediaDarkAdapt((key) => {
           if (key === image.adaptKey) setSyncTick((t) => t + 1);
@@ -101,9 +101,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
       : null;
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      } else if (e.key === "+" || e.key === "=") {
+      if (e.key === "+" || e.key === "=") {
         zoomAtPoint(scaleRef.current * 1.25);
       } else if (e.key === "-") {
         zoomAtPoint(scaleRef.current / 1.25);

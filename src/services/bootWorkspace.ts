@@ -1,4 +1,4 @@
-import { bridge, isTauriRuntime, type WorkspaceBundle } from "./bridge";
+import { bridge, type WorkspaceBundle } from "./bridge";
 import { readSessions } from "./session";
 
 interface PrefetchedWorkspace {
@@ -19,16 +19,10 @@ export function prefetchInitialWorkspace(): void {
   if (primary) {
     const tabPaths = primary.tabs.map((t) => t.path);
     const fallbackIfEmpty = primary.tabs.length !== 0;
-    const promise = bridge.openWorkspaceBundle(primary.root, tabPaths, fallbackIfEmpty);
-    // Attach silent catch so an invalid remembered path doesn't trigger unhandledrejection before App consumes it.
+    const promise = bridge.openWorkspaceBundle(primary.root, tabPaths, fallbackIfEmpty, true);
+    // Attach silent catch so an invalid remembered path or pending CLI file launch doesn't trigger unhandledrejection.
     promise.catch(() => {});
     pendingPrefetch = { root: primary.root, promise };
-    return;
-  }
-  if (!isTauriRuntime()) {
-    const promise = bridge.openWorkspaceBundle("/demo-workspace", [], true);
-    promise.catch(() => {});
-    pendingPrefetch = { root: "/demo-workspace", promise };
   }
 }
 

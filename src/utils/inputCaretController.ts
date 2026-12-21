@@ -1,4 +1,4 @@
-import { bridge, isTauriRuntime } from "@/services/bridge";
+import { bridge, hasNativeIpc } from "@/services/bridge";
 import type { CaretMode, InputStateMode } from "@/types/emde";
 
 export interface CaretSnapshot {
@@ -72,6 +72,7 @@ class InputCaretController {
   private observedResizeEls = new Set<Element>();
   private lastImeQuery = -Infinity;
   private pollTimer: number | null = null;
+  private imeSyncTimer: number | null = null;
   private imeQueryInFlight = false;
 
   public mount(): () => void {
@@ -131,7 +132,7 @@ class InputCaretController {
       });
     }
 
-    if (isTauriRuntime()) {
+    if (hasNativeIpc()) {
       void this.syncNativeIme();
       this.pollTimer = window.setInterval(() => {
         if (document.visibilityState !== "visible" || !document.hasFocus()) return;
@@ -143,11 +144,11 @@ class InputCaretController {
                 active.isContentEditable ||
                 active.closest(".cm-editor")))
         );
-        const minInterval = isEditing ? 240 : 1200;
+        const minInterval = isEditing ? 600 : 2000;
         if (performance.now() - this.lastImeQuery >= minInterval) {
           void this.syncNativeIme();
         }
-      }, 250);
+      }, 600);
     }
 
     return () => {
@@ -184,6 +185,10 @@ class InputCaretController {
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.imeSyncTimer !== null) {
+      window.clearTimeout(this.imeSyncTimer);
+      this.imeSyncTimer = null;
     }
     if (this.movingTimer !== null) {
       window.clearTimeout(this.movingTimer);
@@ -250,7 +255,7 @@ class InputCaretController {
   }
 
   private async syncNativeIme() {
-    if (!isTauriRuntime() || this.imeQueryInFlight) return;
+    if (!hasNativeIpc() || this.imeQueryInFlight) return;
     this.lastImeQuery = performance.now();
     this.imeQueryInFlight = true;
     try {
@@ -435,15 +440,25 @@ class InputCaretController {
     }
 
     if (
-      isTauriRuntime() &&
-      ["Shift", "CapsLock", "Control", "Meta", "Alt", "Process", " "].includes(ev.key)
+      hasNativeIpc() &&
+      ["Shift", "CapsLock", "Control", "Meta", "Alt", "Process"].includes(ev.key)
     ) {
-      window.setTimeout(() => void this.syncNativeIme(), 20);
-      window.setTimeout(() => void this.syncNativeIme(), 90);
+      this.scheduleNativeImeSync(45);
     }
 
     this.scheduleUpdate(false);
   };
+
+  private scheduleNativeImeSync(delayMs: number) {
+    if (!this.mounted) return;
+    if (this.imeSyncTimer !== null) {
+      window.clearTimeout(this.imeSyncTimer);
+    }
+    this.imeSyncTimer = window.setTimeout(() => {
+      this.imeSyncTimer = null;
+      if (this.mounted) void this.syncNativeIme();
+    }, delayMs);
+  }
 
   private onCompositionStart = () => {
     this.composing = true;
@@ -468,8 +483,8 @@ class InputCaretController {
     if (ev.data && CJK_RE.test(ev.data) && this.inputState !== "caps") {
       this.setInputState("zh");
     }
-    if (isTauriRuntime()) {
-      window.setTimeout(() => void this.syncNativeIme(), 30);
+    if (hasNativeIpc()) {
+      this.scheduleNativeImeSync(30);
     }
     this.markTyping();
     this.scheduleUpdate(false);
@@ -518,7 +533,7 @@ class InputCaretController {
   };
 
   private onFocusIn = (ev: FocusEvent) => {
-    if (isTauriRuntime()) void this.syncNativeIme();
+    if (hasNativeIpc()) void this.syncNativeIme();
     const target = ev.target as HTMLElement | null;
     if (!target || target.closest(".cm-editor") || (!isTextInputEl(target) && !target.closest(".ProseMirror"))) {
       this.hideCaret();

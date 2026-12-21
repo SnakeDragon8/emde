@@ -22,6 +22,8 @@ import {
 } from "@/codeblock/engineeringDashboard";
 import { emdeSchema } from "./schema";
 import { inlineCtrlHoverKey } from "./editorPlugins";
+import { collectCLikePeerCode } from "@/codeblock/peerCode";
+import { isSourceAnchorComment, parseSourceAnchorMeta } from "@/utils/anchorComment";
 
 export type ResolvedInlineNav =
   | { kind: "anchor"; rawComment: string; symbol?: string; peek?: SymbolPeekInfo | null }
@@ -29,7 +31,7 @@ export type ResolvedInlineNav =
   | { kind: "symbol"; symbol: string; peek: SymbolPeekInfo | null }
   | { kind: "number"; parsed: ParsedNumber; peek: SymbolPeekInfo };
 
-const PREFIXED_PROSE_NUM_RE = /(?<![A-Za-z0-9_])(0[xX][0-9a-fA-F_]+|0[bB][01_]+)[uUlL]*(?![A-Za-z0-9_])/g;
+const PREFIXED_PROSE_NUM_RE = /(?<![A-Za-z0-9_])([+-]?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+))[uUlL]*(?![A-Za-z0-9_])/g;
 
 export function findProseNumericAtCoords(
   v: EditorView,
@@ -71,14 +73,7 @@ const snippetsByDoc = new WeakMap<EditorView["state"]["doc"], string>();
 export function collectDocCodeSnippets(v: EditorView): string {
   const stored = snippetsByDoc.get(v.state.doc);
   if (stored !== undefined) return stored;
-  const snippets: string[] = [];
-  v.state.doc.descendants((n) => {
-    if (n.type === emdeSchema.nodes.code_block) {
-      snippets.push(n.textContent);
-    }
-    return true;
-  });
-  const text = snippets.join("\n");
+  const text = collectCLikePeerCode(v.state.doc) ?? "";
   snippetsByDoc.set(v.state.doc, text);
   return text;
 }
@@ -91,7 +86,7 @@ function findMatchingDocAnchor(v: EditorView, rawText: string): string | null {
     if (found) return false;
     if (n.type === emdeSchema.nodes.html_comment) {
       const content = String(n.attrs.content || "");
-      if (/emde:src=/.test(content)) {
+      if (isSourceAnchorComment(content)) {
         if (exactPattern && content.includes(exactPattern)) {
           found = content;
           return false;
@@ -109,10 +104,9 @@ function findDocAnchorSrcForFile(v: EditorView, rawText: string): string | null 
   v.state.doc.descendants((n) => {
     if (found) return false;
     if (n.type === emdeSchema.nodes.html_comment) {
-      const content = String(n.attrs.content || "");
-      const srcM = content.match(/emde:src="([^"]+)"/);
-      if (srcM) {
-        const src = srcM[1].replace(/\\/g, "/");
+      const meta = parseSourceAnchorMeta(String(n.attrs.content || ""));
+      if (meta) {
+        const src = meta.src.replace(/\\/g, "/");
         if (src === norm || src.endsWith(`/${norm}`)) {
           found = src;
           return false;
@@ -352,6 +346,7 @@ export function createInlineCodeNavController(opts: {
             const res = await bridge.lookupCodeSymbol({
               symbolName: cand.symbolName,
               code: collectDocCodeSnippets(v),
+              docPath: opts.getDocKey() || null,
               language: "c",
               allowClangd: false,
               abi: getCtrlPeekActiveAbi(),
@@ -386,6 +381,7 @@ export function createInlineCodeNavController(opts: {
         const res = await bridge.lookupCodeSymbol({
           symbolName: cand.value,
           code: collectDocCodeSnippets(v),
+          docPath: opts.getDocKey() || null,
           language: "c",
           allowClangd: false,
           abi: getCtrlPeekActiveAbi(),

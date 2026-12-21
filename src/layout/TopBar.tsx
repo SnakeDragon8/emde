@@ -1,20 +1,22 @@
 import { markdownPath } from "@/services/fileLanguage";
 import React, { useEffect, useRef, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Code2,
   Command,
   Eye,
+  FilePlus2,
   FileText,
   FolderOpen,
   History,
   Minus,
+  MonitorCog,
   MoreHorizontal,
   PanelLeft,
   PanelRight,
   Plus,
   Printer,
   Save,
+  SaveAll,
   Search,
   X,
 } from "lucide-react";
@@ -26,21 +28,32 @@ import type {
   ThemeMode,
   ViewMode,
 } from "@/types/emde";
-import { isTauriRuntime } from "@/services/bridge";
+import { bridge, type DesktopWindowHandle } from "@/services/bridge";
 import { modKey } from "@/utils/platform";
 import { buildTabContextMenu } from "@/utils/contextMenuBuilder";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
+import { FONT_SIZE_MAX, FONT_SIZE_MIN } from "@/app/appPrefs";
 
-export type TopBarTab = Pick<OpenTab, "id" | "relPath" | "name" | "dirty">;
+export type TopBarTab = Pick<
+  OpenTab,
+  "id" | "relPath" | "name" | "dirty" | "externalPath" | "isUntitled"
+>;
 
 interface TopBarProps {
   workspaceName: string;
+  workspaceRoot?: string | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   rightSidebarOpen: boolean;
   onToggleRightSidebar: () => void;
   onOpenWorkspace: () => void;
+  onOpenFileDialog: () => void;
+  onNewUntitledTab: () => void;
+  onSaveAsDocument: () => void;
+  onRevealTabInExplorer?: (tab: TopBarTab) => void;
+  onSwitchTabToFolder?: (tab: TopBarTab) => void;
+  onOpenDesktopIntegration: () => void;
   tabs: TopBarTab[];
   activeTabId: string | null;
   onMoveTab: (id: string, to: number) => void;
@@ -66,29 +79,35 @@ interface TopBarProps {
   onOpenHistory: () => void;
 }
 
-function getTauriWindowSafe() {
-  if (!isTauriRuntime()) return null;
-  const internals = (
-    window as unknown as {
-      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
-    }
-  ).__TAURI_INTERNALS__;
-  if (!internals?.metadata?.currentWindow?.label) return null;
-  try {
-    return getCurrentWindow();
-  } catch {
-    return null;
-  }
+function useNativeWindow(): DesktopWindowHandle | null {
+  const [win, setWin] = useState<DesktopWindowHandle | null>(null);
+  useEffect(() => {
+    let active = true;
+    void bridge.getNativeWindow().then((resolved) => {
+      if (active) setWin(resolved);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  return win;
 }
 
 export const TopBar: React.FC<TopBarProps> = React.memo(
   ({
     workspaceName,
+    workspaceRoot,
     sidebarOpen,
     onToggleSidebar,
     rightSidebarOpen,
     onToggleRightSidebar,
     onOpenWorkspace,
+    onOpenFileDialog,
+    onNewUntitledTab,
+    onSaveAsDocument,
+    onRevealTabInExplorer,
+    onSwitchTabToFolder,
+    onOpenDesktopIntegration,
     tabs,
     activeTabId,
     onMoveTab,
@@ -115,7 +134,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
   }) => {
     const [moreOpen, setMoreOpen] = useState(false);
     const [isMaximized, setIsMaximized] = useState(false);
-    const [isDesktopWindow, setIsDesktopWindow] = useState(false);
+    const nativeWin = useNativeWindow();
+    const isDesktopWindow = Boolean(nativeWin);
     const moreBtnRef = useRef<HTMLButtonElement | null>(null);
     const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -212,17 +232,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
     // Sync Tauri v2 frameless window maximize state safely
     useEffect(() => {
-      const win = getTauriWindowSafe();
-      if (!win) {
-        setIsDesktopWindow(false);
-        return;
-      }
-      setIsDesktopWindow(true);
+      if (!nativeWin) return;
       let unlisten: (() => void) | undefined;
       let disposed = false;
 
       const syncMaximized = () => {
-        void win
+        void nativeWin
           .isMaximized()
           .then((max) => {
             if (!disposed) {
@@ -235,7 +250,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
       document.documentElement.setAttribute("data-frameless", "true");
       syncMaximized();
-      void win
+      void nativeWin
         .onResized(() => {
           syncMaximized();
         })
@@ -251,18 +266,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         document.documentElement.removeAttribute("data-frameless");
         document.documentElement.removeAttribute("data-window-maximized");
       };
-    }, []);
+    }, [nativeWin]);
 
-    // Close `⋯` document menu on Escape or outside click
+    // Close `⋯` document menu on Escape (via LIFO overlay stack) or outside click
     useEffect(() => {
       if (!moreOpen) return;
-      const release = registerBlockingOverlay("topbar-more-menu");
-      const onKey = (ev: KeyboardEvent) => {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          setMoreOpen(false);
-        }
-      };
+      const release = registerBlockingOverlay("topbar-more-menu", {
+        onEscape: () => setMoreOpen(false),
+      });
       const onOutside = (ev: MouseEvent) => {
         const t = ev.target as Node | null;
         if (
@@ -273,11 +284,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           setMoreOpen(false);
         }
       };
-      window.addEventListener("keydown", onKey);
       document.addEventListener("mousedown", onOutside, true);
       return () => {
         release();
-        window.removeEventListener("keydown", onKey);
         document.removeEventListener("mousedown", onOutside, true);
       };
     }, [moreOpen]);
@@ -292,26 +301,25 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       ) {
         return;
       }
-      const win = getTauriWindowSafe();
-      if (!win) return;
+      if (!nativeWin) return;
       if (e.detail === 2) {
         e.preventDefault();
-        void win.toggleMaximize().catch(() => {});
+        void nativeWin.toggleMaximize().catch(() => {});
       } else if (!target?.hasAttribute("data-tauri-drag-region")) {
-        void win.startDragging().catch(() => {});
+        void nativeWin.startDragging().catch(() => {});
       }
     };
 
     const handleMinimize = () => {
-      void getTauriWindowSafe()?.minimize().catch(() => {});
+      void nativeWin?.minimize().catch(() => {});
     };
 
     const handleToggleMaximize = () => {
-      void getTauriWindowSafe()?.toggleMaximize().catch(() => {});
+      void nativeWin?.toggleMaximize().catch(() => {});
     };
 
     const handleCloseWindow = () => {
-      void getTauriWindowSafe()?.close().catch(() => {});
+      void nativeWin?.close().catch(() => {});
     };
 
     const runMoreAction = (fn: () => void) => {
@@ -327,6 +335,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         onMouseDown={handleTitlebarMouseDown}
       >
         <div className="emde-topbar-left">
+          <img src="/emde-icon.svg" alt="EMDE" className="emde-topbar-brand-icon" data-tauri-drag-region />
           <button
             type="button"
             className={`emde-icon-btn ${sidebarOpen ? "active" : ""}`}
@@ -340,7 +349,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             type="button"
             className="emde-ws-btn"
             onClick={onOpenWorkspace}
-            title="打开目录"
+            title={workspaceRoot ? `${workspaceRoot}（点击切换目录）` : "打开工作区目录"}
           >
             <FolderOpen size={14} />
             <span className="emde-ws-name">{workspaceName}</span>
@@ -364,13 +373,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 key={tab.id}
                 role="tab"
                 aria-selected={active}
-                className={`emde-tab ${active ? "active" : ""}`}
+                className={`emde-tab ${active ? "active" : ""} ${tab.externalPath ? "is-external" : ""}`}
                 onPointerDown={(e) => beginTabDrag(e, tab.id)}
                 onClick={() => { if (!dragged.current) onSelectTab(tab.id); }}
                 onContextMenu={(e) => {
                   if (!onOpenContextMenu) return;
                   e.preventDefault();
                   e.stopPropagation();
+                  const fullPath = tab.externalPath
+                    ? tab.externalPath
+                    : !tab.isUntitled && workspaceRoot
+                    ? `${workspaceRoot.replace(/\/+$/, "")}/${tab.relPath}`
+                    : undefined;
                   onOpenContextMenu(
                     e.clientX,
                     e.clientY,
@@ -380,14 +394,38 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       onCloseTab: () => onCloseTab(tab.id),
                       onCloseOthers: () => onCloseOtherTabs?.(tab.id),
                       onCopyPath: () => writeClipboardSafe(tab.relPath),
+                      onCopyFullPath:
+                        fullPath && fullPath !== tab.relPath
+                          ? () => writeClipboardSafe(fullPath)
+                          : undefined,
+                      onRevealInExplorer:
+                        !tab.isUntitled && onRevealTabInExplorer
+                          ? () => onRevealTabInExplorer(tab)
+                          : undefined,
+                      onSwitchToFileFolder:
+                        tab.externalPath && onSwitchTabToFolder
+                          ? () => onSwitchTabToFolder(tab)
+                          : undefined,
+                      onSaveAs: active ? onSaveAsDocument : undefined,
                       onPrint: active ? onPrintDocument : undefined,
                     })
                   );
                 }}
-                title={tab.relPath}
+                title={
+                  tab.externalPath
+                    ? `外部文件：${tab.externalPath}`
+                    : tab.isUntitled
+                    ? "未命名草稿（Ctrl+S 保存）"
+                    : tab.relPath
+                }
               >
-                {markdownPath.test(tab.relPath) ? <FileText size={12.5} className="emde-tab-icon" /> : <Code2 size={12.5} className="emde-tab-icon" />}
+                {markdownPath.test(tab.relPath) || tab.isUntitled ? (
+                  <FileText size={12.5} className="emde-tab-icon" />
+                ) : (
+                  <Code2 size={12.5} className="emde-tab-icon" />
+                )}
                 <span className="emde-tab-title">{tab.name}</span>
+                {tab.externalPath && <span className="emde-tab-ext-tag">外</span>}
                 {tab.dirty && <span className="emde-tab-dirty" />}
                 <button
                   type="button"
@@ -403,6 +441,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               </div>
             );
           })}
+          <button
+            type="button"
+            className="emde-tab-add-btn"
+            onClick={onNewUntitledTab}
+            title={`新建空白文档 (${modKey("N")})`}
+            aria-label="新建空白文档"
+          >
+            <Plus size={13} />
+          </button>
           <div className="emde-tabs-drag-spacer" data-tauri-drag-region />
         </div>
 
@@ -496,12 +543,56 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   type="button"
                   role="menuitem"
                   className="emde-more-item"
+                  onClick={() => runMoreAction(onNewUntitledTab)}
+                >
+                  <FilePlus2 size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">新建文档</span>
+                  <kbd className="emde-more-kbd">{modKey("N")}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  onClick={() => runMoreAction(onOpenFileDialog)}
+                >
+                  <FileText size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">打开文件…</span>
+                  <kbd className="emde-more-kbd">{modKey("O")}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  onClick={() => runMoreAction(onOpenWorkspace)}
+                >
+                  <FolderOpen size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">打开目录…</span>
+                  <kbd className="emde-more-kbd">{modKey("Shift+O")}</kbd>
+                </button>
+
+                <div className="emde-more-divider" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
                   disabled={!hasActiveTab}
                   onClick={() => runMoreAction(onSaveDocument)}
                 >
                   <Save size={13.5} className="emde-more-icon" />
                   <span className="emde-more-label">保存</span>
                   <kbd className="emde-more-kbd">{modKey("S")}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="emde-more-item"
+                  disabled={!hasActiveTab}
+                  onClick={() => runMoreAction(onSaveAsDocument)}
+                >
+                  <SaveAll size={13.5} className="emde-more-icon" />
+                  <span className="emde-more-label">另存为…</span>
+                  <kbd className="emde-more-kbd">{modKey("Shift+S")}</kbd>
                 </button>
                 <button
                   type="button"
@@ -565,7 +656,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <button
                       type="button"
                       className="emde-more-step-btn"
-                      disabled={fontSize <= 14}
+                      disabled={fontSize <= FONT_SIZE_MIN}
                       onClick={() => onAdjustFontSize(-1)}
                       title="缩小"
                       aria-label="缩小字号"
@@ -583,7 +674,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <button
                       type="button"
                       className="emde-more-step-btn"
-                      disabled={fontSize >= 20}
+                      disabled={fontSize >= FONT_SIZE_MAX}
                       onClick={() => onAdjustFontSize(1)}
                       title="放大"
                       aria-label="放大字号"
@@ -601,6 +692,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 </div>
 
                 <div className="emde-more-divider" />
+
+                {isDesktopWindow && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="emde-more-item"
+                    onClick={() => runMoreAction(onOpenDesktopIntegration)}
+                  >
+                    <MonitorCog size={13.5} className="emde-more-icon" />
+                    <span className="emde-more-label">Windows 系统集成…</span>
+                  </button>
+                )}
 
                 <button
                   type="button"

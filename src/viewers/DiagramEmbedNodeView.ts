@@ -33,10 +33,13 @@ export interface DiagramEmbedContext {
   onOpenContextMenu?: (x: number, y: number, items: ContextMenuAction[]) => void;
 }
 
-const activeDiagramViews = new Set<DiagramEmbedNodeView>();
+const diagramsByEditor = new WeakMap<EditorView, Set<DiagramEmbedNodeView>>();
 
-export function broadcastThemeToDiagrams(theme: ThemeMode) {
-  for (const v of activeDiagramViews) {
+export function broadcastThemeToDiagrams(theme: ThemeMode, pmView?: EditorView | null) {
+  if (!pmView) return;
+  const views = diagramsByEditor.get(pmView);
+  if (!views) return;
+  for (const v of views) {
     v.refreshTheme(theme);
   }
 }
@@ -65,6 +68,10 @@ export class DiagramEmbedNodeView implements NodeView {
   private escHandler: ((ev: KeyboardEvent) => void) | null = null;
   private outsideHandler: ((ev: MouseEvent) => void) | null = null;
   private deactivate: (() => void) | null = null;
+  private attachRaf = 0;
+  private readyRaf = 0;
+  private readyTimer: number | null = null;
+  private destroyed = false;
 
   constructor(
     node: PMNode,
@@ -254,12 +261,23 @@ export class DiagramEmbedNodeView implements NodeView {
         this.observer.observe(this.dom);
       };
       queueMicrotask(() => {
+        if (this.destroyed) return;
         if (this.dom.isConnected) attach();
-        else requestAnimationFrame(attach);
+        else {
+          this.attachRaf = requestAnimationFrame(() => {
+            this.attachRaf = 0;
+            if (!this.destroyed) attach();
+          });
+        }
       });
     }
 
-    activeDiagramViews.add(this);
+    let editorSet = diagramsByEditor.get(this.view);
+    if (!editorSet) {
+      editorSet = new Set();
+      diagramsByEditor.set(this.view, editorSet);
+    }
+    editorSet.add(this);
     this.unsubDarkAdapt = subscribeMediaDarkAdapt((key) => {
       if (key === this.adaptKey()) this.render();
     });
@@ -312,6 +330,14 @@ export class DiagramEmbedNodeView implements NodeView {
   private cleanupListeners() {
     this.deactivate = null;
     this.escBtn.style.display = "none";
+    if (this.readyRaf) {
+      cancelAnimationFrame(this.readyRaf);
+      this.readyRaf = 0;
+    }
+    if (this.readyTimer !== null) {
+      window.clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
     if (this.msgHandler) {
       window.removeEventListener("message", this.msgHandler);
       this.msgHandler = null;
@@ -373,12 +399,20 @@ export class DiagramEmbedNodeView implements NodeView {
     iframe.style.height = `${this.lastSandboxHeight}px`;
 
     const markReady = () => {
-      iframe.classList.add("is-ready");
+      if (this.readyTimer !== null) {
+        window.clearTimeout(this.readyTimer);
+        this.readyTimer = null;
+      }
+      if (!this.destroyed) iframe.classList.add("is-ready");
     };
     iframe.addEventListener("load", () => {
-      requestAnimationFrame(markReady);
+      if (this.readyRaf) cancelAnimationFrame(this.readyRaf);
+      this.readyRaf = requestAnimationFrame(() => {
+        this.readyRaf = 0;
+        markReady();
+      });
     });
-    window.setTimeout(markReady, 180);
+    this.readyTimer = window.setTimeout(markReady, 180);
 
     const shield = document.createElement("div");
     shield.className = "emde-passthrough-shield";
@@ -450,7 +484,16 @@ export class DiagramEmbedNodeView implements NodeView {
   }
 
   destroy() {
-    activeDiagramViews.delete(this);
+    this.destroyed = true;
+    if (this.attachRaf) {
+      cancelAnimationFrame(this.attachRaf);
+      this.attachRaf = 0;
+    }
+    const editorSet = diagramsByEditor.get(this.view);
+    if (editorSet) {
+      editorSet.delete(this);
+      if (editorSet.size === 0) diagramsByEditor.delete(this.view);
+    }
     this.unsubDarkAdapt?.();
     this.unsubDarkAdapt = null;
     this.cleanupListeners();

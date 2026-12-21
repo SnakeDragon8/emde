@@ -12,21 +12,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
 
   useEffect(() => {
     if (!menu) return;
-    const releaseOverlay = registerBlockingOverlay("context-menu");
+    const releaseOverlay = registerBlockingOverlay("context-menu", { onEscape: onClose });
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         onClose();
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
     window.addEventListener("mousedown", onDown, true);
-    window.addEventListener("keydown", onKey);
     return () => {
       releaseOverlay();
       window.removeEventListener("mousedown", onDown, true);
-      window.removeEventListener("keydown", onKey);
     };
   }, [menu, onClose]);
 

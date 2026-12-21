@@ -6,8 +6,10 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SNAPSHOTS_PER_DOC: usize = 30;
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -40,12 +42,15 @@ fn read_snapshot_entry_fast(path: &Path) -> Option<HistoryEntry> {
     if let Ok(mut file) = File::open(path) {
         let mut buf = [0u8; 4096];
         if let Ok(n) = file.read(&mut buf) {
-            if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
-                if let Some(after_key) = prefix.strip_prefix(r#"{"entry":"#) {
-                    let mut de = serde_json::Deserializer::from_str(after_key);
-                    if let Ok(entry) = HistoryEntry::deserialize(&mut de) {
-                        return Some(entry);
-                    }
+            let slice = &buf[..n];
+            let prefix = match std::str::from_utf8(slice) {
+                Ok(s) => s,
+                Err(e) => std::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or(""),
+            };
+            if let Some(after_key) = prefix.strip_prefix(r#"{"entry":"#) {
+                let mut de = serde_json::Deserializer::from_str(after_key);
+                if let Ok(entry) = HistoryEntry::deserialize(&mut de) {
+                    return Some(entry);
                 }
             }
         }
@@ -116,7 +121,12 @@ pub fn record_snapshot(
     }
 
     let now = Utc::now();
-    let id = format!("{}-{}", now.format("%Y%m%dT%H%M%S%.3fZ"), content_hash);
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed) % 10_000;
+    let id = format!(
+        "{}-{seq:04}-{}",
+        now.format("%Y%m%dT%H%M%S%.3fZ"),
+        content_hash
+    );
     let preview = content
         .lines()
         .find(|l| !l.trim().is_empty() && l.trim() != "---")
@@ -141,7 +151,10 @@ pub fn record_snapshot(
         content: content.to_string(),
     };
     let file_path = dir.join(format!("{id}.json"));
-    fs::write(&file_path, serde_json::to_string(&record)?)?;
+    let tmp_path = dir.join(format!(".{id}.{}.tmp", std::process::id()));
+    let payload = serde_json::to_string(&record)?;
+    fs::write(&tmp_path, payload)?;
+    fs::rename(&tmp_path, &file_path)?;
 
     // Prune oldest snapshots beyond cap without re-scanning the directory
     if !files.contains(&file_path) {
@@ -216,5 +229,24 @@ mod tests {
 
         let restored = read_snapshot(dir.path(), "docs/uart.md", &e1.id).unwrap();
         assert_eq!(restored, "# V1\nhello\n");
+    }
+
+    #[test]
+    fn fast_path_handles_utf8_boundary_at_4096_and_same_ms_monotonic_order() {
+        let dir = tempdir().unwrap();
+        // Record two distinct snapshots back-to-back with zero sleep
+        let s1 = record_snapshot(dir.path(), "docs/cn.md", "# 版本1\n", "save")
+            .unwrap()
+            .expect("first snapshot");
+        let long_cn = format!("# 标题\n{}", "电机控制算法说明。".repeat(400));
+        let s2 = record_snapshot(dir.path(), "docs/cn.md", &long_cn, "save")
+            .unwrap()
+            .expect("second snapshot");
+        assert!(s2.id > s1.id, "monotonic sequence must order same-ms snapshots: {} vs {}", s2.id, s1.id);
+
+        let list = list_snapshots(dir.path(), "docs/cn.md").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, s2.id);
+        assert_eq!(list[1].id, s1.id);
     }
 }

@@ -66,6 +66,10 @@ export function subscribeCtrlHoverReset(listener: () => void): () => void {
   };
 }
 
+function isBareSnipasteF1(ev: KeyboardEvent): boolean {
+  return ev.key === "F1" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey;
+}
+
 function isScreenshotPreservingKey(ev: KeyboardEvent): boolean {
   if (
     ev.key === "Control" ||
@@ -75,7 +79,7 @@ function isScreenshotPreservingKey(ev: KeyboardEvent): boolean {
     ev.key === "Shift" ||
     ev.key === "PrintScreen" ||
     ev.key === "Snapshot" ||
-    /^F([1-9]|1[0-2])$/.test(ev.key)
+    isBareSnipasteF1(ev)
   ) {
     return true;
   }
@@ -189,7 +193,7 @@ export function ensureCtrlHoverGlobalTracking(): void {
         const isTriggerKey =
           ev.key === "PrintScreen" ||
           ev.key === "Snapshot" ||
-          /^F([1-9]|1[0-2])$/.test(ev.key) ||
+          isBareSnipasteF1(ev) ||
           (ev.ctrlKey && ev.altKey && ev.key !== "Alt" && ev.key !== "Control") ||
           (ev.metaKey && ev.shiftKey && ev.key !== "Meta" && ev.key !== "Shift");
         if (isTriggerKey) {
@@ -532,11 +536,9 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
         if (globalId) peekScope = { globals: new Set([globalId]) };
       }
       const peekLang =
-        info.metaRight === "asm" || (scopeText && isAsmPath(scopeText))
+        info.language === "asm" || (scopeText && isAsmPath(scopeText))
           ? "asm"
-          : info.metaRight === "linker" ||
-            info.metaRight?.startsWith("MEMORY") ||
-            (scopeText && isLinkerPath(scopeText))
+          : info.language === "ld" || (scopeText && isLinkerPath(scopeText))
           ? "ld"
           : "c";
       renderPeekCodeInto(

@@ -12,9 +12,9 @@ import {
 import { tags as t } from "@lezer/highlight";
 import { cpp } from "@codemirror/lang-cpp";
 import type { FoldRange, HighlightSpan, SyntaxNavRole } from "@/types/emde";
-import { bridge, isTauriRuntime } from "@/services/bridge";
-import { highlightCLikeWithInlineAsm } from "@/utils/syntaxHighlight";
+import { bridge } from "@/services/bridge";
 import { isAsmLang, isLinkerLang } from "@/utils/asmLdShared";
+import { isCLikeLang } from "./peerCode";
 import { createBracketGuidesExtension } from "./bracketGuidesPlugin";
 
 export interface ResolvedSyntaxToken {
@@ -410,19 +410,10 @@ export function getFallbackCmLanguage(lang: string): Extension[] {
   }
 }
 
-export { isAsmLang, isLinkerLang };
-
-export function isCLikeLang(lang: string): boolean {
-  return /^(c|h|cpp|c\+\+|cc|cxx|hpp|hh|hxx)$/.test(lang.trim().toLowerCase());
-}
+export { isAsmLang, isCLikeLang, isLinkerLang };
 
 export function isSymbolNavigableLang(lang: string): boolean {
   return isCLikeLang(lang) || isAsmLang(lang) || isLinkerLang(lang);
-}
-
-/** Deterministic Web-mode fallback producing the exact same `.emde-ts-*` spans as Rust Tree-sitter. */
-function highlightCLikeFallback(language: string, code: string): HighlightSpan[] {
-  return highlightCLikeWithInlineAsm(language, code);
 }
 
 export function isTreeSitterBackendLang(lang: string): boolean {
@@ -498,7 +489,7 @@ export function createTreeSitterExtension(language: string): Extension[] {
     tsStateField,
     foldsField,
     tsFoldProvider,
-    ...(enableBracketGuides ? [createBracketGuidesExtension()] : []),
+    ...(enableBracketGuides ? [createBracketGuidesExtension(normLang)] : []),
     ...fallbackLang,
   ];
 
@@ -514,12 +505,6 @@ export async function syncTreeSitter(
   const code = view.state.doc.toString();
   if (!code.trim()) {
     view.dispatch({ effects: [setTsSpansEffect.of([]), setTsFoldsEffect.of([])] });
-    return;
-  }
-  if (!isTauriRuntime()) {
-    if (!isCLikeLang(language)) return;
-    const spans = highlightCLikeFallback(language, code);
-    view.dispatch({ effects: [setTsSpansEffect.of(spans)] });
     return;
   }
   try {

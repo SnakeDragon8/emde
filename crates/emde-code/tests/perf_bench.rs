@@ -257,7 +257,7 @@ fn emde_code_hot_path_benchmark_and_correctness() {
         syms_len = list_project_symbols(root, Some(&proj), 200).len();
     }
     let list_symbols_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(syms_len, 120);
+    assert_eq!(syms_len, 200);
 
     // 9. find_references x 10
     let t0 = Instant::now();

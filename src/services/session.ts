@@ -7,8 +7,61 @@ export interface Session {
   active: string | null;
 }
 
+export interface RecentFileItem {
+  absPath: string;
+  name: string;
+  openedAt: number;
+}
+
 const key = "emde:sessions:v1";
+const recentFilesKey = "emde:recentFiles:v1";
 export const recentLimit = 8;
+export const recentFilesLimit = 10;
+
+export function readRecentFiles(): RecentFileItem[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(recentFilesKey) ?? "[]");
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: RecentFileItem[] = [];
+    for (const item of raw) {
+      if (typeof item?.absPath !== "string" || !item.absPath) continue;
+      const norm = item.absPath.replace(/\\/g, "/");
+      const k = norm.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({
+        absPath: norm,
+        name: typeof item.name === "string" && item.name ? item.name : norm.split("/").pop() || norm,
+        openedAt: typeof item.openedAt === "number" ? item.openedAt : 0,
+      });
+      if (out.length >= recentFilesLimit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function writeRecentFiles(items: RecentFileItem[]): void {
+  try {
+    localStorage.setItem(recentFilesKey, JSON.stringify(items.slice(0, recentFilesLimit)));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function pushRecentFile(items: RecentFileItem[], absPath: string): RecentFileItem[] {
+  const norm = absPath.replace(/\\/g, "/");
+  const keyLower = norm.toLowerCase();
+  const name = norm.split("/").pop() || norm;
+  const next = [
+    { absPath: norm, name, openedAt: Date.now() },
+    ...items.filter((x) => x.absPath.toLowerCase() !== keyLower),
+  ].slice(0, recentFilesLimit);
+  writeRecentFiles(next);
+  return next;
+}
 
 export function readSessions(): Session[] {
   try {
@@ -83,8 +136,8 @@ export async function restoreTabs(
 
   if (!tabs.length && session?.tabs.length !== 0) {
     const markdown = [...files].filter((path) => markdownPath.test(path));
-    const demo = markdown.findIndex((path) => /(^|\/)uart_design\.md$/.test(path));
-    if (demo > 0) markdown.unshift(...markdown.splice(demo, 1));
+    const readmeIdx = markdown.findIndex((path) => /^readme\.md$/i.test(path));
+    if (readmeIdx > 0) markdown.unshift(...markdown.splice(readmeIdx, 1));
     for (const path of markdown) {
       const tab = await loadOne(path);
       if (tab) {

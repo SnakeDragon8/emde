@@ -1,4 +1,4 @@
-use crate::cache::fnv1a_64;
+use crate::cache::{fnv1a_64, normalize_cache_path};
 use crate::macros::InactiveRegion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_OPENED_DOCS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -222,12 +224,34 @@ fn discover_windows_vscode_clangd() -> Option<PathBuf> {
     None
 }
 
+fn percent_encode_uri_path(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for (idx, b) in input.bytes().enumerate() {
+        let is_unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        // Keep Windows drive colon (`D:/...` at index 1 or `/D:/...` at index 2) unescaped for clangd compatibility.
+        let is_drive_colon = b == b':'
+            && ((idx == 1 && input.as_bytes()[0].is_ascii_alphabetic())
+                || (idx == 2
+                    && input.as_bytes()[0] == b'/'
+                    && input.as_bytes()[1].is_ascii_alphabetic()));
+        if is_unreserved || is_drive_colon {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn path_to_file_uri(path: &Path) -> String {
-    let norm = path.to_string_lossy().replace('\\', "/");
-    if norm.starts_with('/') {
-        format!("file://{norm}")
+    let clean = normalize_cache_path(path);
+    let norm = clean.to_string_lossy().replace('\\', "/");
+    let encoded = percent_encode_uri_path(&norm);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{norm}")
+        format!("file:///{encoded}")
     }
 }
 
@@ -265,6 +289,7 @@ fn file_uri_to_path(uri: &str) -> String {
 #[derive(Default)]
 struct InactiveReports {
     files: Mutex<HashMap<String, Vec<InactiveRegion>>>,
+    closed: AtomicBool,
     ready: Condvar,
 }
 
@@ -290,6 +315,18 @@ impl InactiveReports {
         self.ready.notify_all();
         Some(())
     }
+
+    fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+}
+
+struct OpenedDocState {
+    version: i32,
+    content_hash: u64,
+    content_len: usize,
+    last_used: u64,
 }
 
 /// Lazy-loaded `clangd` JSON-RPC stdio client.
@@ -297,18 +334,37 @@ impl InactiveReports {
 /// with a valid compile database and available `clangd` executable.
 pub struct ClangdClient {
     child: Child,
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<ChildStdin>>,
+    alive: Arc<AtomicBool>,
     next_id: AtomicI64,
+    doc_tick: AtomicU64,
     pending: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>,
     inactive: Arc<InactiveReports>,
-    opened_versions: Mutex<HashMap<String, (i32, u64, usize)>>,
+    opened_versions: Mutex<HashMap<String, OpenedDocState>>,
+    virtual_tu_lock: Mutex<()>,
     pub binary_path: PathBuf,
 }
 
 impl Drop for ClangdClient {
     fn drop(&mut self) {
-        let _ = self.send_notification("exit", json!({}));
+        self.alive.store(false, Ordering::Release);
+        if self.stdin.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_some() {
+            let _ = self.write_frame_raw(&json!({
+                "jsonrpc": "2.0",
+                "method": "exit",
+                "params": {}
+            }));
+        }
+        // Close stdin pipe before killing/waiting so clangd sees EOF immediately
+        if let Ok(mut guard) = self.stdin.lock() {
+            guard.take();
+        }
+        self.inactive.close_all();
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.clear();
+        }
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -348,6 +404,8 @@ impl ClangdClient {
             .take()
             .ok_or_else(|| "clangd stdout 不可用".to_string())?;
 
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_reader = Arc::clone(&alive);
         let pending: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
@@ -355,6 +413,28 @@ impl ClangdClient {
         let reports = Arc::clone(&inactive);
 
         thread::spawn(move || {
+            // RAII exit guard guarantees all waiting LSP callers & condvars wake immediately
+            // if clangd crashes, hits EOF, or encounters a stream error.
+            struct ReaderExitGuard {
+                alive: Arc<AtomicBool>,
+                pending: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>,
+                reports: Arc<InactiveReports>,
+            }
+            impl Drop for ReaderExitGuard {
+                fn drop(&mut self) {
+                    self.alive.store(false, Ordering::Release);
+                    if let Ok(mut guard) = self.pending.lock() {
+                        guard.clear();
+                    }
+                    self.reports.close_all();
+                }
+            }
+            let _exit_guard = ReaderExitGuard {
+                alive: alive_reader,
+                pending: Arc::clone(&pending_reader),
+                reports: Arc::clone(&reports),
+            };
+
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut content_len: Option<usize> = None;
@@ -393,11 +473,14 @@ impl ClangdClient {
 
         let client = Self {
             child,
-            stdin: Mutex::new(stdin),
+            stdin: Mutex::new(Some(stdin)),
+            alive,
             next_id: AtomicI64::new(1),
+            doc_tick: AtomicU64::new(1),
             pending,
             inactive,
             opened_versions: Mutex::new(HashMap::new()),
+            virtual_tu_lock: Mutex::new(()),
             binary_path: bin,
         };
 
@@ -419,13 +502,48 @@ impl ClangdClient {
         Ok(client)
     }
 
-    fn write_frame(&self, payload: &Value) -> Result<(), String> {
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Serialize access to shared virtual snippet translation units (`snippet.c` / `snippet.cpp`)
+    /// so concurrent hover/definition/inactive-region IPCs never overwrite each other mid-query.
+    pub fn with_virtual_tu_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .virtual_tu_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
+    fn write_frame_raw(&self, payload: &Value) -> Result<(), String> {
         let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
         let mut guard = self.stdin.lock().map_err(|e| e.to_string())?;
-        guard.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
-        guard.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-        guard.flush().map_err(|e| e.to_string())
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| "clangd stdin 已关闭".to_string())?;
+        if let Err(err) = stdin
+            .write_all(header.as_bytes())
+            .and_then(|_| stdin.write_all(body.as_bytes()))
+            .and_then(|_| stdin.flush())
+        {
+            self.alive.store(false, Ordering::Release);
+            self.inactive.close_all();
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.clear();
+            }
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+
+    fn write_frame(&self, payload: &Value) -> Result<(), String> {
+        if !self.is_alive() {
+            return Err("clangd 进程已退出".to_string());
+        }
+        self.write_frame_raw(payload)
     }
 
     fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
@@ -441,9 +559,15 @@ impl ClangdClient {
         method: &str,
         params: Value,
     ) -> Result<(i64, mpsc::Receiver<Value>), String> {
+        if !self.is_alive() {
+            return Err("clangd 进程已退出".to_string());
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         if let Ok(mut guard) = self.pending.lock() {
+            if !self.is_alive() {
+                return Err("clangd 进程已退出".to_string());
+            }
             guard.insert(id, tx);
         }
         if let Err(err) = self.write_frame(&json!({
@@ -467,11 +591,16 @@ impl ClangdClient {
         method: &str,
         timeout: Duration,
     ) -> Result<Value, String> {
-        rx.recv_timeout(timeout).map_err(|_| {
+        rx.recv_timeout(timeout).map_err(|err| {
             if let Ok(mut guard) = self.pending.lock() {
                 guard.remove(&id);
             }
-            format!("clangd 请求超时: {method}")
+            match err {
+                mpsc::RecvTimeoutError::Disconnected => {
+                    format!("clangd 进程已断开: {method}")
+                }
+                mpsc::RecvTimeoutError::Timeout => format!("clangd 请求超时: {method}"),
+            }
         })
     }
 
@@ -481,20 +610,26 @@ impl ClangdClient {
     }
 
     /// Synchronize either a real anchored file or a virtual free-snippet `.c` document.
-    /// Skips redundant `textDocument/didChange` notifications when the document content hash matches.
+    /// Skips redundant `textDocument/didChange` notifications when the document content hash matches,
+    /// and evicts least-recently-used documents with `textDocument/didClose` beyond `MAX_OPENED_DOCS`.
     pub fn sync_document(&self, file_path: &Path, language_id: &str, text: &str) -> Result<String, String> {
+        if !self.is_alive() {
+            return Err("clangd 进程已退出".to_string());
+        }
         let uri = path_to_file_uri(file_path);
         let content_hash = fnv1a_64(text.as_bytes());
         let content_len = text.len();
+        let tick = self.doc_tick.fetch_add(1, Ordering::Relaxed);
         let mut versions = self.opened_versions.lock().map_err(|e| e.to_string())?;
-        if let Some((ver, last_hash, last_len)) = versions.get_mut(&uri) {
-            if *last_hash == content_hash && *last_len == content_len {
+        if let Some(state) = versions.get_mut(&uri) {
+            state.last_used = tick;
+            if state.content_hash == content_hash && state.content_len == content_len {
                 return Ok(uri);
             }
-            *ver += 1;
-            *last_hash = content_hash;
-            *last_len = content_len;
-            let v = *ver;
+            state.version += 1;
+            state.content_hash = content_hash;
+            state.content_len = content_len;
+            let v = state.version;
             if let Ok(mut files) = self.inactive.files.lock() {
                 files.remove(&file_uri_to_path(&uri));
             }
@@ -507,7 +642,33 @@ impl ClangdClient {
                 }),
             )?;
         } else {
-            versions.insert(uri.clone(), (1, content_hash, content_len));
+            if versions.len() >= MAX_OPENED_DOCS {
+                if let Some(oldest_uri) = versions
+                    .iter()
+                    .min_by_key(|(_, st)| st.last_used)
+                    .map(|(u, _)| u.clone())
+                {
+                    versions.remove(&oldest_uri);
+                    if let Ok(mut files) = self.inactive.files.lock() {
+                        files.remove(&file_uri_to_path(&oldest_uri));
+                    }
+                    let _ = self.send_notification(
+                        "textDocument/didClose",
+                        json!({
+                            "textDocument": { "uri": oldest_uri }
+                        }),
+                    );
+                }
+            }
+            versions.insert(
+                uri.clone(),
+                OpenedDocState {
+                    version: 1,
+                    content_hash,
+                    content_len,
+                    last_used: tick,
+                },
+            );
             self.send_notification(
                 "textDocument/didOpen",
                 json!({
@@ -529,13 +690,25 @@ impl ClangdClient {
         language: &str,
         text: &str,
     ) -> Option<Vec<InactiveRegion>> {
+        if !self.is_alive() {
+            return None;
+        }
         let uri = self.sync_document(file_path, language, text).ok()?;
         let path = file_uri_to_path(&uri);
         let reports = self.inactive.files.lock().ok()?;
         let cached = reports.contains_key(&path);
-        let (reports, _) = self.inactive.ready
-            .wait_timeout_while(reports, Duration::from_millis(900), |map| !map.contains_key(&path))
+        let (reports, _) = self
+            .inactive
+            .ready
+            .wait_timeout_while(reports, Duration::from_millis(900), |map| {
+                !map.contains_key(&path)
+                    && self.is_alive()
+                    && !self.inactive.closed.load(Ordering::Acquire)
+            })
             .ok()?;
+        if !self.is_alive() {
+            return None;
+        }
         // During a preamble rebuild clangd can immediately supersede a provisional
         // report for the same version. Let that burst settle off the UI thread.
         let first = reports.get(&path)?;
@@ -543,15 +716,22 @@ impl ClangdClient {
             reports
         } else {
             let initial = first.clone();
-            self.inactive.ready
-                .wait_timeout_while(reports, Duration::from_millis(80), |map| map.get(&path) == Some(&initial))
-                .ok()?.0
+            self.inactive
+                .ready
+                .wait_timeout_while(reports, Duration::from_millis(80), |map| {
+                    map.get(&path) == Some(&initial)
+                        && self.is_alive()
+                        && !self.inactive.closed.load(Ordering::Acquire)
+                })
+                .ok()?
+                .0
         };
         let lines = reports.get(&path)?.clone();
         drop(reports);
         let versions = self.opened_versions.lock().ok()?;
-        let (_, hash, len) = versions.get(&uri)?;
-        (*len == text.len() && *hash == fnv1a_64(text.as_bytes())).then_some(lines)
+        let st = versions.get(&uri)?;
+        (st.content_len == text.len() && st.content_hash == fnv1a_64(text.as_bytes()))
+            .then_some(lines)
     }
 
     pub fn hover(&self, uri: &str, line0: usize, col0: usize) -> Option<LspHoverInfo> {
@@ -767,5 +947,15 @@ mod tests {
             file_uri_to_path("file:///C%3a/Code/%E6%B5%8B%E8%AF%95/main.c"),
             "C:/Code/测试/main.c"
         );
+    }
+
+    #[test]
+    fn encodes_and_decodes_rfc3986_file_uris_with_spaces_and_cjk() {
+        let path = Path::new("D:/My Projects/嵌入式 #1/foc main.c");
+        let uri = path_to_file_uri(path);
+        assert!(uri.starts_with("file:///D:/My%20Projects/"));
+        assert!(uri.contains("%231"));
+        assert!(uri.contains("foc%20main.c"));
+        assert_eq!(file_uri_to_path(&uri), "D:/My Projects/嵌入式 #1/foc main.c");
     }
 }

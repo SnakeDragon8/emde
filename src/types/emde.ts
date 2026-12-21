@@ -200,9 +200,19 @@ export interface ContextLine {
   highlight: boolean;
 }
 
+export type SymbolOrigin =
+  | { kind: "workspaceFile"; relPath: string }
+  | { kind: "currentSnippet" }
+  | { kind: "currentDocument" }
+  | { kind: "sysinc"; header: string }
+  | { kind: "toolchain"; header: string }
+  | { kind: "cliDefine" }
+  | { kind: "macroVirtual" };
+
 export interface SymbolLocation {
   name: string;
   kind: string;
+  origin: SymbolOrigin;
   filePath: string;
   relPath: string;
   startLine: number;
@@ -227,6 +237,7 @@ export interface MacroEvalResult {
   expanded: string;
   numericValue: number | null;
   hexValue: string | null;
+  origin: SymbolOrigin;
   sourceFile: string | null;
   sourceLine: number | null;
 }
@@ -281,6 +292,7 @@ export interface SymbolPeekInfo {
   docComment?: string | null;
   numericValue?: number | null;
   numericRaw?: string | null;
+  language?: string | null;
 }
 
 export interface SymbolLookupResult {
@@ -316,6 +328,29 @@ export interface OpenTab {
   content: string;
   savedContent: string;
   dirty: boolean;
+  /** Canonical absolute file path when opened outside the active workspace. */
+  externalPath?: string;
+  /** True for `Ctrl+N` scratchpad tabs that have not been saved to disk yet. */
+  isUntitled?: boolean;
+}
+
+export interface LaunchTarget {
+  kind: "file" | "dir";
+  absPath: string;
+  parentDir: string;
+  projectRoot: string | null;
+  name: string;
+}
+
+export interface WindowsIntegrationStatus {
+  supported: boolean;
+  exePath: string;
+  fileAssocRegistered: boolean;
+  contextMenuRegistered: boolean;
+  cliPathRegistered: boolean;
+  defaultMdProgId: string;
+  defaultMdLabel: string;
+  isDefaultMd: boolean;
 }
 
 export type InspectorSelection =

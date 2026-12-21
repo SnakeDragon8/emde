@@ -218,7 +218,10 @@ export class MathNodeView implements NodeView {
     clearChipSelection(this.view);
     this.dom.classList.add("is-editing");
 
-    const releaseOverlay = registerBlockingOverlay("math-editor");
+    let cancelEdit: (() => void) | null = null;
+    const releaseOverlay = registerBlockingOverlay("math-editor", {
+      onEscape: () => cancelEdit?.(),
+    });
     const rawLatex = String(this.node.attrs.latex || "");
 
     const popover = document.createElement("div");
@@ -396,6 +399,7 @@ export class MathNodeView implements NodeView {
         commit(true);
       }
     });
+    cancelEdit = cancel;
 
     document.body.appendChild(popover);
     this.popoverEl = popover;

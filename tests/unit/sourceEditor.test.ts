@@ -125,7 +125,15 @@ it("uses live source paths for semantic queries and matching print and editor li
   const root = createRoot(host);
   const editorRef = { current: null as SourceEditorHandle | null };
   const onFindReferences = vi.fn();
-  const analyze = vi.spyOn(bridge, "analyzeCodeSemantics");
+  const analyze = vi.spyOn(bridge, "analyzeCodeSemantics").mockResolvedValue({
+    inactiveRegions: [{ startLine: 3, endLine: 3, condition: "#if 0" }],
+    structLayouts: [],
+    engineMode: "static-fallback",
+  });
+  const syntax = vi.spyOn(bridge, "analyzeCodeSyntax").mockResolvedValue({
+    spans: [{ startByte: 0, endByte: 3, kind: "builtin-type" }],
+    folds: [],
+  });
   const docKey = "src/board.c";
   const value = "int count;\r\n#if 0\r\nint *off;\r\n#endif";
   try {
@@ -152,18 +160,9 @@ it("uses live source paths for semantic queries and matching print and editor li
     expect(host.querySelector(".emde-print-source")).toBeNull();
   } finally {
     analyze.mockRestore();
+    syntax.mockRestore();
     act(() => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
   }
-});
-
-it("evaluates header guards in order without predefining macros from the file being opened", async () => {
-  const relPath = "firmware/Core/Inc/uart.h";
-  const code = [
-    "#ifndef EMDE_SAMPLE_UART_H", "#define EMDE_SAMPLE_UART_H",
-    "#if 0", "int disabled;", "#endif", "int enabled;", "#endif",
-  ].join("\n");
-  const result = await bridge.analyzeCodeSemantics({ relPath, code, language: "c" });
-  expect(result.inactiveRegions.map(r => [r.startLine, r.endLine])).toEqual([[4, 4]]);
 });

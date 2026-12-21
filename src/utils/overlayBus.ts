@@ -1,18 +1,31 @@
 import { EMDE_POPOVER_SETTLE_MS, EMDE_POPOVER_WARM_WINDOW_MS } from "@/utils/motion";
 
 /**
- * Global Overlay Coordinator (strict mutual-exclusion & warm-handoff bus across EMDE):
+ * Global Overlay Coordinator (strict LIFO Escape stack, mutual-exclusion & warm-handoff bus):
  *
- * Tier A (Explicit/Blocking Overlays): ContextMenu, CommandPalette, FindBar, MathEditor, LinkPopover
+ * Tier A (Explicit/Blocking Overlays): ContextMenu, CommandPalette, FindBar, MathEditor,
+ *         LinkPopover, LangPicker, HunkReviewModal, DesktopIntegrationModal, ImageLightbox
  * Tier B (Passive Contextual Popovers): SelectionBubble, ChipQuickBar, CodeSelectionPopover, SourceQuickBar
  *
+ * - Blocking overlays register onto a LIFO stack with unique instance tokens so duplicate IDs
+ *   never clobber each other and `Escape` deterministically dismisses ONLY the top-most layer.
  * - Opening ANY Tier A overlay immediately dismisses all Tier B popovers and resets warm state.
  * - While a Tier B popover is already open (or just closed within `EMDE_POPOVER_WARM_WINDOW_MS`),
- *   switching selection to another target gets an instant `0ms` handoff so the floating bar glides
- *   effortlessly with the user's hand instead of stuttering through the 260ms cold-open delay.
+ *   switching selection to another target gets an instant `0ms` handoff.
  */
 
 type Listener = () => void;
+
+export interface BlockingOverlayOptions {
+  /** Invoked when Escape is pressed while this overlay is top-most on the LIFO stack. */
+  onEscape?: () => void;
+}
+
+interface BlockingOverlayEntry {
+  token: number;
+  id: string;
+  onEscape?: () => void;
+}
 
 // Dashboards outrank passive previews, including requests still waiting for IPC.
 const dashboards = new Set<HTMLElement>();
@@ -39,9 +52,29 @@ export function canShowPeek(): boolean {
 }
 
 const passiveDismissListeners = new Set<Listener>();
-const activeBlockingOverlays = new Set<string>();
+const blockingOverlayStack: BlockingOverlayEntry[] = [];
+let nextOverlayToken = 1;
+let escapeListenerAttached = false;
 let activePassiveCount = 0;
 let lastPassiveVisibleAt = 0;
+
+function ensureGlobalEscapeListener(): void {
+  if (escapeListenerAttached || typeof window === "undefined") return;
+  escapeListenerAttached = true;
+  window.addEventListener(
+    "keydown",
+    (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      if (ev.isComposing || ev.keyCode === 229) return;
+      const top = blockingOverlayStack[blockingOverlayStack.length - 1];
+      if (!top?.onEscape) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      top.onEscape();
+    },
+    { capture: true }
+  );
+}
 
 export function notifyPassivePopoverVisible(visible: boolean): void {
   if (visible) {
@@ -71,16 +104,26 @@ export function getPopoverSettleDelayMs(): number {
   return EMDE_POPOVER_SETTLE_MS;
 }
 
-export function registerBlockingOverlay(id: string): () => void {
-  activeBlockingOverlays.add(id);
+export function registerBlockingOverlay(id: string, opts?: BlockingOverlayOptions): () => void {
+  ensureGlobalEscapeListener();
+  const token = nextOverlayToken++;
+  blockingOverlayStack.push({ token, id, onEscape: opts?.onEscape });
   dismissAllPassivePopovers();
+  let released = false;
   return () => {
-    activeBlockingOverlays.delete(id);
+    if (released) return;
+    released = true;
+    const idx = blockingOverlayStack.findIndex((e) => e.token === token);
+    if (idx >= 0) blockingOverlayStack.splice(idx, 1);
   };
 }
 
 export function hasBlockingOverlay(): boolean {
-  return activeBlockingOverlays.size > 0;
+  return blockingOverlayStack.length > 0;
+}
+
+export function getTopBlockingOverlayId(): string | null {
+  return blockingOverlayStack[blockingOverlayStack.length - 1]?.id ?? null;
 }
 
 export function dismissAllPassivePopovers(): void {

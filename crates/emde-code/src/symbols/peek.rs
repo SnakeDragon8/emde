@@ -1,14 +1,16 @@
 use super::asm_ld::{eval_asm_constant_info, eval_linker_symbol_info, is_asm_path, is_linker_path};
 use super::ast_scope::is_builtin_c_type;
-use super::{extract_declarator_ident, node_text, SymbolLocation, SymbolPeekInfo};
-use crate::cache::{scan_project_files, CachedFile};
+use super::{
+    cached_file_index, extract_declarator_ident, extract_hidden_pointer_typedefs_from_str,
+    node_text, SymbolLocation, SymbolOrigin, SymbolPeekInfo,
+};
+use crate::cache::{get_or_load_file, scan_project_files};
 use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
 use crate::macros::{MacroDef, MacroEvalResult};
 use crate::{with_parser, SupportedLang};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use tree_sitter::Node;
 
 fn collapse_spaces(s: &str) -> String {
@@ -64,25 +66,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{}…", head.trim_end())
     } else {
         head
-    }
-}
-
-fn short_filename(rel_path: &str) -> Option<String> {
-    let t = rel_path.trim();
-    if t.is_empty()
-        || t == "当前代码块"
-        || t == "<current-snippet>"
-        || t == "宏定义"
-        || t == "workspace / IDE -D"
-    {
-        return None;
-    }
-    let norm = t.replace('\\', "/");
-    let base = norm.rsplit('/').next().unwrap_or(&norm).trim();
-    if base.is_empty() {
-        None
-    } else {
-        Some(base.to_string())
     }
 }
 
@@ -150,7 +133,6 @@ pub(super) fn clean_comment_line(raw: &str) -> Option<String> {
     if s.is_empty()
         || s.starts_with('@')
         || s.starts_with('\\')
-        || s.starts_with("In ")
         || is_section_banner_comment(s)
         || s.chars().all(|c| matches!(c, '=' | '-' | '*' | '/' | '#' | '_' | ' '))
     {
@@ -428,13 +410,7 @@ fn is_obvious_fixed_scalar(
     if is_pointer || array_len.is_some() || bit_width.is_some() {
         return false;
     }
-    let cleaned = type_name
-        .replace("const", "")
-        .replace("volatile", "")
-        .replace("__IO", "")
-        .replace("__I", "")
-        .replace("__O", "");
-    let norm = collapse_spaces(&cleaned);
+    let norm = crate::layout::strip_c_type_qualifiers(type_name);
     matches!(
         norm.as_str(),
         "bool"
@@ -570,48 +546,15 @@ fn format_macro_or_enum_meta(
     }
 }
 
-fn extract_hidden_pointer_typedefs(src: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    if !src.contains("typedef") {
-        return map;
-    }
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with("typedef ") && t.contains('*') {
-            let body = t
-                .strip_prefix("typedef ")
-                .unwrap_or(t)
-                .trim()
-                .trim_end_matches(';');
-            if let Some(alias) = body
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .find(|s| !s.is_empty())
-            {
-                if let Some(pos) = body.rfind(alias) {
-                    let underlying = collapse_spaces(body[..pos].trim());
-                    if underlying.contains('*') {
-                        map.entry(alias.to_string()).or_insert(underlying);
-                    }
-                }
-            }
-        }
-    }
-    map
-}
-
-fn cached_hidden_typedefs(file: &CachedFile) -> &Arc<HashMap<String, String>> {
-    file.hidden_typedefs
-        .get_or_init(|| Arc::new(extract_hidden_pointer_typedefs(&file.content)))
-}
-
 /// Extract an underlying pointer / function-pointer type hidden behind a typedef (e.g. `MotorHandle_t` -> `MotorState_t *`).
 fn resolve_hidden_typedef_sub_type(
     clangd_aka: Option<&str>,
     signature: &str,
     symbol_name: &str,
-    workspace_root: &Path,
+    workspace_root: Option<&Path>,
     project_root: Option<&Path>,
     current_code: Option<&str>,
+    peer_code: Option<&str>,
 ) -> Option<String> {
     // If the signature itself already visibly contains `*`, pointer indirection is NOT hidden!
     if signature.contains('*') {
@@ -623,25 +566,25 @@ fn resolve_hidden_typedef_sub_type(
             return Some(clean);
         }
     }
-    // Tree-sitter fallback: check if custom type is `typedef ... *CustomType_t;`
+    // Tree-sitter AST fallback: check if custom type is `typedef ... *CustomType_t;`
     let ty = extract_custom_type_from_decl(signature, symbol_name)?;
-    if let Some(code) = current_code {
-        if code.contains("typedef") && code.contains(&ty) {
-            if let Some(hit) = extract_hidden_pointer_typedefs(code).remove(&ty) {
+    for snippet in [current_code, peer_code].into_iter().flatten() {
+        if snippet.contains("typedef") && snippet.contains(&ty) {
+            if let Some(hit) = extract_hidden_pointer_typedefs_from_str(snippet).remove(&ty) {
                 return Some(hit);
             }
         }
     }
-    let search_root = project_root.unwrap_or(workspace_root);
-    let scanned = scan_project_files(search_root, 120);
+    let search_root = project_root.or(workspace_root)?;
+    let scanned = scan_project_files(search_root);
     for cf in scanned.files.iter() {
         if !cf.has_typedef {
             continue;
         }
-        if cf.hidden_typedefs.get().is_none() && !cf.content.contains(&ty) {
+        if cf.ast_index.get().is_none() && !cf.content.contains(&ty) {
             continue;
         }
-        if let Some(hit) = cached_hidden_typedefs(cf).get(&ty) {
+        if let Some(hit) = cached_file_index(cf).hidden_typedefs.get(&ty) {
             return Some(hit.clone());
         }
     }
@@ -801,15 +744,16 @@ fn format_field_meta(f: &crate::layout::StructFieldLayout, abi: &AbiSpec) -> Str
 
 fn find_struct_layout_in_project(
     struct_name: &str,
-    workspace_root: &Path,
+    workspace_root: Option<&Path>,
     project_root: Option<&Path>,
     abi: &AbiSpec,
     defines: &HashMap<String, MacroDef>,
     extra_code: Option<&str>,
+    peer_code: Option<&str>,
 ) -> Option<StructLayout> {
-    if let Some(code) = extra_code {
-        if code.contains(struct_name) && code.contains("struct") {
-            if let Some(hit) = compute_struct_layouts(code, abi, defines)
+    for snippet in [extra_code, peer_code].into_iter().flatten() {
+        if snippet.contains(struct_name) && snippet.contains("struct") {
+            if let Some(hit) = compute_struct_layouts(snippet, abi, defines)
                 .into_iter()
                 .find(|s| s.name == struct_name)
             {
@@ -817,8 +761,8 @@ fn find_struct_layout_in_project(
             }
         }
     }
-    let search_root = project_root.unwrap_or(workspace_root);
-    let scanned = scan_project_files(search_root, 180);
+    let search_root = project_root.or(workspace_root)?;
+    let scanned = scan_project_files(search_root);
     for cf in scanned.files.iter() {
         if !cf.has_struct_or_union || !cf.content.contains(struct_name) {
             continue;
@@ -851,6 +795,33 @@ pub fn build_symbol_peek_info(
     project_root: Option<&Path>,
     current_code: Option<&str>,
 ) -> Option<SymbolPeekInfo> {
+    build_symbol_peek_info_in_scope(
+        symbol_name,
+        definition,
+        macro_eval,
+        hover_text,
+        abi,
+        defines,
+        Some(workspace_root),
+        project_root,
+        current_code,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_symbol_peek_info_in_scope(
+    symbol_name: &str,
+    definition: Option<&SymbolLocation>,
+    macro_eval: Option<&MacroEvalResult>,
+    hover_text: Option<&str>,
+    abi: &AbiSpec,
+    defines: &HashMap<String, MacroDef>,
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    current_code: Option<&str>,
+    peer_code: Option<&str>,
+) -> Option<SymbolPeekInfo> {
     let (def_text_owned, def_rel_line) = match definition {
         Some(def) if !def.context_lines.is_empty() => {
             let base = def.context_lines.first().map(|l| l.line_no).unwrap_or(1);
@@ -863,8 +834,13 @@ pub fn build_symbol_peek_info(
             let rel_ln = def.start_line.saturating_sub(base) + 1;
             (Some(txt), Some(rel_ln))
         }
-        Some(def) => (fs::read_to_string(&def.file_path).ok(), Some(def.start_line)),
-        None => (None, None),
+        Some(def) if def.origin.is_real_file() => (
+            get_or_load_file(Path::new(&def.file_path))
+                .map(|f| f.content.as_str().to_string())
+                .or_else(|| fs::read_to_string(&def.file_path).ok()),
+            Some(def.start_line),
+        ),
+        Some(_) | None => (None, None),
     };
 
     let def_is_asm = definition.is_some_and(|d| {
@@ -888,7 +864,7 @@ pub fn build_symbol_peek_info(
         .and_then(|(txt, ln)| {
             extract_decl_doc_comment_with_style(txt, ln, def_is_asm || def_is_sct, def_is_asm)
         });
-    let def_file_short = definition.and_then(|d| short_filename(&d.rel_path));
+    let def_file_short = definition.and_then(|d| d.origin.short_filename());
 
     // 1. Macro or C enum constant
     if let Some(me) = macro_eval {
@@ -918,17 +894,38 @@ pub fn build_symbol_peek_info(
             format!("{}  {}", me.name, truncate_chars(me.raw_body.trim(), 240))
         };
 
-        // Resolve doc comment from definition or macro source file
+        // Resolve doc comment from definition or typed macro origin (never reading virtual sentinel paths)
         let doc_comment = def_doc_comment.or_else(|| {
-            let src_file = me.source_file.as_deref()?;
             let src_ln = me.source_line?;
-            let path = Path::new(src_file);
-            let full = if path.is_absolute() {
-                fs::read_to_string(path).ok()?
-            } else {
-                fs::read_to_string(workspace_root.join(src_file)).ok()?
-            };
-            extract_decl_doc_comment(&full, src_ln)
+            match &me.origin {
+                SymbolOrigin::CurrentSnippet => {
+                    current_code.and_then(|c| extract_decl_doc_comment(c, src_ln))
+                }
+                SymbolOrigin::CurrentDocument => {
+                    peer_code.and_then(|c| extract_decl_doc_comment(c, src_ln))
+                }
+                SymbolOrigin::WorkspaceFile { rel_path } => {
+                    let p = Path::new(rel_path);
+                    let resolved = if p.is_absolute() {
+                        Some(p.to_path_buf())
+                    } else {
+                        workspace_root
+                            .map(|ws| ws.join(p))
+                            .filter(|cand| cand.is_file())
+                            .or_else(|| {
+                                project_root
+                                    .map(|pr| pr.join(p))
+                                    .filter(|cand| cand.is_file())
+                            })
+                    }?;
+                    let cached = get_or_load_file(&resolved)?;
+                    extract_decl_doc_comment(&cached.content, src_ln)
+                }
+                SymbolOrigin::Sysinc { .. }
+                | SymbolOrigin::Toolchain { .. }
+                | SymbolOrigin::CliDefine
+                | SymbolOrigin::MacroVirtual => None,
+            }
         });
 
         let raw_trimmed = me.raw_body.trim();
@@ -946,6 +943,7 @@ pub fn build_symbol_peek_info(
             } else {
                 Some(raw_trimmed.to_string())
             },
+            language: Some("c".to_string()),
         });
     }
 
@@ -969,6 +967,7 @@ pub fn build_symbol_peek_info(
                         abi,
                         defines,
                         current_code,
+                        peer_code,
                     )
                 })
             {
@@ -1030,6 +1029,7 @@ pub fn build_symbol_peek_info(
                             abi,
                             defines,
                             current_code,
+                            peer_code,
                         )
                     })
                     .and_then(|st| {
@@ -1048,6 +1048,7 @@ pub fn build_symbol_peek_info(
                 workspace_root,
                 project_root,
                 current_code,
+                peer_code,
             );
             return Some(SymbolPeekInfo {
                 kind: "field".to_string(),
@@ -1085,6 +1086,7 @@ pub fn build_symbol_peek_info(
                 workspace_root,
                 project_root,
                 current_code,
+                peer_code,
             );
 
             match parsed.kind.as_str() {
@@ -1229,6 +1231,7 @@ pub fn build_symbol_peek_info(
                 doc_comment: def_doc_comment,
                 numeric_value: eval_info.as_ref().and_then(|e| e.numeric_value),
                 numeric_raw: eval_info.and_then(|e| e.numeric_raw),
+                language: Some(if def_is_ld || def.kind == "region" { "ld" } else { "asm" }.to_string()),
             });
         }
     }
@@ -1252,6 +1255,7 @@ pub fn build_symbol_peek_info(
                         abi,
                         defines,
                         current_code,
+                        peer_code,
                     )
                 });
             let is_typedef = def.signature.trim_start().starts_with("typedef");
@@ -1295,6 +1299,7 @@ pub fn build_symbol_peek_info(
                             abi,
                             defines,
                             current_code,
+                            peer_code,
                         )
                     })
                     .and_then(|st| {
@@ -1313,6 +1318,7 @@ pub fn build_symbol_peek_info(
                 workspace_root,
                 project_root,
                 current_code,
+                peer_code,
             );
             Some(SymbolPeekInfo {
                 kind: "field".to_string(),
@@ -1357,6 +1363,7 @@ pub fn build_symbol_peek_info(
                 workspace_root,
                 project_root,
                 current_code,
+                peer_code,
             );
 
             if is_param {

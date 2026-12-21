@@ -71,6 +71,39 @@ fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
+/// Strip C/C++ type qualifiers and CMSIS register qualifiers on whole identifier token
+/// boundaries so identifiers like `struct_hdr_t`, `const_cfg_t`, or `GPIO__Input` are never corrupted.
+pub(crate) fn strip_c_type_qualifiers(raw: &str) -> String {
+    let mut kept = Vec::new();
+    for tok in raw.split_whitespace() {
+        if matches!(
+            tok,
+            "const"
+                | "volatile"
+                | "restrict"
+                | "__restrict"
+                | "__restrict__"
+                | "struct"
+                | "union"
+                | "enum"
+                | "__IO"
+                | "__I"
+                | "__O"
+                | "__IM"
+                | "__OM"
+                | "__IOM"
+                | "__packed"
+                | "register"
+                | "static"
+                | "extern"
+        ) {
+            continue;
+        }
+        kept.push(tok);
+    }
+    kept.join(" ")
+}
+
 fn type_size_align(
     type_name: &str,
     is_pointer: bool,
@@ -82,14 +115,7 @@ fn type_size_align(
         return (ptr_sz, ptr_sz);
     }
 
-    let cleaned = type_name
-        .replace("const", "")
-        .replace("volatile", "")
-        .replace("struct", "")
-        .replace("__IO", "")
-        .replace("__I", "")
-        .replace("__O", "");
-    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = strip_c_type_qualifiers(type_name);
 
     if let Some(&(sz, al)) = known_structs.get(&norm) {
         return (sz, al);
@@ -275,6 +301,50 @@ fn lookup_pragma_pack(timeline: &[(usize, Option<usize>)], target_line: usize) -
     }
 }
 
+fn text_has_packed_token(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| matches!(tok, "packed" | "__packed" | "__packed__"))
+}
+
+/// Detect struct-level packing (`__attribute__((packed))`, `__packed`, `[[gnu::packed]]`)
+/// strictly on AST qualifier/attribute nodes OUTSIDE the struct body and comments so field
+/// names like `is_packed` or comments like `// not packed` never trigger false packing.
+fn node_has_packed_attribute(node: Node, body: Node, bytes: &[u8]) -> bool {
+    let body_range = body.byte_range();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.byte_range() == body_range || cur.kind() == "field_declaration_list" || cur.kind() == "comment" {
+            continue;
+        }
+        match cur.kind() {
+            "attribute_specifier"
+            | "attribute_declaration"
+            | "ms_declspec_modifier"
+            | "type_qualifier"
+            | "storage_class_specifier" => {
+                if text_has_packed_token(node_text(cur, bytes)) {
+                    return true;
+                }
+                continue;
+            }
+            "identifier" | "type_identifier" => {
+                // Handle compiler-extension macro tokens like `__packed struct Foo { ... }`
+                // that Tree-sitter C may place as a leading identifier/ERROR child.
+                if matches!(node_text(cur, bytes), "__packed" | "__packed__") {
+                    return true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let mut cursor = cur.walk();
+        for ch in cur.children(&mut cursor) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
 fn collect_structs(
     node: Node,
     code: &str,
@@ -295,8 +365,7 @@ fn collect_structs(
                                 .map(|n| node_text(n, bytes).trim().to_string())
                         })
                         .unwrap_or_else(|| "AnonymousStruct".to_string());
-                    let full_text = node_text(node, bytes);
-                    let packed = full_text.contains("__packed") || full_text.contains("packed");
+                    let packed = node_has_packed_attribute(node, body, bytes);
                     let pragma_pack = lookup_pragma_pack(pragma_timeline, node.start_position().row + 1);
                     let fields = parse_struct_body(body, bytes, defines);
                     if !fields.is_empty() {
@@ -314,8 +383,7 @@ fn collect_structs(
     } else if node.kind() == "struct_specifier" {
         if let Some(body) = node.child_by_field_name("body") {
             if let Some(name_node) = node.child_by_field_name("name") {
-                let full_text = node_text(node, bytes);
-                let packed = full_text.contains("__packed") || full_text.contains("packed");
+                let packed = node_has_packed_attribute(node, body, bytes);
                 let pragma_pack = lookup_pragma_pack(pragma_timeline, node.start_position().row + 1);
                 let fields = parse_struct_body(body, bytes, defines);
                 if !fields.is_empty() {
@@ -573,5 +641,44 @@ typedef struct {
         );
         assert_eq!(x64[0].total_size, 16);
         assert_eq!(x64[0].padding_bytes, 7);
+    }
+
+    #[test]
+    fn ignores_packed_in_comments_or_fields_and_preserves_qualifier_substrings() {
+        let code = r#"
+typedef struct {
+    uint8_t is_packed; // not packed
+    uint32_t value;
+} struct_hdr_t;
+
+typedef struct {
+    const struct_hdr_t hdr;
+    uint8_t tail;
+} Outer_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t flag;
+    uint32_t addr;
+} RealPacked_t;
+"#;
+        let defs = HashMap::new();
+        let layouts = compute_struct_layouts(code, &AbiSpec::default(), &defs);
+        let hdr = layouts.iter().find(|s| s.name == "struct_hdr_t").unwrap();
+        assert!(!hdr.packed_detected, "field/comment containing `packed` must NOT force packed layout");
+        assert_eq!(hdr.total_size, 8);
+        assert_eq!(hdr.padding_bytes, 3);
+
+        let outer = layouts.iter().find(|s| s.name == "Outer_t").unwrap();
+        assert_eq!(outer.fields[0].size, 8, "`struct_hdr_t` name must not be corrupted by `.replace(\"struct\", \"\")`");
+        assert_eq!(outer.total_size, 12);
+
+        let real_packed = layouts.iter().find(|s| s.name == "RealPacked_t").unwrap();
+        assert!(real_packed.packed_detected);
+        assert_eq!(real_packed.total_size, 5);
+        assert_eq!(real_packed.padding_bytes, 0);
+
+        assert_eq!(strip_c_type_qualifiers("const volatile __IO uint32_t"), "uint32_t");
+        assert_eq!(strip_c_type_qualifiers("const struct_hdr_t"), "struct_hdr_t");
+        assert_eq!(strip_c_type_qualifiers("__I GPIO__Input"), "GPIO__Input");
     }
 }

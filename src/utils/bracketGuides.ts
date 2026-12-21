@@ -65,16 +65,150 @@ const MATCH_OPEN: Record<string, string> = {
   "]": "[",
 };
 
+interface LexicalProfile {
+  cStyleComments: boolean;
+  hashComment: "none" | "always" | "asm";
+  semicolonComment: "none" | "always" | "lineStart";
+  atComment: boolean;
+  dashComment: boolean;
+  singleQuoteString: boolean;
+  rustLifetimes: boolean;
+  cppDigitSeparator: boolean;
+}
+
+const HASH_ONLY_LANGS = new Set([
+  "py",
+  "python",
+  "sh",
+  "bash",
+  "zsh",
+  "shell",
+  "yaml",
+  "yml",
+  "toml",
+  "make",
+  "makefile",
+  "mk",
+  "cmake",
+  "kconfig",
+  "dockerfile",
+  "perl",
+  "ruby",
+  "rb",
+  "r",
+]);
+
+const SINGLE_QUOTE_STRING_LANGS = new Set([
+  "py",
+  "python",
+  "js",
+  "javascript",
+  "jsx",
+  "ts",
+  "typescript",
+  "tsx",
+  "sh",
+  "bash",
+  "zsh",
+  "shell",
+  "yaml",
+  "yml",
+  "toml",
+  "sql",
+  "lua",
+  "html",
+  "xml",
+  "svg",
+  "css",
+  "scss",
+]);
+
+function resolveLexicalProfile(lang?: string): LexicalProfile {
+  const norm = (lang || "").trim().toLowerCase();
+  const asmMode = norm ? isAsmLang(norm) : false;
+  const ldMode = norm ? isLinkerLang(norm) : false;
+  const isRust = norm === "rs" || norm === "rust";
+  const isIni = norm === "ini" || norm === "cfg" || norm === "conf";
+  const isDashComment = norm === "sql" || norm === "lua" || norm === "vhdl" || norm === "ada";
+  const isHashOnly = HASH_ONLY_LANGS.has(norm);
+  const isCLike = !norm || /^(c|h|cpp|c\+\+|cc|cxx|hpp|hh|hxx)$/.test(norm);
+
+  return {
+    cStyleComments: !isHashOnly && !isIni && !isDashComment,
+    hashComment: asmMode ? "asm" : isHashOnly || ldMode || isIni ? "always" : "none",
+    semicolonComment: asmMode || isIni ? "always" : ldMode ? "lineStart" : "none",
+    atComment: asmMode,
+    dashComment: isDashComment,
+    singleQuoteString: SINGLE_QUOTE_STRING_LANGS.has(norm),
+    rustLifetimes: isRust,
+    cppDigitSeparator: isCLike,
+  };
+}
+
+function isWordOrHexChar(ch: string): boolean {
+  return ch.length === 1 && /[0-9A-Za-z_]/.test(ch);
+}
+
 /**
- * Scans code in a single O(N) pass, skipping comments and string/char literals,
+ * Checks whether a `'` at index `i` in Rust starts a valid character literal (`'a'`, `'\n'`,
+ * `'\x7f'`, `'\u{1F600}'`) rather than a lifetime (`'a`, `'static`, `'_`) or loop label.
+ */
+function isRustCharLiteralStart(code: string, i: number): boolean {
+  const next = code[i + 1];
+  if (!next || next === "\n" || next === "\r") return false;
+  if (next === "\\") {
+    let j = i + 2;
+    while (j < code.length && j < i + 12 && code[j] !== "\n" && code[j] !== "\r") {
+      if (code[j] === "'") return true;
+      j++;
+    }
+    return false;
+  }
+  return code[i + 2] === "'";
+}
+
+function isAsmHashComment(code: string, i: number, seenNonWsOnLine: boolean): boolean {
+  if (!seenNonWsOnLine) {
+    const rest = code.slice(i + 1, Math.min(code.length, i + 24)).trimStart();
+    return !/^(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b/.test(
+      rest
+    );
+  }
+  const next = i + 1 < code.length ? code[i + 1] : "";
+  return !next || next === " " || next === "\t" || next === "#" || next === "\r" || next === "\n";
+}
+
+function isSingleQuoteLiteralStart(
+  code: string,
+  i: number,
+  profile: LexicalProfile
+): boolean {
+  if (profile.singleQuoteString) return true;
+  if (profile.rustLifetimes) return isRustCharLiteralStart(code, i);
+  // C++14 digit separators (`1'000'000`, `0xFF'FF`) sit between two word/hex characters
+  if (
+    profile.cppDigitSeparator &&
+    i > 0 &&
+    i + 1 < code.length &&
+    isWordOrHexChar(code[i - 1]) &&
+    isWordOrHexChar(code[i + 1])
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Scans code in a single O(N) language-aware pass, skipping comments and string/char literals,
  * returning rainbow bracket colors and multi-line vertical scope guides.
  */
-export function scanBracketGuides(code: string): BracketGuideAnalysis {
+export function scanBracketGuides(code: string, lang?: string): BracketGuideAnalysis {
   const brackets: BracketToken[] = [];
   const byPos = new Map<number, BracketToken>();
   const scopes: ScopeGuide[] = [];
   if (!code) return { brackets, byPos, scopes };
 
+  const profile = resolveLexicalProfile(lang);
   const lines = code.split("\n");
   const lineIndents = lines.map(visualIndentOfLine);
 
@@ -94,6 +228,7 @@ export function scanBracketGuides(code: string): BracketGuideAnalysis {
   let inBlockComment = false;
   let inString: '"' | "'" | null = null;
   let escaped = false;
+  let seenNonWsOnLine = false;
 
   for (let i = 0; i < code.length; i++) {
     const ch = code[i];
@@ -102,6 +237,7 @@ export function scanBracketGuides(code: string): BracketGuideAnalysis {
     if (ch === "\n") {
       inLineComment = false;
       escaped = false;
+      seenNonWsOnLine = false;
       // Single-line string literal without trailing backslash resets at newline
       if (inString && (i === 0 || code[i - 1] !== "\\")) {
         inString = null;
@@ -139,25 +275,71 @@ export function scanBracketGuides(code: string): BracketGuideAnalysis {
       continue;
     }
 
-    if (ch === "/" && next === "/") {
+    if (profile.cStyleComments && ch === "/" && next === "/") {
       inLineComment = true;
       i++;
       col += 2;
       continue;
     }
 
-    if (ch === "/" && next === "*") {
+    if (profile.cStyleComments && ch === "/" && next === "*") {
       inBlockComment = true;
       i++;
       col += 2;
       continue;
     }
 
-    if (ch === '"' || ch === "'") {
-      inString = ch;
-      escaped = false;
+    if (profile.dashComment && ch === "-" && next === "-") {
+      inLineComment = true;
+      i++;
+      col += 2;
+      continue;
+    }
+
+    if (
+      ch === ";" &&
+      (profile.semicolonComment === "always" ||
+        (profile.semicolonComment === "lineStart" && !seenNonWsOnLine))
+    ) {
+      inLineComment = true;
       col++;
       continue;
+    }
+
+    if (profile.atComment && ch === "@") {
+      inLineComment = true;
+      col++;
+      continue;
+    }
+
+    if (
+      ch === "#" &&
+      (profile.hashComment === "always" ||
+        (profile.hashComment === "asm" && isAsmHashComment(code, i, seenNonWsOnLine)))
+    ) {
+      inLineComment = true;
+      col++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = '"';
+      escaped = false;
+      seenNonWsOnLine = true;
+      col++;
+      continue;
+    }
+
+    if (ch === "'" && isSingleQuoteLiteralStart(code, i, profile)) {
+      inString = "'";
+      escaped = false;
+      seenNonWsOnLine = true;
+      col++;
+      continue;
+    }
+
+    if (ch !== " " && ch !== "\t" && ch !== "\r") {
+      seenNonWsOnLine = true;
     }
 
     if (ch === "(" || ch === "{" || ch === "[") {
@@ -226,21 +408,16 @@ export function scanBracketGuides(code: string): BracketGuideAnalysis {
     col++;
   }
 
-  // Mark any unclosed openers on the stack as unmatched only if clearly mismatched?
-  // Note: truncated code snippets in docs frequently omit a closing brace; keep calm level color.
-
   return { brackets, byPos, scopes };
 }
 
 /**
- * Returns true if `absPos` inside `code` falls within a comment (`//`, `/* ... *\/`,
- * plus `;`, `@`, and non-preproc `#` in ASM / `;` in Linker Scripts)
- * or string/char literal (`"..."`, `'...'`). Used to prevent bogus Ctrl+Hover jump underlines.
+ * Returns true if `absPos` inside `code` falls within a language-appropriate comment
+ * or string/char literal. Used to prevent bogus Ctrl+Hover jump underlines.
  */
 export function isPosInCommentOrString(code: string, absPos: number, lang?: string): boolean {
   const limit = Math.min(absPos, code.length);
-  const asmMode = lang ? isAsmLang(lang) : false;
-  const ldMode = lang ? isLinkerLang(lang) : false;
+  const profile = resolveLexicalProfile(lang);
   let inLineComment = false;
   let inBlockComment = false;
   let inString: '"' | "'" | null = null;
@@ -282,43 +459,56 @@ export function isPosInCommentOrString(code: string, absPos: number, lang?: stri
       continue;
     }
 
-    if (ch === "/" && next === "/") {
+    if (profile.cStyleComments && ch === "/" && next === "/") {
       inLineComment = true;
       i++;
       continue;
     }
 
-    if (ch === "/" && next === "*") {
+    if (profile.cStyleComments && ch === "/" && next === "*") {
       inBlockComment = true;
       i++;
       continue;
     }
 
-    if ((asmMode || (ldMode && !seenNonWsOnLine)) && ch === ";") {
+    if (profile.dashComment && ch === "-" && next === "-") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+
+    if (
+      ch === ";" &&
+      (profile.semicolonComment === "always" ||
+        (profile.semicolonComment === "lineStart" && !seenNonWsOnLine))
+    ) {
       inLineComment = true;
       continue;
     }
 
-    if (asmMode && ch === "@") {
+    if (profile.atComment && ch === "@") {
       inLineComment = true;
       continue;
     }
 
-    if (asmMode && ch === "#") {
-      if (!seenNonWsOnLine) {
-        const rest = code.slice(i + 1, Math.min(code.length, i + 24)).trimStart();
-        if (!/^(?:include|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|line)\b/.test(rest)) {
-          inLineComment = true;
-          continue;
-        }
-      } else if (!next || next === " " || next === "\t" || next === "#" || next === "\r" || next === "\n") {
-        inLineComment = true;
-        continue;
-      }
+    if (
+      ch === "#" &&
+      (profile.hashComment === "always" ||
+        (profile.hashComment === "asm" && isAsmHashComment(code, i, seenNonWsOnLine)))
+    ) {
+      inLineComment = true;
+      continue;
     }
 
-    if (ch === '"' || ch === "'") {
-      inString = ch;
+    if (ch === '"') {
+      inString = '"';
+      escaped = false;
+      seenNonWsOnLine = true;
+      continue;
+    }
+
+    if (ch === "'" && isSingleQuoteLiteralStart(code, i, profile)) {
+      inString = "'";
       escaped = false;
       seenNonWsOnLine = true;
       continue;

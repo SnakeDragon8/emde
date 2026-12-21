@@ -1,7 +1,7 @@
 import type { PaletteCommand } from "@/layout/CommandPalette";
 import { bridge } from "@/services/bridge";
-import { syncAllDriftedCodeBlocks } from "@/codeblock/CodeBlockNodeView";
 import { modKey } from "@/utils/platform";
+import type { RecentFileItem } from "@/services/session";
 import type {
   EditorMode,
   OpenTab,
@@ -18,6 +18,7 @@ import { makeBenchmarkDoc } from "./appPrefs";
 
 export interface PaletteCommandDeps {
   recent: string[];
+  recentFiles?: RecentFileItem[];
   theme: ThemeMode;
   fontPreset: ReadingFontPreset;
   readingWidth: ReadingWidth;
@@ -26,7 +27,13 @@ export interface PaletteCommandDeps {
   sidebarOpen: boolean;
   rightSidebarOpen: boolean;
   autoSaveEnabled: boolean;
+  onNewUntitled: () => void;
+  onOpenFileDialog: () => void;
   onSave: () => void;
+  onSaveAs: () => void;
+  onRevealActiveInExplorer?: () => void;
+  onOpenDesktopIntegration: () => void;
+  onToggleFullscreen: () => void;
   onPrint: () => void;
   onOpenFind: () => void;
   onOpenReplace: () => void;
@@ -46,7 +53,9 @@ export interface PaletteCommandDeps {
   onZoomReset: () => void;
   onTriggerCustomCss: () => void;
   onOpenWorkspaceDialog: () => void;
+  onOpenRecentFile?: (absPath: string) => void;
   onClearAllF8: () => void;
+  onSyncAllDrifted: () => number;
   onSwitchWorkspace: (path: string) => void;
   onSetCompileInfo: (info: ProjectCompileInfo) => void;
   onSetWorkspace: (d: WorkspaceDiscovery) => void;
@@ -62,6 +71,24 @@ export interface PaletteCommandDeps {
 export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
   return [
     {
+      id: "cmd-new-untitled",
+      label: "新建空白文档",
+      category: "command",
+      group: "文档",
+      keywords: "new file untitled xinjian kongbai",
+      shortcut: modKey("N"),
+      run: d.onNewUntitled,
+    },
+    {
+      id: "cmd-open-file",
+      label: "打开单个文件…",
+      category: "command",
+      group: "文档",
+      keywords: "open file markdown dakai wenjian",
+      shortcut: modKey("O"),
+      run: d.onOpenFileDialog,
+    },
+    {
       id: "cmd-save",
       label: "保存文档",
       category: "command",
@@ -70,6 +97,27 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       shortcut: modKey("S"),
       run: d.onSave,
     },
+    {
+      id: "cmd-save-as",
+      label: "另存为…",
+      category: "command",
+      group: "文档",
+      keywords: "save as lingcunwei export",
+      shortcut: modKey("Shift+S"),
+      run: d.onSaveAs,
+    },
+    ...(d.onRevealActiveInExplorer
+      ? [
+          {
+            id: "cmd-reveal-explorer",
+            label: "在资源管理器中显示当前文件",
+            category: "command" as const,
+            group: "文档",
+            keywords: "reveal explorer folder show ziyuan guanliqi",
+            run: d.onRevealActiveInExplorer,
+          },
+        ]
+      : []),
     {
       id: "cmd-export-pdf",
       label: "打印 / 导出 PDF",
@@ -272,12 +320,30 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       run: d.onTriggerCustomCss,
     },
     {
+      id: "cmd-fullscreen",
+      label: "切换全屏模式",
+      category: "command",
+      group: "视图与外观",
+      keywords: "fullscreen quanping f11",
+      shortcut: "F11",
+      run: d.onToggleFullscreen,
+    },
+    {
       id: "cmd-open-workspace",
       label: "打开目录 / 切换工作区",
       category: "command",
       group: "工程",
       keywords: "open folder workspace dakai mulu gongzuoqu",
+      shortcut: modKey("Shift+O"),
       run: d.onOpenWorkspaceDialog,
+    },
+    {
+      id: "cmd-desktop-integration",
+      label: "Windows 系统集成（默认 .md 打开方式 / 右键菜单 / PATH）",
+      category: "command",
+      group: "工程",
+      keywords: "windows association default md context menu path guanlian dakai fangshi youjian",
+      run: d.onOpenDesktopIntegration,
     },
     {
       id: "cmd-sync-drifted",
@@ -286,7 +352,7 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       group: "工程",
       keywords: "drift sync tongbu piaoyi",
       run: () => {
-        const n = syncAllDriftedCodeBlocks();
+        const n = d.onSyncAllDrifted();
         if (n > 0) {
           d.pushToast(`已同步 ${n} 处漂移源码（Ctrl+Z 可撤回）`, { tone: "success" });
         } else {
@@ -335,29 +401,49 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
         });
       },
     },
-    {
-      id: "cmd-bench-5k",
-      label: "打开 5,000 行基准文档",
-      category: "command",
-      group: "工程",
-      keywords: "benchmark 5000 jizhun",
-      run: () => {
-        const content = makeBenchmarkDoc();
-        const relPath = "docs/benchmark_5000_lines.md";
-        void bridge.writeMarkdownFile(relPath, content).then(async () => {
-          const nodes = await bridge.listWorkspaceTree();
-          d.onSetTree(nodes);
-          d.onOpenBenchmarkTab({
-            id: relPath,
-            relPath,
-            name: "benchmark_5000_lines.md",
-            content,
-            savedContent: content,
-            dirty: false,
-          });
-        });
-      },
-    },
+    ...(import.meta.env.DEV
+      ? [
+          {
+            id: "cmd-bench-5k",
+            label: "打开 5,000 行基准文档",
+            category: "command" as const,
+            group: "工程",
+            keywords: "benchmark 5000 jizhun",
+            run: () => {
+              const content = makeBenchmarkDoc();
+              const relPath = "docs/benchmark_5000_lines.md";
+              void bridge
+                .writeMarkdownFile(relPath, content)
+                .then(async () => {
+                  const nodes = await bridge.listWorkspaceTree();
+                  d.onSetTree(nodes);
+                  d.onOpenBenchmarkTab({
+                    id: relPath,
+                    relPath,
+                    name: "benchmark_5000_lines.md",
+                    content,
+                    savedContent: content,
+                    dirty: false,
+                  });
+                })
+                .catch((err) => {
+                  d.pushToast(`生成基准文档失败：${String(err)}`, { tone: "warning" });
+                });
+            },
+          },
+        ]
+      : []),
+    ...(d.recentFiles ?? []).map(
+      (item): PaletteCommand => ({
+        id: "recent-file:" + item.absPath,
+        label: item.name,
+        detail: item.absPath,
+        category: "command",
+        group: "最近文件",
+        keywords: `recent file zuijin ${item.name}`,
+        run: () => d.onOpenRecentFile?.(item.absPath),
+      })
+    ),
     ...d.recent.map(
       (path): PaletteCommand => ({
         id: "recent:" + path,

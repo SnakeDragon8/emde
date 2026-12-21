@@ -18,14 +18,20 @@
   /* Backwards-compatible alias for sandbox iframes */
   --emde-font-sans: var(--emde-font-reading);
 
-  /* Editorial reading geometry (adjustable via Ctrl+=/Ctrl+-/Ctrl+0 and Ctrl+K) */
+  /* Editorial reading geometry & calibrated weight scale (zero faux-bold) */
   --emde-doc-font-size: 16px;
-  --emde-doc-line-height: 1.82;
-  --emde-doc-max-width: 780px;
+  --emde-doc-line-height: 1.78;
+  --emde-doc-max-width: 800px;
   --emde-code-font-size: 14.5px;
   --emde-code-line-height: 1.65;
   --emde-code-font-weight: 400;
   --emde-code-kw-weight: 500;
+  --emde-weight-body: 400;
+  --emde-weight-strong: 600;
+  --emde-weight-heading: 600;
+  --emde-weight-h1: 650;
+  --emde-weight-inline-code: 400;
+  --emde-weight-inline-code-strong: 600;
 
   /* Layout & unified motion tokens */
   --emde-topbar-h: 42px;
@@ -46,6 +52,17 @@
   --emde-ui-font-sm: 12px;
   --emde-ui-mono-base: 13px;
   --emde-ui-mono-sm: 11.5px;
+
+  /* Unified global stacking scale (every fixed/floating layer MUST reference these tokens) */
+  --emde-z-topbar: 20;
+  --emde-z-floating: 35;
+  --emde-z-palette: 50;
+  --emde-z-modal: 65;
+  --emde-z-context-menu: 75;
+  --emde-z-lightbox: 80;
+  --emde-z-toast: 85;
+  --emde-z-drop-overlay: 90;
+  --emde-z-caret: 95;
 }
 
 :root[data-font-preset="sans"] {

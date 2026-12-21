@@ -1,3 +1,7 @@
+export const FONT_SIZE_MIN = 12;
+export const FONT_SIZE_MAX = 24;
+export const FONT_SIZE_DEFAULT = 16;
+
 export function nowClock(): string {
   return new Date().toTimeString().slice(0, 8);
 }
@@ -14,8 +18,10 @@ export function readPref<T extends string>(key: string, fallback: T, allowed: re
 
 export function readNumPref(key: string, fallback: number, min: number, max: number): number {
   try {
-    const n = Number(localStorage.getItem(key));
-    if (!Number.isNaN(n) && n >= min && n <= max) return n;
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw.trim() === "") return fallback;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= min && n <= max) return n;
   } catch {
     // ignore
   }

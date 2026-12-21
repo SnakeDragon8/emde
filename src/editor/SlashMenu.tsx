@@ -1,10 +1,12 @@
 import React, { useEffect, useRef } from "react";
 import {
+  AlertTriangle,
   CheckSquare,
   Code2,
   GitBranch,
   Heading2,
   Heading3,
+  Info,
   LayoutTemplate,
   Minus,
   Quote,
@@ -84,6 +86,20 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
     keywords: ["quote", "blockquote", "yy"],
     hint: ">",
     icon: <Quote size={14} />,
+  },
+  {
+    id: "callout-note",
+    label: "说明提示框",
+    keywords: ["note", "callout", "alert", "info", "tishi", "shuoming"],
+    hint: "> [!NOTE]",
+    icon: <Info size={14} />,
+  },
+  {
+    id: "callout-warning",
+    label: "注意警告框",
+    keywords: ["warning", "warn", "caution", "callout", "zhuyi", "jinggao"],
+    hint: "> [!WARNING]",
+    icon: <AlertTriangle size={14} />,
   },
   {
     id: "hr",

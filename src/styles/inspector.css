@@ -369,7 +369,7 @@ html.emde-ctrl-pressed .emde-ctx-sym-link:hover {
   gap: 2px;
   border-radius: 6px;
   background: var(--emde-bg-subtle);
-  border: 1px solid var(--emde-border-subtle);
+  border: 1px solid var(--emde-border);
 }
 
 .emde-ctx-mode-btn {

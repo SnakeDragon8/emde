@@ -188,13 +188,21 @@ pub fn resolve_anchor_source_path(
     current_doc_path: Option<&str>,
     src: &str,
 ) -> Option<PathBuf> {
+    let mut allowed_roots = Vec::new();
+    if let Ok(ws_canon) = fs::canonicalize(workspace_root) {
+        allowed_roots.push(ws_canon);
+    }
+
     let mut candidates = Vec::new();
     // 1. Direct relative to workspace_root
     candidates.push(workspace_root.join(src));
 
-    // 2. Relative to configured projectRoot
+    // 2. Relative to configured projectRoot (explicitly authorized in `.emde/workspace.json`)
     if let Some(ref proj) = config.project_root {
         let proj_dir = workspace_root.join(proj);
+        if let Ok(proj_canon) = fs::canonicalize(&proj_dir) {
+            allowed_roots.push(proj_canon);
+        }
         candidates.push(proj_dir.join(src));
         // If src already starts with projectRoot folder name (e.g. "firmware/Core/Src/uart.c"), also try stripped
         if let Some(proj_name) = proj_dir.file_name().and_then(|n| n.to_str()) {
@@ -214,7 +222,22 @@ pub fn resolve_anchor_source_path(
         }
     }
 
-    candidates.into_iter().find(|p| p.is_file())
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    // Canonical containment boundary: reject any `../` or symlink escaping workspace/projectRoot.
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                return Some(canon);
+            }
+        }
+    }
+    None
 }
 
 /// Scan all `<!-- emde:src="..." -->` + immediately following fenced code blocks in a Markdown document,
@@ -448,5 +471,34 @@ uint32_t cr1 = 0x200C;
             .as_ref()
             .unwrap()
             .contains(&format!(r#"hash="{}""#, res[0].live_hash.as_ref().unwrap())));
+    }
+
+    #[test]
+    fn blocks_path_traversal_outside_workspace_and_project_root() {
+        let outer = tempdir().unwrap();
+        let ws = outer.path().join("docs-repo");
+        let ext_proj = outer.path().join("firmware-repo");
+        fs::create_dir_all(ws.join("docs")).unwrap();
+        fs::create_dir_all(&ext_proj).unwrap();
+        fs::write(outer.path().join("secret.txt"), "top-secret").unwrap();
+        fs::write(ext_proj.join("drv.c"), "int ok = 1;\n").unwrap();
+
+        let cfg = WorkspaceConfig {
+            project_root: Some("../firmware-repo".to_string()),
+            ..WorkspaceConfig::default()
+        };
+
+        assert!(
+            resolve_anchor_source_path(&ws, &cfg, Some("docs/a.md"), "../secret.txt").is_none(),
+            "parent traversal outside workspace/projectRoot must be rejected"
+        );
+        assert!(
+            resolve_anchor_source_path(&ws, &cfg, Some("docs/a.md"), "../../secret.txt").is_none(),
+            "doc-relative traversal outside workspace/projectRoot must be rejected"
+        );
+        assert!(
+            resolve_anchor_source_path(&ws, &cfg, Some("docs/a.md"), "drv.c").is_some(),
+            "configured external projectRoot must remain accessible"
+        );
     }
 }

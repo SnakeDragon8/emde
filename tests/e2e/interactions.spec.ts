@@ -51,7 +51,14 @@ test("Tauri window actions stay separate from tab gestures", async ({ page }) =>
         invoke: async (command: string) => {
           switch (command) {
             case "open_workspace": return { workspaceRoot: root, config: {}, hasConfig: false };
+            case "open_workspace_bundle":
+              return {
+                discovery: { workspaceRoot: root, config: {}, hasConfig: false },
+                tree: paths.map(name => ({ name, relPath: name, isDir: false, children: [] })),
+                files: Object.fromEntries(paths.map(name => [name, "# Demo"])),
+              };
             case "list_workspace_tree": return paths.map(name => ({ name, relPath: name, isDir: false, children: [] }));
+            case "analyze_code_syntax": return { spans: [], folds: [] };
             case "read_markdown_file": return "# Demo";
             case "stat_workspace_file": return { exists: true, mtimeMs: 0 };
             case "get_code_engine_status": return { mode: "static-fallback" };
@@ -242,13 +249,11 @@ test("held Ctrl, pinned dashboard, fast bit flips and clean decimal copy", async
   await page.keyboard.up("Control");
 });
 
-test("#include header supports Ctrl+Hover peek, Ctrl+Click inspector jump and context menu without references", async ({ page }) => {
-  await page.addInitScript(() => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({
-      "firmware/Core/Src/uart.c": '#include "uart.h"\n\nvoid UART_Test(void) {\n#if 0\n  int dead_branch = 1;\n#endif\n}\n',
-    }));
-  });
+test("#include header supports Ctrl+Hover peek, Ctrl+Click inspector jump and context menu without references", async ({ page, workspace }) => {
+  await workspace.writeFile(
+    "firmware/Core/Src/uart.c",
+    '#include "uart.h"\n\nvoid UART_Test(void) {\n#if 0\n  int dead_branch = 1;\n#endif\n}\n'
+  );
   await page.goto("/");
   await page.locator(".emde-tree-file", { hasText: "code_semantics_demo.md" }).click();
   const mdInclude = page.locator(".cm-line span", { hasText: /"uart\.h"/ }).first();
@@ -317,25 +322,19 @@ test("#include header supports Ctrl+Hover peek, Ctrl+Click inspector jump and co
   await expect(page.getByTestId("references")).toHaveCount(0);
 });
 
-test("Markdown links stay editable on plain click and open workspace tabs or external URLs on Ctrl+Click and context menu", async ({ page }) => {
-  await page.addInitScript(() => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({
-      "README.md": [
-        "# 导航测试",
-        "",
-        "1. [查看语义示例](./docs/code_semantics_demo.md)",
-        "2. [查看驱动源码](./firmware/Core/Src/uart.c)",
-        "3. [缺失文档](./docs/missing_doc.md)",
-        "4. [外部文档](https://example.com/emde)",
-        "",
-      ].join("\n"),
-    }));
-    window.open = ((url?: string | URL) => {
-      document.body.dataset.openedUrl = String(url ?? "");
-      return null;
-    }) as typeof window.open;
-  });
+test("Markdown links stay editable on plain click and open workspace tabs or external URLs on Ctrl+Click and context menu", async ({ page, workspace }) => {
+  await workspace.writeFile(
+    "README.md",
+    [
+      "# 导航测试",
+      "",
+      "1. [查看语义示例](./docs/code_semantics_demo.md)",
+      "2. [查看驱动源码](./firmware/Core/Src/uart.c)",
+      "3. [缺失文档](./docs/missing_doc.md)",
+      "4. [外部文档](https://example.com/emde)",
+      "",
+    ].join("\n")
+  );
   await page.goto("/");
   await page.locator(".emde-tree-file", { hasText: "README.md" }).click();
   await expect(page.locator(".emde-tab.active")).toContainText("README.md");
@@ -369,7 +368,7 @@ test("Markdown links stay editable on plain click and open workspace tabs or ext
   await expect(page.locator("body")).toHaveAttribute("data-opened-url", "https://example.com/emde");
 });
 
-test("Dark theme fixes sandbox button text inheritance and adapts light HTML & SVG diagrams with live toggles", async ({ page }) => {
+test("Dark theme fixes sandbox button text inheritance and adapts light HTML & SVG diagrams with live toggles", async ({ page, workspace }) => {
   const pngData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   await page.route("**/topology.svg", (route) =>
     route.fulfill({
@@ -379,28 +378,29 @@ test("Dark theme fixes sandbox button text inheritance and adapts light HTML & S
     })
   );
 
-  await page.addInitScript(({ pngData }) => {
+  await workspace.writeFile(
+    "README.md",
+    [
+      "# 暗黑适配测试",
+      "",
+      "```html live",
+      "<!DOCTYPE html><html><head><style>body{background:transparent;color:var(--emde-fg,#1e293b);padding:8px}.seg{background:rgba(37,99,235,0.12);border:1px solid #2563eb;padding:6px 10px}</style></head><body><button class=\"seg\">CCMRAM 热点</button></body></html>",
+      "```",
+      "",
+      "```html live",
+      "<!DOCTYPE html><html><head><style>body{background:#ffffff;color:#0f172a;padding:8px}</style></head><body><div>Light-only HTML Card</div></body></html>",
+      "```",
+      "",
+      "![硬件拓扑图](./assets/topology.svg)",
+      "",
+      `![实拍截图](${pngData})`,
+      "",
+    ].join("\n")
+  );
+  await page.addInitScript(() => {
     if (window !== top) return;
     localStorage.setItem("emde:theme", "dark");
-    localStorage.setItem("emde:demo-edits", JSON.stringify({
-      "README.md": [
-        "# 暗黑适配测试",
-        "",
-        "```html live",
-        "<!DOCTYPE html><html><head><style>body{background:transparent;color:var(--emde-fg,#1e293b);padding:8px}.seg{background:rgba(37,99,235,0.12);border:1px solid #2563eb;padding:6px 10px}</style></head><body><button class=\"seg\">CCMRAM 热点</button></body></html>",
-        "```",
-        "",
-        "```html live",
-        "<!DOCTYPE html><html><head><style>body{background:#ffffff;color:#0f172a;padding:8px}</style></head><body><div>Light-only HTML Card</div></body></html>",
-        "```",
-        "",
-        "![硬件拓扑图](./assets/topology.svg)",
-        "",
-        `![实拍截图](${pngData})`,
-        "",
-      ].join("\n"),
-    }));
-  }, { pngData });
+  });
 
   await page.goto("/");
   await page.locator(".emde-tree-file", { hasText: "README.md" }).click();

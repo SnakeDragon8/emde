@@ -9,7 +9,7 @@ import {
 } from "prosemirror-inputrules";
 import type { Node as PMNode } from "prosemirror-model";
 import type { OutlineItem } from "@/types/emde";
-import { emdeSchema } from "./schema";
+import { emdeSchema, normalizeCalloutKind } from "./schema";
 import { isImeComposing } from "./imeGuard";
 
 export interface SearchState {
@@ -173,13 +173,38 @@ export function buildImeSafeInputRules(): Plugin {
     return state.tr.replaceWith(start, end, emdeSchema.nodes.math_inline.create({ latex }));
   });
 
+  const calloutRule = new InputRule(
+    /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s$/i,
+    (state, match, start, end) => {
+      const kind = normalizeCalloutKind(match[1]);
+      if (!kind) return null;
+      const $start = state.doc.resolve(start);
+      for (let d = $start.depth; d > 0; d--) {
+        const ancestor = $start.node(d);
+        if (ancestor.type === emdeSchema.nodes.blockquote) {
+          const bqPos = $start.before(d);
+          const tr = state.tr.delete(start, end);
+          tr.setNodeMarkup(bqPos, undefined, { ...ancestor.attrs, callout: kind });
+          return tr;
+        }
+      }
+      return null;
+    }
+  );
+
   const boldRule = markRule(/\*\*([^*]+)\*\*$/, emdeSchema.marks.strong);
+  const italicRule = markRule(/(?<!\*)\*(?!\*)([^*\s][^*]*?)(?<!\*)\*$/, emdeSchema.marks.em);
   const strikeRule = markRule(/~~([^~]+)~~$/, emdeSchema.marks.strike);
+  const highlightRule = markRule(
+    /(?<!=)==(?![=\s])([^=\n]+?)(?<![=\s])==(?!=)$/,
+    emdeSchema.marks.highlight
+  );
   const inlineCodeRule = markRule(/`([^`]+)`$/, emdeSchema.marks.code);
 
   const rawPlugin = inputRules({
     rules: [
       headingRule,
+      calloutRule,
       blockquoteRule,
       taskItemRule,
       bulletRule,
@@ -188,7 +213,9 @@ export function buildImeSafeInputRules(): Plugin {
       hrRule,
       inlineMathRule,
       boldRule,
+      italicRule,
       strikeRule,
+      highlightRule,
       inlineCodeRule,
     ],
   });
@@ -227,18 +254,8 @@ export function findInitialSafeSelection(doc: PMNode): Selection {
   return Selection.atStart(doc);
 }
 
-export function parseSourceAnchorMeta(raw: string): {
-  src: string;
-  symbol?: string;
-  region?: string;
-  lines?: string;
-  locatorLabel: string;
-} | null {
-  const src = raw.match(/emde:src="([^"]+)"/)?.[1];
-  if (!src) return null;
-  const symbol = raw.match(/symbol="([^"]+)"/)?.[1];
-  const region = raw.match(/region="([^"]+)"/)?.[1];
-  const lines = raw.match(/lines="([^"]+)"/)?.[1];
-  const locatorLabel = symbol ? symbol : region ? `#${region}` : lines ? `L${lines}` : "";
-  return { src, symbol, region, lines, locatorLabel };
-}
+export {
+  isSourceAnchorComment,
+  parseSourceAnchorMeta,
+  type SourceAnchorMeta,
+} from "@/utils/anchorComment";

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, X } from "lucide-react";
+import { FolderOpen, RefreshCw, X } from "lucide-react";
 import type { AnchorCheckResult, EngineLogEntry } from "@/types/emde";
 import { inputCaretController, type CaretSnapshot } from "@/utils/inputCaretController";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
@@ -9,7 +9,6 @@ interface StatusBarProps {
   content: string;
   dirty: boolean;
   hasWorkspaceConfig: boolean;
-  isTauri: boolean;
   fontSize: number;
   engineLabel?: string;
   engineTitle?: string;
@@ -18,6 +17,7 @@ interface StatusBarProps {
   onSyncDriftAnchor?: (src: string, locatorLabel: string) => void;
   onSyncAllDrifted?: () => void;
   onResetFontSize: () => void;
+  onMountFolderAsWorkspace?: () => void;
   logs: EngineLogEntry[];
 }
 
@@ -27,7 +27,6 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
     content,
     dirty,
     hasWorkspaceConfig,
-    isTauri,
     fontSize,
     engineLabel,
     engineTitle,
@@ -36,6 +35,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
     onSyncDriftAnchor,
     onSyncAllDrifted,
     onResetFontSize,
+    onMountFolderAsWorkspace,
     logs,
   }) => {
     const [logDrawerOpen, setLogDrawerOpen] = useState(false);
@@ -249,6 +249,18 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
             <span className="emde-status-metrics">
               {lines} 行 · {chars.toLocaleString()} 字
             </span>
+            {onMountFolderAsWorkspace && (
+              <button
+                type="button"
+                className="emde-status-mount-btn"
+                data-testid="status-mount-workspace-btn"
+                title="将当前文件所在目录挂载为工作区，启用全工程符号跳转与头文件索引"
+                onClick={onMountFolderAsWorkspace}
+              >
+                <FolderOpen size={11.5} />
+                <span>挂载为工作区</span>
+              </button>
+            )}
             <button
               type="button"
               className="emde-status-engine-btn"
@@ -259,7 +271,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
                 setLogDrawerOpen((v) => !v);
               }}
             >
-              <span className={`emde-status-dot ${isTauri ? "ok" : "web"}`} />
+              <span className="emde-status-dot ok" />
               <span>{engineLabel || (hasWorkspaceConfig ? "工作区" : "单文件")}</span>
             </button>
           </div>

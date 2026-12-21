@@ -61,7 +61,7 @@ textarea,
   background: var(--emde-caret-color);
   box-shadow: 0 0 8px rgba(var(--emde-caret-rgb), 0.36);
   pointer-events: none;
-  z-index: 95;
+  z-index: var(--emde-z-caret);
   opacity: 0;
   visibility: hidden;
   will-change: transform, width, height, opacity;
@@ -153,28 +153,125 @@ kbd {
 /* ==================== Minimal Welcome ==================== */
 .emde-welcome {
   margin: auto;
+  padding: 28px 24px;
+  width: min(720px, 100%);
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 20px;
+  gap: 22px;
+}
+
+.emde-welcome-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.emde-welcome-logo {
+  width: 58px;
+  height: 58px;
+  user-select: none;
+  -webkit-user-drag: none;
+  filter: drop-shadow(0 6px 14px rgba(14, 165, 233, 0.22));
 }
 
 .emde-welcome-mark {
   font-family: var(--emde-font-mono);
-  font-size: 24px;
-  font-weight: 500;
-  letter-spacing: 0.14em;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  color: var(--emde-fg);
+}
+
+.emde-welcome-sub {
+  font-size: 12.5px;
   color: var(--emde-fg-muted);
 }
 
 .emde-welcome-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
 }
 
+.emde-welcome-recents {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+  margin-top: 4px;
+  text-align: left;
+}
+
+.emde-welcome-recent-col {
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border);
+  border-radius: 10px;
+  padding: 10px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.emde-welcome-recent-head {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--emde-fg-muted);
+  padding: 2px 6px 5px;
+}
+
+.emde-welcome-recent-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 6px 7px;
+  border-radius: 6px;
+  display: grid;
+  grid-template-columns: 14px minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--emde-fg);
+  transition: background 0.12s;
+}
+
+.emde-welcome-recent-item:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-welcome-recent-icon {
+  color: var(--emde-accent);
+  opacity: 0.85;
+}
+
+.emde-welcome-recent-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+
+.emde-welcome-recent-path {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+}
+
 .emde-primary-btn,
-.emde-secondary-btn {
+.emde-secondary-btn,
+.emde-danger-btn {
   padding: 7px 14px;
   border-radius: 7px;
   font-size: 12.5px;
@@ -183,22 +280,370 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  transition: opacity 0.12s, background 0.12s, border-color 0.12s;
 }
 
 .emde-primary-btn {
   border: none;
   background: var(--emde-accent);
-  color: #ffffff;
+  color: var(--emde-on-accent);
+}
+
+.emde-primary-btn:hover {
+  opacity: 0.92;
+}
+
+.emde-primary-btn kbd {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  opacity: 0.82;
 }
 
 .emde-secondary-btn {
   border: 1px solid var(--emde-border-strong);
   background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+}
+
+.emde-secondary-btn:hover {
+  background: var(--emde-bg-hover);
 }
 
 .emde-secondary-btn kbd {
   font-family: var(--emde-font-mono);
   font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-danger-btn {
+  border: 1px solid color-mix(in srgb, #ef4444 45%, var(--emde-border-strong));
+  background: color-mix(in srgb, #ef4444 10%, var(--emde-bg-elevated));
+  color: #ef4444;
+}
+
+.emde-danger-btn:hover {
+  background: color-mix(in srgb, #ef4444 18%, var(--emde-bg-elevated));
+}
+
+/* ==================== Desktop Integration & Confirm Modals ==================== */
+.emde-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--emde-z-modal);
+  background: rgba(8, 12, 20, 0.48);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.emde-desktop-modal {
+  width: min(560px, 100%);
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border-strong);
+  border-radius: 12px;
+  box-shadow: var(--emde-shadow-popover);
+  overflow: hidden;
+  animation: emdeViewEnter var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-desktop-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--emde-border);
+}
+
+.emde-desktop-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.emde-desktop-modal-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+
+.emde-desktop-modal-title h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--emde-fg);
+}
+
+.emde-desktop-modal-title p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-desktop-modal-body {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.emde-desktop-loading {
+  padding: 20px 6px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-desktop-default-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-chrome);
+}
+
+.emde-desktop-default-banner.is-active {
+  border-color: color-mix(in srgb, #10b981 45%, var(--emde-border));
+  background: color-mix(in srgb, #10b981 8%, var(--emde-bg-elevated));
+}
+
+.emde-desktop-banner-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.emde-desktop-ok-icon {
+  color: #10b981;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.emde-desktop-warn-icon {
+  color: var(--emde-accent);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.emde-desktop-banner-title {
+  font-size: 13px;
+  color: var(--emde-fg);
+}
+
+.emde-desktop-banner-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  line-height: 1.45;
+}
+
+.emde-desktop-action-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.emde-desktop-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.emde-desktop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg);
+}
+
+.emde-desktop-row-info {
+  min-width: 0;
+}
+
+.emde-desktop-row-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--emde-fg);
+}
+
+.emde-desktop-row-desc {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--emde-fg-muted);
+}
+
+.emde-desktop-row-title code,
+.emde-desktop-row-desc code {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-switch-btn {
+  flex-shrink: 0;
+  min-width: 68px;
+  padding: 6px 11px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.emde-switch-btn:hover:not(:disabled) {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-switch-btn.is-on {
+  border-color: var(--emde-accent);
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+}
+
+.emde-switch-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.emde-desktop-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  padding-top: 2px;
+}
+
+.emde-desktop-foot code {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.emde-confirm-modal {
+  width: min(420px, 100%);
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border-strong);
+  border-radius: 12px;
+  padding: 16px;
+  box-shadow: var(--emde-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: emdeViewEnter var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.emde-confirm-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.emde-confirm-title h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--emde-fg);
+}
+
+.emde-confirm-icon {
+  color: #f59e0b;
+}
+
+.emde-confirm-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--emde-fg-secondary);
+  line-height: 1.5;
+}
+
+.emde-confirm-list {
+  margin: 0;
+  padding: 8px 12px 8px 26px;
+  border-radius: 7px;
+  background: var(--emde-bg);
+  border: 1px solid var(--emde-border);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg);
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.emde-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* ==================== Native File Drag & Drop Overlay ==================== */
+.emde-drop-overlay {
+  position: fixed;
+  inset: 10px;
+  z-index: var(--emde-z-drop-overlay);
+  border-radius: 12px;
+  border: 2px dashed var(--emde-accent);
+  background: color-mix(in srgb, var(--emde-bg-elevated) 84%, transparent);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.emde-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 32px;
+  border-radius: 12px;
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border-strong);
+  box-shadow: var(--emde-shadow-popover);
+}
+
+.emde-drop-logo {
+  width: 44px;
+  height: 44px;
+}
+
+.emde-drop-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--emde-fg);
+}
+
+.emde-drop-sub {
+  font-size: 12px;
   color: var(--emde-fg-muted);
 }
 

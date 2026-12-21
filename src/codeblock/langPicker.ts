@@ -35,7 +35,8 @@ export interface OpenLangPickerOptions {
 }
 
 export function openCodeBlockLangPicker(opts: OpenLangPickerOptions): () => void {
-  const releaseOverlay = registerBlockingOverlay("lang-picker");
+  let closed = false;
+  let releaseOverlay: () => void = () => {};
   const rect = opts.anchorEl.getBoundingClientRect();
 
   const picker = document.createElement("div");
@@ -56,7 +57,6 @@ export function openCodeBlockLangPicker(opts: OpenLangPickerOptions): () => void
   list.className = "emde-lang-picker-list";
   picker.appendChild(list);
 
-  let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -65,6 +65,7 @@ export function openCodeBlockLangPicker(opts: OpenLangPickerOptions): () => void
     document.removeEventListener("mousedown", onOutsideDown, true);
     picker.remove();
   };
+  releaseOverlay = registerBlockingOverlay("lang-picker", { onEscape: close });
 
   const applyLang = (nextInfoRaw: string) => {
     close();
@@ -84,7 +85,12 @@ export function openCodeBlockLangPicker(opts: OpenLangPickerOptions): () => void
       const opt = document.createElement("button");
       opt.type = "button";
       opt.className = `emde-lang-option ${preset.info === opts.currentInfo ? "active" : ""}`;
-      opt.innerHTML = `<span>${preset.info}</span><span class="emde-lang-option-tag">${preset.tag}</span>`;
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = preset.info;
+      const tagSpan = document.createElement("span");
+      tagSpan.className = "emde-lang-option-tag";
+      tagSpan.textContent = preset.tag;
+      opt.append(nameSpan, tagSpan);
       opt.addEventListener("mousedown", (e) => {
         e.preventDefault();
         e.stopPropagation();

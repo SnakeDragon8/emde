@@ -13,13 +13,8 @@ async function open(page: Page, name = "uart.c") {
   await expect(page.locator(".ProseMirror")).toHaveCount(0);
 }
 
-test("file tabs retain CRLF, raw pointers, history, print lines and Markdown mode", async ({ page }) => {
-  await page.addInitScript(({ file, source }) => {
-    if (window !== top) return;
-    if (!localStorage.getItem("emde:demo-edits")) {
-      localStorage.setItem("emde:demo-edits", JSON.stringify({ [file]: source }));
-    }
-  }, { file, source });
+test("file tabs retain CRLF, raw pointers, history, print lines and Markdown mode", async ({ page, workspace }) => {
+  await workspace.writeFile(file, source);
   await page.goto("/");
   await expect(page.locator(".ProseMirror")).toBeVisible();
   await open(page);
@@ -42,7 +37,7 @@ test("file tabs retain CRLF, raw pointers, history, print lines and Markdown mod
   await page.keyboard.press("Control+y");
   await expect(editor).toContainText("int *disabled;");
   await page.keyboard.press("Control+s");
-  await expect.poll(() => page.evaluate(path => JSON.parse(localStorage.getItem("emde:demo-edits")!)[path], file))
+  await expect.poll(() => workspace.readFile(file))
     .toBe(source.replace("off", "disabled"));
   await page.reload();
   await expect(editor).toContainText("int *disabled;");
@@ -136,14 +131,11 @@ test("source dashboard, pin and preview remain isolated between files and modes"
   await expect(card.locator(".emde-nh-val.kind-dec")).toHaveText("8205");
 });
 
-test("external writes, review and dirty close target the correct tab", async ({ page }) => {
+test("external writes, review and dirty close target the correct tab", async ({ page, workspace }) => {
   await page.goto("/");
   await expect(page.locator(".ProseMirror")).toBeVisible();
   await open(page);
-  const external = (text: string) => page.evaluate(({ file, text }) => {
-    (window as unknown as { __EMDE_MOCK__: { simulateExternalWrite(path: string, body: string): void } })
-      .__EMDE_MOCK__.simulateExternalWrite(file, text);
-  }, { file, text });
+  const external = (text: string) => workspace.externalWrite(file, text);
   const editor = page.getByTestId("source-editor");
   await external("int fresh;\r\n");
   await expect(editor).toContainText("int fresh;");
@@ -164,21 +156,19 @@ test("external writes, review and dirty close target the correct tab", async ({ 
   await expect(page.locator(".ProseMirror")).toBeVisible();
   await page.getByTestId("toast-host").getByText("恢复", { exact: true }).click();
   await expect(editor).toContainText("int local;");
-  await expect.poll(() => page.evaluate(path => JSON.parse(localStorage.getItem("emde:demo-edits") || "{}")[path], file))
+  await expect.poll(() => workspace.readFile(file))
     .toBe("int fresh;\r\nint local;");
 });
 
-test("restores the active non-Markdown file and scrolling, with no rendered outline", async ({ page }) => {
-  await page.addInitScript(() => {
-    if (window !== top || localStorage.getItem("emde:sessions:v1")) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({
-      "src/main.rs": Array.from({ length: 500 }, (_, i) => "fn f" + i + "() {}").join("\n"),
-    }));
-    localStorage.setItem("emde:sessions:v1", JSON.stringify([{
-      root: "/demo-workspace", active: "src/main.rs",
-      tabs: [{ path: "README.md", ratio: 0 }, { path: "src/main.rs", ratio: 0.5 }],
-    }]));
-  });
+test("restores the active non-Markdown file and scrolling, with no rendered outline", async ({ page, workspace }) => {
+  await workspace.writeFile(
+    "src/main.rs",
+    Array.from({ length: 500 }, (_, i) => "fn f" + i + "() {}").join("\n")
+  );
+  await workspace.setSession(
+    [{ path: "README.md", ratio: 0 }, { path: "src/main.rs", ratio: 0.5 }],
+    "src/main.rs"
+  );
   await page.goto("/");
   const view = page.getByTestId("source-editor");
   const scroller = view.locator(".cm-scroller");
@@ -197,12 +187,8 @@ test("restores the active non-Markdown file and scrolling, with no rendered outl
   await expect(view.locator(".cm-lineWrapping")).toBeVisible();
 });
 
-test("the file tree routes configuration files through the shared theme and fold gutter", async ({ page }) => {
-  await page.addInitScript(() => {
-    if (window === top) localStorage.setItem("emde:demo-edits", JSON.stringify({
-      "board.yaml": "board:\n  name: \"Demo\"\n  clock: 8000\n",
-    }));
-  });
+test("the file tree routes configuration files through the shared theme and fold gutter", async ({ page, workspace }) => {
+  await workspace.writeFile("board.yaml", "board:\n  name: \"Demo\"\n  clock: 8000\n");
   await page.goto("/");
   await page.locator(".emde-tree-file", { hasText: "board.yaml" }).click();
   const editor = page.getByTestId("source-editor");
@@ -217,7 +203,7 @@ test("the file tree routes configuration files through the shared theme and fold
   await expect(page.locator(".ProseMirror")).toHaveCount(0);
 });
 
-test("opens, edits and saves raw project files without Markdown conversion", async ({ page }) => {
+test("opens, edits and saves raw project files without Markdown conversion", async ({ page, workspace }) => {
   const example = "examples/stm32-foc-motor-controller/firmware/Core/Src/can_proto.c";
   const paths = [example, "pins.h", "driver.cpp", "pins.hpp", "main.rs", "run.py", "start.sh",
     "config.json", "pins.yaml", "app.toml", "arm.cmake", "CMakeLists.txt", "boot.s", "startup.S",
@@ -227,13 +213,10 @@ test("opens, edits and saves raw project files without Markdown conversion", asy
     const text = ["/* *ptr* */", "\t# data 中文", "tail  "].join(eol) + (i % 3 ? eol : "");
     return [path, path === example ? readFileSync(path, "utf8") : text];
   }));
-  await page.addInitScript(({ paths, files }) => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify(files));
-    localStorage.setItem("emde:sessions:v1", JSON.stringify([{
-      root: "/demo-workspace", active: paths[0], tabs: paths.map(path => ({ path, ratio: 0 })),
-    }]));
-  }, { paths, files });
+  for (const [p, body] of Object.entries(files)) {
+    await workspace.writeFile(p, body);
+  }
+  await workspace.setSession(paths.map(path => ({ path, ratio: 0 })), paths[0]);
   await page.goto("/");
   const editor = page.getByTestId("source-editor");
   await expect(editor).toContainText("/* CRC-8/MAXIM-DOW 多项式 */");
@@ -246,13 +229,12 @@ test("opens, edits and saves raw project files without Markdown conversion", asy
     await page.keyboard.press("Control+/");
     await page.keyboard.insertText(" ");
     await page.keyboard.press("Control+s");
-    await expect.poll(() => page.evaluate(key =>
-      JSON.parse(localStorage.getItem("emde:demo-edits")!)[key], path), { message: path })
+    await expect.poll(() => workspace.readFile(path), { message: path })
       .toBe(" " + files[path]);
   }
 });
 
-test("supports unified ASM <-> Linker Script <-> C symbol peek, jump, and references", async ({ page }) => {
+test("supports unified ASM <-> Linker Script <-> C symbol peek, jump, and references", async ({ page, workspace }) => {
   const asmCode = [
     ".type Reset_Handler, %function",
     "Reset_Handler:",
@@ -268,21 +250,15 @@ test("supports unified ASM <-> Linker Script <-> C symbol peek, jump, and refere
     "}",
   ].join("\n");
 
-  await page.addInitScript(({ asmCode, ldCode }) => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({
-      "firmware/Core/Startup/startup.S": asmCode,
-      "firmware/STM32F407VG_FLASH.ld": ldCode,
-    }));
-    localStorage.setItem("emde:sessions:v1", JSON.stringify([{
-      root: "/demo-workspace",
-      active: "firmware/Core/Startup/startup.S",
-      tabs: [
-        { path: "firmware/Core/Startup/startup.S", ratio: 0 },
-        { path: "firmware/STM32F407VG_FLASH.ld", ratio: 0 },
-      ],
-    }]));
-  }, { asmCode, ldCode });
+  await workspace.writeFile("firmware/Core/Startup/startup.S", asmCode);
+  await workspace.writeFile("firmware/STM32F407VG_FLASH.ld", ldCode);
+  await workspace.setSession(
+    [
+      { path: "firmware/Core/Startup/startup.S", ratio: 0 },
+      { path: "firmware/STM32F407VG_FLASH.ld", ratio: 0 },
+    ],
+    "firmware/Core/Startup/startup.S"
+  );
 
   await page.goto("/");
   const editor = page.getByTestId("source-editor");
@@ -322,7 +298,7 @@ test("supports unified ASM <-> Linker Script <-> C symbol peek, jump, and refere
   await expect(refs).toContainText("firmware/STM32F407VG_FLASH.ld");
 });
 
-test("verifies hover underlines, .L* labels, inline ASM colors, and wrapped reference scrolling", async ({ page }) => {
+test("verifies hover underlines, .L* labels, inline ASM colors, and wrapped reference scrolling", async ({ page, workspace }) => {
   const longProse = Array.from(
     { length: 28 },
     (_, i) => `- 第 ${i + 1} 段较长的中文说明文档，用于在较窄的右侧工程分屏中触发多行自动折行布局，确保目标引用行不会停在视口外面。`
@@ -349,15 +325,8 @@ test("verifies hover underlines, .L* labels, inline ASM colors, and wrapped refe
     "```",
   ].join("\n");
 
-  await page.addInitScript(({ mdDoc }) => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({ "docs/asm_regress.md": mdDoc }));
-    localStorage.setItem("emde:sessions:v1", JSON.stringify([{
-      root: "/demo-workspace",
-      active: "docs/asm_regress.md",
-      tabs: [{ path: "docs/asm_regress.md", ratio: 0 }],
-    }]));
-  }, { mdDoc });
+  await workspace.writeFile("docs/asm_regress.md", mdDoc);
+  await workspace.setSession([{ path: "docs/asm_regress.md", ratio: 0 }], "docs/asm_regress.md");
 
   await page.goto("/");
   await expect(page.locator(".ProseMirror")).toBeVisible();
@@ -426,7 +395,7 @@ test("verifies hover underlines, .L* labels, inline ASM colors, and wrapped refe
   }, { timeout: 3000 }).toBe(true);
 });
 
-test("unifies AST inline-asm jump and Markdown fence highlighting/navigation across Source Mode and Sidebar", async ({ page }) => {
+test("unifies AST inline-asm jump and Markdown fence highlighting/navigation across Source Mode and Sidebar", async ({ page, workspace }) => {
   const mdDoc = [
     "# 统一表面与内联汇编符号验证",
     "",
@@ -440,15 +409,8 @@ test("unifies AST inline-asm jump and Markdown fence highlighting/navigation acr
     "```",
   ].join("\n");
 
-  await page.addInitScript(({ mdDoc }) => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({ "docs/unified_surface.md": mdDoc }));
-    localStorage.setItem("emde:sessions:v1", JSON.stringify([{
-      root: "/demo-workspace",
-      active: "docs/unified_surface.md",
-      tabs: [{ path: "docs/unified_surface.md", ratio: 0 }],
-    }]));
-  }, { mdDoc });
+  await workspace.writeFile("docs/unified_surface.md", mdDoc);
+  await workspace.setSession([{ path: "docs/unified_surface.md", ratio: 0 }], "docs/unified_surface.md");
 
   await page.goto("/");
   await expect(page.locator(".ProseMirror")).toBeVisible();
@@ -502,7 +464,7 @@ test("unifies AST inline-asm jump and Markdown fence highlighting/navigation acr
   await expect(ctxWin).toContainText("firmware/Core/Src/uart.c");
 });
 
-test("keeps right sidebar md preview warm across source/render toggles with zero outer scroll shift and lazy off-screen html sandbox", async ({ page }) => {
+test("keeps right sidebar md preview warm across source/render toggles with zero outer scroll shift and lazy off-screen html sandbox", async ({ page, workspace }) => {
   const fillerTop = Array.from(
     { length: 18 },
     (_, i) => `顶部段落 ${i + 1}：用于撑开高度，测试侧边栏 Markdown 预览的精确容器内滚动与零外部滚动位移。`
@@ -529,15 +491,8 @@ test("keeps right sidebar md preview warm across source/render toggles with zero
     "```",
   ].join("\n");
 
-  await page.addInitScript(({ mdDoc }) => {
-    if (window !== top) return;
-    localStorage.setItem("emde:demo-edits", JSON.stringify({ "docs/perf_sidebar.md": mdDoc }));
-    localStorage.setItem("emde:sessions:v1", JSON.stringify([{
-      root: "/demo-workspace",
-      active: "docs/perf_sidebar.md",
-      tabs: [{ path: "docs/perf_sidebar.md", ratio: 0 }],
-    }]));
-  }, { mdDoc });
+  await workspace.writeFile("docs/perf_sidebar.md", mdDoc);
+  await workspace.setSession([{ path: "docs/perf_sidebar.md", ratio: 0 }], "docs/perf_sidebar.md");
 
   await page.goto("/");
   await expect(page.locator(".ProseMirror")).toBeVisible();

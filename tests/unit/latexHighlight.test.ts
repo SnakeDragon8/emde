@@ -5,7 +5,6 @@ import {
   matchIncludeLine,
   parseIncludeSymbolName,
 } from "@/utils/includeTarget";
-import { findIncludeFallback } from "@/services/phase2Fallback";
 
 describe("LaTeX syntax highlighting", () => {
   it("preserves every character verbatim and classifies environments, commands, operators and rainbow braces", () => {
@@ -53,7 +52,7 @@ describe("LaTeX syntax highlighting", () => {
   });
 });
 
-describe("#include header target parsing & fallback resolution", () => {
+describe("#include header target parsing", () => {
   it("parses quoted and angled include directives with exact inner offsets", () => {
     const line = '#include "motor_ctrl.h" // public header';
     const hit = matchIncludeLine(line);
@@ -79,29 +78,5 @@ describe("#include header target parsing & fallback resolution", () => {
       isSystem: false,
     });
     expect(parseIncludeSymbolName("MotorState_t")).toBeNull();
-  });
-
-  it("resolves workspace headers via includeDirs and sibling directories without false matches", () => {
-    const files = new Map<string, string>([
-      [
-        "firmware/Core/Inc/motor_ctrl.h",
-        "// FOC 驱动头文件\n#ifndef MOTOR_CTRL_H\n#define MOTOR_CTRL_H\n#endif\n",
-      ],
-      ["firmware/Core/Src/can_proto.c", '#include "motor_ctrl.h"\n'],
-    ]);
-    const res = findIncludeFallback(files, "motor_ctrl.h", '"motor_ctrl.h"', {
-      currentFile: "firmware/Core/Src/can_proto.c",
-      includeDirs: ["firmware/Core/Inc"],
-    });
-    expect(res).not.toBeNull();
-    expect(res!.definition.kind).toBe("header");
-    expect(res!.definition.name).toBe("motor_ctrl.h");
-    expect(res!.definition.relPath).toBe("firmware/Core/Inc/motor_ctrl.h");
-    expect(res!.definition.startLine).toBe(1);
-    expect(res!.peek.kind).toBe("header");
-    expect(res!.peek.scopeLabel).toBe("#include");
-    expect(res!.peek.signature).toBe("firmware/Core/Inc/motor_ctrl.h");
-    expect(res!.peek.metaRight).toBe("4 行");
-    expect(res!.peek.docComment).toBe("FOC 驱动头文件");
   });
 });

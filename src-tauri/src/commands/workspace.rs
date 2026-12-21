@@ -1,3 +1,4 @@
+use crate::commands::desktop::canonical_clean;
 use crate::state::{current_config, current_root, resolve_project_root, AppState};
 use emde_code::cache::invalidate_workspace;
 use emde_core::diagram::{
@@ -8,8 +9,10 @@ use emde_core::fs::{
     create_workspace_dir as core_create_dir, delete_workspace_entry as core_delete_entry,
     list_workspace_tree as core_list_tree, read_text_file,
     rename_workspace_entry as core_rename_entry, resolve_within_workspace,
-    save_pasted_asset as core_save_asset, stat_workspace_file as core_stat_file, write_text_file,
-    FileStatInfo, SavedAsset, TreeNode,
+    save_external_asset_bytes as core_save_ext_asset_bytes,
+    save_external_pasted_asset as core_save_ext_asset, save_pasted_asset as core_save_asset,
+    save_workspace_asset_bytes as core_save_ws_asset_bytes, stat_workspace_file as core_stat_file,
+    write_text_file, FileStatInfo, SavedAsset, TreeNode,
 };
 use emde_core::history::record_snapshot;
 use emde_core::watcher::WorkspaceWatcher;
@@ -100,6 +103,33 @@ fn activate_workspace_inner(
             if let Some(ref proj) = extra_proj_cb {
                 invalidate_workspace(proj);
             }
+            if ev.config_changed {
+                let st = app_emit.state::<AppState>();
+                let still_same = st
+                    .workspace_root
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .as_deref()
+                    == Some(ws_root_cb.as_path());
+                if still_same {
+                    if let Ok(disc) = discover_workspace(&ws_root_cb) {
+                        let new_proj = resolve_project_root(&ws_root_cb, &disc.config);
+                        if let Some(ref np) = new_proj {
+                            invalidate_workspace(np);
+                        }
+                        if let Ok(mut cfg_g) = st.workspace_config.lock() {
+                            *cfg_g = disc.config;
+                        }
+                    }
+                    if let Ok(mut ci_g) = st.compile_info.lock() {
+                        *ci_g = None;
+                    }
+                    if let Ok(mut cl_g) = st.clangd.lock() {
+                        *cl_g = None;
+                    }
+                }
+            }
             let _ = app_emit.emit("emde:fs-change", ev);
         })
         .ok();
@@ -144,10 +174,21 @@ pub async fn open_workspace_bundle(
     path: String,
     tab_paths: Vec<String>,
     fallback_if_empty: Option<bool>,
+    skip_if_pending_launch: Option<bool>,
     app: AppHandle,
 ) -> Result<WorkspaceBundle, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        if skip_if_pending_launch.unwrap_or(false) {
+            let has_pending = state
+                .pending_launch_targets
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            if has_pending {
+                return Err("PENDING_LAUNCH".to_string());
+            }
+        }
         let (discovery, ws_root) = activate_workspace_inner(&app, &state, &path)?;
         let tree = core_list_tree(&ws_root, 8).map_err(|e| e.to_string())?;
 
@@ -171,11 +212,11 @@ pub async fn open_workspace_bundle(
                 .collect();
             if let Some(pos) = markdown
                 .iter()
-                .position(|rel| *rel == "uart_design.md" || rel.ends_with("/uart_design.md"))
+                .position(|rel| rel.eq_ignore_ascii_case("readme.md"))
             {
                 if pos > 0 {
-                    let demo = markdown.remove(pos);
-                    markdown.insert(0, demo);
+                    let readme = markdown.remove(pos);
+                    markdown.insert(0, readme);
                 }
             }
             for rel in markdown {
@@ -381,6 +422,135 @@ pub async fn read_diagram_source(
         let root = current_root(&state)?;
         core_read_diagram(&root, current_doc_path.as_deref(), &png_src, &emde_param)
             .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn register_external_parent(state: &AppState, abs_path: &std::path::Path) {
+    if let Some(parent) = abs_path.parent() {
+        let clean_parent = canonical_clean(parent);
+        if let Ok(mut guard) = state.allowed_external_dirs.lock() {
+            guard.insert(clean_parent);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn read_external_file(app: AppHandle, abs_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(abs_path.trim());
+        if !p.is_file() {
+            return Err(format!("文件不存在：{abs_path}"));
+        }
+        let clean = canonical_clean(&p);
+        let state = app.state::<AppState>();
+        register_external_parent(&state, &clean);
+        let bytes = std::fs::read(&clean).map_err(|e| format!("读取文件失败：{e}"))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn write_external_file(
+    app: AppHandle,
+    abs_path: String,
+    content: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(abs_path.trim());
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建父目录：{e}"))?;
+        }
+        std::fs::write(&p, content.as_bytes()).map_err(|e| format!("写入文件失败：{e}"))?;
+        let clean = canonical_clean(&p);
+        let state = app.state::<AppState>();
+        register_external_parent(&state, &clean);
+        Ok(emde_core::workspace::normalize_slashes(&clean))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn stat_external_file(abs_path: String) -> Result<FileStatInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(abs_path.trim());
+        if !p.exists() {
+            return Ok(FileStatInfo {
+                exists: false,
+                size: 0,
+                mtime_ms: 0,
+            });
+        }
+        let meta = std::fs::metadata(&p).map_err(|e| format!("读取文件属性失败：{e}"))?;
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Ok(FileStatInfo {
+            exists: true,
+            size: meta.len(),
+            mtime_ms,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_external_pasted_asset(
+    app: AppHandle,
+    doc_abs_path: String,
+    ext: String,
+    base64_data: String,
+) -> Result<SavedAsset, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = canonical_clean(&PathBuf::from(doc_abs_path.trim()));
+        let state = app.state::<AppState>();
+        register_external_parent(&state, &p);
+        core_save_ext_asset(&p, &ext, &base64_data).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn import_dropped_image(
+    app: AppHandle,
+    image_abs_path: String,
+    current_doc_path: Option<String>,
+    is_external_doc: bool,
+) -> Result<SavedAsset, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let img_path = PathBuf::from(image_abs_path.trim());
+        if !img_path.is_file() {
+            return Err(format!("图片文件不存在：{image_abs_path}"));
+        }
+        let ext = img_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_string();
+        let bytes = std::fs::read(&img_path).map_err(|e| format!("读取图片失败：{e}"))?;
+        let state = app.state::<AppState>();
+        if is_external_doc {
+            let doc_path = current_doc_path
+                .as_deref()
+                .ok_or_else(|| "请先保存当前未命名文档后再插入图片".to_string())?;
+            let clean_doc = canonical_clean(&PathBuf::from(doc_path));
+            register_external_parent(&state, &clean_doc);
+            core_save_ext_asset_bytes(&clean_doc, &ext, &bytes).map_err(|e| e.to_string())
+        } else {
+            let root = current_root(&state)?;
+            core_save_ws_asset_bytes(&root, current_doc_path.as_deref(), &ext, &bytes)
+                .map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| e.to_string())?

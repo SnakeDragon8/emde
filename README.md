@@ -28,10 +28,10 @@
 
 ### 1. 直接使用（Windows）
 下载 Release 中的任意一种分发包即可使用：
-- `EMDE_<version>_x64-setup.exe`：标准安装版
-- `EMDE-v<version>-portable.exe`：免安装便携版
+- `EMDE_<version>_x64-setup.exe`：标准安装版（自动注册 `.md` 文件关联、系统「默认应用」入口与资源管理器右键「使用 EMDE 打开」）
+- `EMDE-v<version>-portable.exe`：免安装便携版（可在应用内「系统集成」面板随时注册文件关联、右键菜单与命令行 `emde`）
 
-启动后打开本地文件夹即可开始编辑；如需快速体验全部功能，可直接打开仓库自带的示范工程 `examples/stm32-foc-motor-controller`。
+安装后可直接双击 `.md` 文件打开，或拖入本地文件 / 文件夹开始编辑；如需快速体验全部功能，可直接打开仓库自带的示范工程 `examples/stm32-foc-motor-controller`。
 
 ### 2. 从源码运行与打包
 

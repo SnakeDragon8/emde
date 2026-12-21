@@ -1,6 +1,8 @@
 import { syntaxRequests, projectRequests } from "./codeRequests";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { CloseRequestedEvent, Window as TauriWindow } from "@tauri-apps/api/window";
+import type { DragDropEvent } from "@tauri-apps/api/webview";
 import type { ReferenceHit, ReferenceQuery } from "./references";
 import type {
   AbiSpec,
@@ -14,6 +16,7 @@ import type {
   HighlightSpan,
   HistoryEntry,
   InputMethodState,
+  LaunchTarget,
   ProjectCompileInfo,
   ProofreadIssue,
   SavedAsset,
@@ -22,13 +25,15 @@ import type {
   TextDiffResult,
   ThemeMode,
   TreeNode,
+  WindowsIntegrationStatus,
   WorkspaceDiscovery,
   WorkspaceFsEvent,
 } from "@/types/emde";
-import { resolveRelativePath } from "@/utils/path";
-import { isTauriRuntime } from "./runtime";
+import { isAbsolutePath, resolveRelativePath } from "@/utils/path";
 
-export { isTauriRuntime };
+export type DesktopWindowHandle = TauriWindow;
+export type DesktopCloseEvent = CloseRequestedEvent;
+export type DesktopDragDropEvent = DragDropEvent;
 
 export interface WorkspaceBundle {
   discovery: WorkspaceDiscovery;
@@ -41,22 +46,21 @@ export interface CodeSyntaxResult {
   folds: FoldRange[];
 }
 
-type WebBridgeApi = typeof import("./webBridge").webBridge;
-let loadedWebBridge: WebBridgeApi | null = null;
-let webBridgePromise: Promise<WebBridgeApi> | null = null;
-
-function loadWebBridge(): Promise<WebBridgeApi> {
-  if (loadedWebBridge) return Promise.resolve(loadedWebBridge);
-  return (webBridgePromise ??= import("./webBridge").then((m) => {
-    loadedWebBridge = m.webBridge;
-    return m.webBridge;
-  }));
+interface TauriInternalsShape {
+  metadata?: {
+    currentWindow?: { label?: string };
+    currentWebview?: { label?: string };
+  };
 }
 
-// In browser preview / Playwright E2E, eagerly warm webBridge so `window.__EMDE_MOCK__`
-// is registered immediately; Tauri desktop runtime NEVER loads mockBackend or phase2Fallback.
-if (typeof window !== "undefined" && !isTauriRuntime()) {
-  void loadWebBridge();
+function tauriInternals(): TauriInternalsShape | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as unknown as { __TAURI_INTERNALS__?: TauriInternalsShape }).__TAURI_INTERNALS__;
+}
+
+/** True when Tauri IPC is attached (always true in desktop runtime & E2E harness; false in jsdom unit tests). */
+export function hasNativeIpc(): boolean {
+  return typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
 }
 
 function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -64,19 +68,96 @@ function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T>
 }
 
 export const bridge = {
-  async openWorkspaceDialog(): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).openWorkspaceDialog();
+  hasNativeIpc,
+
+  async getNativeWindow(): Promise<TauriWindow | null> {
+    if (!tauriInternals()?.metadata?.currentWindow?.label) return null;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      return getCurrentWindow();
+    } catch {
+      return null;
     }
+  },
+
+  async onWindowCloseRequested(
+    handler: (event: CloseRequestedEvent, win: TauriWindow) => void | Promise<void>
+  ): Promise<() => void> {
+    const win = await this.getNativeWindow();
+    if (!win) return () => {};
+    return win.onCloseRequested((ev) => handler(ev, win));
+  },
+
+  async onWindowDragDrop(handler: (payload: DragDropEvent) => void): Promise<() => void> {
+    const meta = tauriInternals()?.metadata;
+    if (!meta?.currentWindow?.label || !meta?.currentWebview?.label) return () => {};
+    try {
+      const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+      return await getCurrentWebviewWindow().onDragDropEvent((ev) => handler(ev.payload));
+    } catch {
+      return () => {};
+    }
+  },
+
+  async openWorkspaceDialog(): Promise<string | null> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({ directory: true, multiple: false, title: "打开工作区目录" });
     return typeof selected === "string" ? selected : null;
   },
 
+  async openFileDialog(): Promise<string[]> {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: true,
+      title: "打开文件",
+      filters: [
+        {
+          name: "Markdown 文档",
+          extensions: ["md", "markdown", "mdown", "mkd"],
+        },
+        {
+          name: "嵌入式源码与脚本",
+          extensions: [
+            "c",
+            "h",
+            "cpp",
+            "hpp",
+            "cc",
+            "hh",
+            "s",
+            "S",
+            "asm",
+            "ld",
+            "sct",
+            "cmake",
+            "txt",
+            "json",
+            "yaml",
+            "yml",
+          ],
+        },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    if (Array.isArray(selected)) return selected.filter((s): s is string => typeof s === "string");
+    return typeof selected === "string" ? [selected] : [];
+  },
+
+  async saveFileDialog(defaultName = "未命名.md"): Promise<string | null> {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const selected = await save({
+      title: "另存为",
+      defaultPath: defaultName,
+      filters: [
+        { name: "Markdown 文档", extensions: ["md", "markdown"] },
+        { name: "所有文件", extensions: ["*"] },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
   async openWorkspace(path: string): Promise<WorkspaceDiscovery> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).openWorkspace(path);
-    }
     const discovery = await invokeTauri<WorkspaceDiscovery>("open_workspace", { path });
     projectRequests.clear();
     syntaxRequests.clear();
@@ -86,67 +167,37 @@ export const bridge = {
   async openWorkspaceBundle(
     path: string,
     tabPaths: string[] = [],
-    fallbackIfEmpty = true
+    fallbackIfEmpty = true,
+    skipIfPendingLaunch = false
   ): Promise<WorkspaceBundle> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).openWorkspaceBundle(path, tabPaths);
-    }
-    let bundle: WorkspaceBundle | null = null;
-    try {
-      const raw = await invokeTauri<WorkspaceBundle>("open_workspace_bundle", {
-        path,
-        tabPaths,
-        fallbackIfEmpty,
-      });
-      if (raw && typeof raw === "object" && "discovery" in raw && raw.discovery && Array.isArray(raw.tree)) {
-        bundle = raw;
-      }
-    } catch {
-      // Fall back to legacy open_workspace + list_workspace_tree when mocked or unavailable.
-    }
-    if (!bundle) {
-      const discovery = await invokeTauri<WorkspaceDiscovery>("open_workspace", { path });
-      const tree = await invokeTauri<TreeNode[]>("list_workspace_tree");
-      bundle = { discovery, tree, files: {} };
-    }
+    const bundle = await invokeTauri<WorkspaceBundle>("open_workspace_bundle", {
+      path,
+      tabPaths,
+      fallbackIfEmpty,
+      skipIfPendingLaunch,
+    });
     projectRequests.clear();
     syntaxRequests.clear();
     return bundle;
   },
 
   async initWorkspaceDir(): Promise<WorkspaceDiscovery> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).initWorkspaceDir();
-    }
     return invokeTauri<WorkspaceDiscovery>("init_workspace_dir");
   },
 
   async listWorkspaceTree(): Promise<TreeNode[]> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).listWorkspaceTree();
-    }
     return invokeTauri<TreeNode[]>("list_workspace_tree");
   },
 
   async readMarkdownFile(relPath: string): Promise<string> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).readMarkdownFile(relPath);
-    }
     return invokeTauri<string>("read_markdown_file", { path: relPath });
   },
 
   async writeMarkdownFile(relPath: string, content: string): Promise<void> {
-    if (!isTauriRuntime()) {
-      (await loadWebBridge()).writeMarkdownFile(relPath, content);
-      return;
-    }
     return invokeTauri<void>("write_markdown_file", { path: relPath, content });
   },
 
   async createMarkdownFile(relPath: string, initialContent: string): Promise<string> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).createMarkdownFile(relPath, initialContent);
-    }
     return invokeTauri<string>("create_markdown_file", {
       relPath,
       initialContent,
@@ -155,20 +206,12 @@ export const bridge = {
 
   async createDir(relPath: string): Promise<void> {
     const clean = relPath.replace(/^\/+|\/+$/g, "");
-    if (!isTauriRuntime()) {
-      (await loadWebBridge()).createDir(clean);
-      return;
-    }
     return invokeTauri<void>("create_workspace_dir", { relPath: clean });
   },
 
   async renameEntry(oldRelPath: string, newRelPath: string): Promise<void> {
     const oldClean = oldRelPath.replace(/^\/+|\/+$/g, "");
     const newClean = newRelPath.replace(/^\/+|\/+$/g, "");
-    if (!isTauriRuntime()) {
-      (await loadWebBridge()).renameEntry(oldClean, newClean);
-      return;
-    }
     return invokeTauri<void>("rename_workspace_entry", {
       oldRelPath: oldClean,
       newRelPath: newClean,
@@ -177,17 +220,10 @@ export const bridge = {
 
   async deleteEntry(relPath: string): Promise<void> {
     const clean = relPath.replace(/^\/+|\/+$/g, "");
-    if (!isTauriRuntime()) {
-      (await loadWebBridge()).deleteEntry(clean);
-      return;
-    }
     return invokeTauri<void>("delete_workspace_entry", { relPath: clean });
   },
 
   async statFile(relPath: string): Promise<{ exists: boolean; mtimeMs: number; size: number }> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).statFile(relPath);
-    }
     return invokeTauri<{ exists: boolean; mtimeMs: number; size: number }>("stat_workspace_file", {
       path: relPath,
     });
@@ -198,9 +234,6 @@ export const bridge = {
     ext: string,
     base64Data: string
   ): Promise<SavedAsset> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).savePastedAsset(currentDocPath, ext, base64Data);
-    }
     return invokeTauri<SavedAsset>("save_pasted_asset", {
       currentDocPath,
       ext,
@@ -214,14 +247,6 @@ export const bridge = {
     htmlContent: string,
     pngBase64?: string | null
   ): Promise<ExtractedDiagram> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).extractHtmlDiagram(
-        currentDocPath,
-        title,
-        htmlContent,
-        pngBase64
-      );
-    }
     return invokeTauri<ExtractedDiagram>("extract_html_diagram", {
       currentDocPath,
       title,
@@ -235,9 +260,6 @@ export const bridge = {
     pngSrc: string,
     emdeParam: string
   ): Promise<string> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).readDiagramSource(currentDocPath, pngSrc, emdeParam);
-    }
     return invokeTauri<string>("read_diagram_source", {
       currentDocPath,
       pngSrc,
@@ -251,9 +273,6 @@ export const bridge = {
     current?: () => boolean,
     anchor?: { anchorSrc?: string; anchorStartLine?: number | null }
   ): Promise<HighlightSpan[]> {
-    if (!isTauriRuntime()) {
-      return [];
-    }
     const anchorSrc = anchor?.anchorSrc || undefined;
     const anchorStartLine = anchor?.anchorStartLine ?? undefined;
     const key = anchorSrc
@@ -276,9 +295,6 @@ export const bridge = {
     current?: () => boolean,
     anchor?: { anchorSrc?: string; anchorStartLine?: number | null }
   ): Promise<CodeSyntaxResult> {
-    if (!isTauriRuntime()) {
-      return { spans: [], folds: [] };
-    }
     const anchorSrc = anchor?.anchorSrc || undefined;
     const anchorStartLine = anchor?.anchorStartLine ?? undefined;
     const key = anchorSrc
@@ -289,24 +305,7 @@ export const bridge = {
     if (anchorStartLine != null) payload.anchorStartLine = anchorStartLine;
     return syntaxRequests.run(
       key,
-      async () => {
-        try {
-          const raw = await invokeTauri<CodeSyntaxResult>("analyze_code_syntax", payload);
-          if (raw && typeof raw === "object" && Array.isArray(raw.spans) && Array.isArray(raw.folds)) {
-            return raw;
-          }
-        } catch {
-          // Fall back to separate highlight_code + get_code_folds when mocked or unavailable.
-        }
-        const [spans, folds] = await Promise.all([
-          invokeTauri<HighlightSpan[]>("highlight_code", payload).catch(() => []),
-          invokeTauri<FoldRange[]>("get_code_folds", { language, code }).catch(() => []),
-        ]);
-        return {
-          spans: Array.isArray(spans) ? spans : [],
-          folds: Array.isArray(folds) ? folds : [],
-        };
-      },
+      () => invokeTauri<CodeSyntaxResult>("analyze_code_syntax", payload),
       (res) => (res.spans.length + res.folds.length) * 96,
       current
     );
@@ -317,9 +316,6 @@ export const bridge = {
     current?: () => boolean
   ): Promise<HighlightSpan[]> {
     if (!fences.length) return [];
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).highlightMarkdownFences(fences);
-    }
     const key = JSON.stringify([
       "highlight_markdown_fences",
       fences.map((f) => [
@@ -343,9 +339,6 @@ export const bridge = {
     code: string,
     current?: () => boolean
   ): Promise<FoldRange[]> {
-    if (!isTauriRuntime()) {
-      return [];
-    }
     return syntaxRequests.run(
       JSON.stringify(["get_code_folds", language, code]),
       () => invokeTauri<FoldRange[]>("get_code_folds", { language, code }),
@@ -358,9 +351,6 @@ export const bridge = {
     currentDocPath: string | null,
     markdown: string
   ): Promise<ProofreadIssue[]> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).runProofreadScan(currentDocPath, markdown);
-    }
     return invokeTauri<ProofreadIssue[]>("run_proofread_scan", {
       currentDocPath,
       markdown,
@@ -368,17 +358,10 @@ export const bridge = {
   },
 
   async loadF8Highlights(docKey: string): Promise<F8HighlightEntry[]> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).loadF8Highlights(docKey);
-    }
     return invokeTauri<F8HighlightEntry[]>("load_f8_highlights", { docKey });
   },
 
   async saveF8Highlights(docKey: string, entries: F8HighlightEntry[]): Promise<void> {
-    if (!isTauriRuntime()) {
-      (await loadWebBridge()).saveF8Highlights(docKey, entries);
-      return;
-    }
     return invokeTauri<void>("save_f8_highlights", { docKey, entries });
   },
 
@@ -393,25 +376,22 @@ export const bridge = {
       return clean;
     }
     const rel = resolveRelativePath(currentDocPath, clean);
-    if (!isTauriRuntime()) {
-      return loadedWebBridge ? loadedWebBridge.resolveAssetUrl(rel, clean) : clean;
-    }
+    const isAbs = isAbsolutePath(rel);
     const encoded = rel
       .split("/")
       .map((s) => encodeURIComponent(s))
       .join("/");
-    return `http://emde-asset.localhost/${encoded}`;
+    return isAbs
+      ? `http://emde-asset.localhost/__abs__/${encoded}`
+      : `http://emde-asset.localhost/${encoded}`;
   },
 
-  /* ==================== Phase 2: Anchors, Diff, History, Watcher & Code Semantics ==================== */
+  /* ==================== Anchors, Diff, History, Watcher & Code Semantics ==================== */
 
   async checkDocAnchors(
     currentDocPath: string | null,
     markdown: string
   ): Promise<AnchorCheckResult[]> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).checkDocAnchors(markdown);
-    }
     return invokeTauri<AnchorCheckResult[]>("check_doc_anchors", {
       currentDocPath,
       markdown,
@@ -423,9 +403,6 @@ export const bridge = {
     newText: string,
     contextLines = 2
   ): Promise<TextDiffResult> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).computeTextDiff(oldText, newText, contextLines);
-    }
     return invokeTauri<TextDiffResult>("compute_text_diff", {
       oldText,
       newText,
@@ -439,14 +416,6 @@ export const bridge = {
     acceptedHunkIds: string[],
     contextLines = 2
   ): Promise<string> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).applyTextHunks(
-        baseText,
-        incomingText,
-        acceptedHunkIds,
-        contextLines
-      );
-    }
     return invokeTauri<string>("apply_text_hunks", {
       baseText,
       incomingText,
@@ -460,9 +429,6 @@ export const bridge = {
     content: string,
     reason: string
   ): Promise<HistoryEntry | null> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).recordDocSnapshot(docKey, content, reason);
-    }
     return invokeTauri<HistoryEntry | null>("record_doc_snapshot", {
       docKey,
       content,
@@ -471,30 +437,18 @@ export const bridge = {
   },
 
   async listDocSnapshots(docKey: string): Promise<HistoryEntry[]> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).listDocSnapshots(docKey);
-    }
     return invokeTauri<HistoryEntry[]>("list_doc_snapshots", { docKey });
   },
 
   async readDocSnapshot(docKey: string, snapshotId: string): Promise<string> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).readDocSnapshot(docKey, snapshotId);
-    }
     return invokeTauri<string>("read_doc_snapshot", { docKey, snapshotId });
   },
 
   async ensureCodeProject(force = false): Promise<ProjectCompileInfo> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).ensureCodeProject();
-    }
     return invokeTauri<ProjectCompileInfo>("ensure_code_project", { force });
   },
 
   async getCodeEngineStatus(): Promise<ClangdStatus> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).getCodeEngineStatus();
-    }
     return invokeTauri<ClangdStatus>("get_code_engine_status");
   },
 
@@ -502,17 +456,18 @@ export const bridge = {
     params: {
       relPath?: string;
       code: string;
+      peerCode?: string | null;
+      docPath?: string | null;
       language: string;
       abi?: AbiSpec;
       allowClangd?: boolean;
     },
     current?: () => boolean
   ): Promise<CodeSemanticsResult> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).analyzeCodeSemantics(params);
-    }
     const args = {
       code: params.code,
+      peerCode: params.peerCode || null,
+      docPath: params.docPath || null,
       language: params.language,
       relPath: params.relPath ?? null,
       abiPointerBits: params.abi?.pointerBits ?? null,
@@ -536,6 +491,8 @@ export const bridge = {
     relPath?: string;
     symbolName: string;
     code: string;
+    peerCode?: string | null;
+    docPath?: string | null;
     language: string;
     line?: number;
     col?: number;
@@ -544,12 +501,11 @@ export const bridge = {
     allowClangd?: boolean;
     abi?: AbiSpec;
   }): Promise<SymbolLookupResult> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).lookupCodeSymbol(params);
-    }
     const args = {
       symbolName: params.symbolName,
       code: params.code,
+      peerCode: params.peerCode || null,
+      docPath: params.docPath || null,
       language: params.language,
       line: params.line ?? null,
       col: params.col ?? null,
@@ -572,24 +528,18 @@ export const bridge = {
   },
 
   async findCodeReferences(query: ReferenceQuery): Promise<ReferenceHit[]> {
-    if (isTauriRuntime()) {
-      return invokeTauri<ReferenceHit[]>("find_code_references", {
-        symbol: query.symbol,
-        origin: query.origin ?? null,
-      });
-    }
-    return (await loadWebBridge()).findCodeReferences(query);
+    return invokeTauri<ReferenceHit[]>("find_code_references", {
+      symbol: query.symbol,
+      origin: query.origin ?? null,
+    });
   },
 
   async listWorkspaceSymbols(): Promise<SymbolSummary[]> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).listWorkspaceSymbols();
-    }
     return invokeTauri<SymbolSummary[]>("list_workspace_symbols");
   },
 
   async getInputMethodState(): Promise<InputMethodState | null> {
-    if (!isTauriRuntime()) return null;
+    if (!hasNativeIpc()) return null;
     try {
       return await invokeTauri<InputMethodState>("get_input_method_state");
     } catch {
@@ -598,7 +548,7 @@ export const bridge = {
   },
 
   async revealMainWindow(theme: ThemeMode): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeIpc()) return;
     try {
       await invokeTauri<void>("reveal_main_window", { theme });
     } catch {
@@ -607,7 +557,7 @@ export const bridge = {
   },
 
   async setWindowTheme(theme: ThemeMode): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!hasNativeIpc()) return;
     try {
       await invokeTauri<void>("set_window_theme", { theme });
     } catch {
@@ -618,20 +568,123 @@ export const bridge = {
   async openExternalUrl(url: string): Promise<void> {
     const trimmed = url.trim();
     if (!/^(?:https?:\/\/|mailto:)/i.test(trimmed)) return;
-    if (!isTauriRuntime()) {
-      window.open(trimmed, "_blank", "noopener,noreferrer");
-      return;
-    }
     await invokeTauri<void>("open_external_url", { url: trimmed });
   },
 
   async onWorkspaceFsChange(listener: (ev: WorkspaceFsEvent) => void): Promise<() => void> {
-    if (!isTauriRuntime()) {
-      return (await loadWebBridge()).onWorkspaceFsChange(listener);
-    }
     const unlisten = await listen<WorkspaceFsEvent>("emde:fs-change", (ev) => {
       listener(ev.payload);
     });
     return unlisten;
+  },
+
+  /* ==================== Desktop Native Integration & Standalone External Files ==================== */
+
+  async readExternalFile(absPath: string): Promise<string> {
+    return invokeTauri<string>("read_external_file", { absPath });
+  },
+
+  async writeExternalFile(absPath: string, content: string): Promise<string> {
+    return invokeTauri<string>("write_external_file", { absPath, content });
+  },
+
+  async statExternalFile(
+    absPath: string
+  ): Promise<{ exists: boolean; mtimeMs: number; size: number }> {
+    return invokeTauri<{ exists: boolean; mtimeMs: number; size: number }>("stat_external_file", {
+      absPath,
+    });
+  },
+
+  async saveExternalPastedAsset(
+    docAbsPath: string,
+    ext: string,
+    base64Data: string
+  ): Promise<SavedAsset> {
+    return invokeTauri<SavedAsset>("save_external_pasted_asset", {
+      docAbsPath,
+      ext,
+      base64Data,
+    });
+  },
+
+  async importDroppedImage(
+    imageAbsPath: string,
+    currentDocPath: string | null,
+    isExternalDoc: boolean
+  ): Promise<SavedAsset> {
+    return invokeTauri<SavedAsset>("import_dropped_image", {
+      imageAbsPath,
+      currentDocPath,
+      isExternalDoc,
+    });
+  },
+
+  async takePendingLaunchTargets(): Promise<LaunchTarget[]> {
+    try {
+      return await invokeTauri<LaunchTarget[]>("take_pending_launch_targets");
+    } catch {
+      return [];
+    }
+  },
+
+  async inspectLaunchPath(path: string): Promise<LaunchTarget | null> {
+    try {
+      return await invokeTauri<LaunchTarget>("inspect_launch_path", { path });
+    } catch {
+      return null;
+    }
+  },
+
+  async onOpenTargets(listener: (targets: LaunchTarget[]) => void): Promise<() => void> {
+    return listen<LaunchTarget[]>("emde:open-targets", (ev) => {
+      if (Array.isArray(ev.payload) && ev.payload.length > 0) {
+        listener(ev.payload);
+      }
+    });
+  },
+
+  async setWindowTitle(title: string): Promise<void> {
+    if (typeof document !== "undefined") {
+      document.title = title;
+    }
+    if (!hasNativeIpc()) return;
+    try {
+      await invokeTauri<void>("set_window_title", { title });
+    } catch {
+      // ignore
+    }
+  },
+
+  async toggleWindowFullscreen(): Promise<boolean> {
+    try {
+      return await invokeTauri<boolean>("toggle_window_fullscreen");
+    } catch {
+      return false;
+    }
+  },
+
+  async revealInExplorer(path: string): Promise<void> {
+    await invokeTauri<void>("reveal_in_explorer", { path });
+  },
+
+  async getWindowsIntegrationStatus(): Promise<WindowsIntegrationStatus> {
+    return invokeTauri<WindowsIntegrationStatus>("get_windows_integration_status");
+  },
+
+  async setWindowsFileAssociations(enabled: boolean): Promise<WindowsIntegrationStatus> {
+    return invokeTauri<WindowsIntegrationStatus>("set_windows_file_associations", { enabled });
+  },
+
+  async setWindowsContextMenu(enabled: boolean): Promise<WindowsIntegrationStatus> {
+    return invokeTauri<WindowsIntegrationStatus>("set_windows_context_menu", { enabled });
+  },
+
+  async setWindowsCliPath(enabled: boolean): Promise<WindowsIntegrationStatus> {
+    return invokeTauri<WindowsIntegrationStatus>("set_windows_cli_path", { enabled });
+  },
+
+  async openWindowsDefaultApps(): Promise<void> {
+    await invokeTauri<void>("open_windows_default_apps");
   },
 };

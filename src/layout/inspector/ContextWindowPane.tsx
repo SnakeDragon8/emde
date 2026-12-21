@@ -52,8 +52,19 @@ import {
 } from "@/editor/interactionBus";
 import { syntaxKindToClass, tokenizeCodeLine } from "@/utils/syntaxHighlight";
 import { scrollElementHorizontalWithinContainer } from "@/utils/scrollWithin";
+import {
+  formatSymbolOriginLabel,
+  isRealFileOrigin,
+  isSnippetOrDocumentOrigin,
+  isVirtualMacroOrigin,
+} from "@/utils/symbolOrigin";
 import { MacroBitCard } from "./MacroBitCard";
-import type { ContextHistoryState, ContextScrollMemory, ContextWindowEntry } from "./types";
+import {
+  buildContextFocusKey,
+  type ContextHistoryState,
+  type ContextScrollMemory,
+  type ContextWindowEntry,
+} from "./types";
 
 interface CtxFocusSpec {
   startDocLine: number;
@@ -133,11 +144,6 @@ const ctxFocusField = StateField.define<{
   ],
 });
 
-const isVirtualMacroRel = (rel: string) =>
-  rel === "宏定义" || rel === "workspace / IDE -D" || rel === "编译参数 (-D)";
-const isRealAnchorRel = (rel: string) =>
-  Boolean(rel) && rel !== "当前代码块" && !isVirtualMacroRel(rel);
-
 interface ContextWindowPaneProps {
   currentCtx: ContextWindowEntry;
   contextHistory: ContextHistoryState;
@@ -212,15 +218,20 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     const prevShowRenderedRef = useRef<boolean>(false);
     const semanticsSeqRef = useRef(0);
 
+    const ctxOrigin = currentCtx.location.origin;
     const ctxRelPath = currentCtx.location.relPath;
+    const isRealAnchorCtx = isRealFileOrigin(ctxOrigin) && Boolean(ctxRelPath);
     const isVirtualMacroCtx =
-      isVirtualMacroRel(ctxRelPath) || currentCtx.location.startLine <= 0;
-    const displayCtxRelPath =
-      ctxRelPath === "workspace / IDE -D" ? "编译参数 (-D)" : ctxRelPath;
+      isVirtualMacroOrigin(ctxOrigin) || currentCtx.location.startLine <= 0;
+    const displayCtxRelPath = formatSymbolOriginLabel(ctxOrigin, ctxRelPath);
     const ctxStartLine = currentCtx.location.startLine;
     const firstLineNo = currentCtx.location.contextLines[0]?.lineNo ?? 1;
     const lineOffset = isVirtualMacroCtx ? 0 : Math.max(0, firstLineNo - 1);
-    const ctxFocusKey = `${ctxRelPath}:${ctxStartLine}:${currentCtx.location.name}:${contextHistory.index}:${contextHistory.focusSeq ?? 0}`;
+    const ctxFocusKey = buildContextFocusKey(
+      currentCtx,
+      contextHistory.index,
+      contextHistory.focusSeq
+    );
     const ctxFullCode = useMemo(
       () => currentCtx.location.contextLines.map((l) => l.text).join("\n"),
       [currentCtx]
@@ -228,21 +239,23 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     const ctxLang = useMemo(() => {
       if (isVirtualMacroCtx) return "c";
       if (currentCtx.location.language) return currentCtx.location.language;
-      if (ctxRelPath === "当前代码块") return "c";
+      if (isSnippetOrDocumentOrigin(ctxOrigin)) return "c";
       if (markdownPath.test(ctxRelPath)) return "markdown";
       const detected = fileLanguage(ctxRelPath);
       return detected === "text" ? "c" : detected;
-    }, [ctxRelPath, currentCtx.location.language, isVirtualMacroCtx]);
+    }, [ctxOrigin, ctxRelPath, currentCtx.location.language, isVirtualMacroCtx]);
     const isMarkdownCtx = ctxLang === "markdown" && !isVirtualMacroCtx;
     const showRenderedMd = isMarkdownCtx && mdViewMode === "rendered";
-    const mdMountedPathRef = useRef<string | null>(null);
-    if (!isMarkdownCtx) {
-      mdMountedPathRef.current = null;
-    } else if (showRenderedMd) {
-      mdMountedPathRef.current = ctxRelPath;
-    }
+    const [mountedMdPath, setMountedMdPath] = useState<string | null>(null);
+    useEffect(() => {
+      if (!isMarkdownCtx) {
+        setMountedMdPath(null);
+      } else if (showRenderedMd) {
+        setMountedMdPath(ctxRelPath);
+      }
+    }, [isMarkdownCtx, showRenderedMd, ctxRelPath]);
     const shouldRenderMdPreview =
-      isMarkdownCtx && (showRenderedMd || mdMountedPathRef.current === ctxRelPath);
+      isMarkdownCtx && (showRenderedMd || mountedMdPath === ctxRelPath);
     const handleTrackPreviewSymbol = useCallback(
       (sym: string, code?: string) => onTrackSymbol(sym, code),
       [onTrackSymbol]
@@ -275,6 +288,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       wrapCode,
       ctxLang,
       ctxRelPath,
+      isRealAnchorCtx,
       displayCtxRelPath,
       isVirtualMacroCtx,
       firstLineNo,
@@ -295,6 +309,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       wrapCode,
       ctxLang,
       ctxRelPath,
+      isRealAnchorCtx,
       displayCtxRelPath,
       isVirtualMacroCtx,
       firstLineNo,
@@ -314,7 +329,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       if (!view) return;
       const seq = ++semanticsSeqRef.current;
       const cur = stateRef.current;
-      const anchorSrc = isRealAnchorRel(cur.ctxRelPath) ? cur.ctxRelPath : null;
+      const anchorSrc = cur.isRealAnchorCtx ? cur.ctxRelPath : null;
       const expectedCode = view.state.doc.toString();
       const isCurrent = () =>
         seq === semanticsSeqRef.current &&
@@ -354,7 +369,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
           language: () => stateRef.current.ctxLang,
           anchor: () => {
             const s = stateRef.current;
-            return isRealAnchorRel(s.ctxRelPath)
+            return s.isRealAnchorCtx
               ? { src: s.ctxRelPath, startLine: s.firstLineNo }
               : null;
           },
@@ -524,15 +539,24 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       }
       ctxCodeRef.current = view.scrollDOM as HTMLDivElement;
 
-      let flashCommitRaf = 0;
-      let settleRaf1 = 0;
-      let settleRaf2 = 0;
-      const settleTimers: number[] = [];
+      let settleObserver: ResizeObserver | null = null;
+      let settleCutoffTimer: number | null = null;
       let userInteracted = false;
       let expectedScrollTop: number | null = null;
       const scroller = view.scrollDOM;
+      const stopAutoCenter = () => {
+        if (settleObserver) {
+          settleObserver.disconnect();
+          settleObserver = null;
+        }
+        if (settleCutoffTimer !== null) {
+          window.clearTimeout(settleCutoffTimer);
+          settleCutoffTimer = null;
+        }
+      };
       const onUserScrollIntent = () => {
         userInteracted = true;
+        stopAutoCenter();
       };
       const onScrollerScroll = () => {
         if (expectedScrollTop !== null && Math.abs(scroller.scrollTop - expectedScrollTop) <= 4) {
@@ -541,6 +565,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         }
         expectedScrollTop = null;
         userInteracted = true;
+        stopAutoCenter();
       };
       scroller.addEventListener("wheel", onUserScrollIntent, { passive: true });
       scroller.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
@@ -579,9 +604,6 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         scroller.scrollTop = mem.savedScrollTop;
         expectedScrollTop = scroller.scrollTop;
       } else {
-        flashCommitRaf = requestAnimationFrame(() => {
-          mem.lastFlashedFocusKey = ctxFocusKey;
-        });
         const sameFile = !justMounted && mem.prevRelPath === ctxRelPath && ctxRelPath !== "";
         mem.prevRelPath = ctxRelPath;
 
@@ -620,16 +642,19 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
           expectedScrollTop = scroller.scrollTop;
           mem.savedScrollTop = desiredTop;
           // Wrapped Markdown / long files expand height once CM6 finishes measuring wrapped lines
-          // and after deferred language highlighting attaches — re-center cleanly until settled.
+          // and after deferred language highlighting attaches — observe content height deterministically.
           view.requestMeasure({ read: () => null, write: () => ensureTargetCentered() });
-          settleRaf1 = requestAnimationFrame(() => {
-            ensureTargetCentered();
-            settleRaf2 = requestAnimationFrame(() => ensureTargetCentered());
-          });
-          settleTimers.push(
-            window.setTimeout(() => ensureTargetCentered(), 90),
-            window.setTimeout(() => ensureTargetCentered(), 240)
-          );
+          if (typeof ResizeObserver !== "undefined") {
+            settleObserver = new ResizeObserver(() => {
+              if (userInteracted || viewRef.current !== view) {
+                stopAutoCenter();
+                return;
+              }
+              view.requestMeasure({ read: () => null, write: () => ensureTargetCentered() });
+            });
+            settleObserver.observe(view.contentDOM);
+            settleCutoffTimer = window.setTimeout(stopAutoCenter, 400);
+          }
         }
       }
 
@@ -639,10 +664,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         scroller.removeEventListener("pointerdown", onUserScrollIntent);
         scroller.removeEventListener("touchstart", onUserScrollIntent);
         scroller.removeEventListener("scroll", onScrollerScroll);
-        if (flashCommitRaf) cancelAnimationFrame(flashCommitRaf);
-        if (settleRaf1) cancelAnimationFrame(settleRaf1);
-        if (settleRaf2) cancelAnimationFrame(settleRaf2);
-        for (const t of settleTimers) window.clearTimeout(t);
+        stopAutoCenter();
       };
     }, [
       ctxFullCode,
@@ -754,7 +776,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     // Lightweight 1-line inline syntax renderer solely for MacroBitCard's expanded expression
     const renderMacroExpr = (text: string) => {
       const tokens = tokenizeCodeLine(text, "c");
-      const anchorSrc = isRealAnchorRel(ctxRelPath) ? ctxRelPath : undefined;
+      const anchorSrc = isRealAnchorCtx ? ctxRelPath : undefined;
       const lookupCode = isVirtualMacroCtx ? "" : ctxFullCode;
       return tokens.map((tok, idx) => {
         const cls = syntaxKindToClass(tok.kind);

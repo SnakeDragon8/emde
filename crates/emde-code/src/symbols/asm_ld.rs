@@ -624,14 +624,6 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
     out
 }
 
-pub(crate) fn extract_asm_symbols_map(content: &str) -> HashMap<String, CachedSymbol> {
-    let mut map = HashMap::new();
-    for sym in extract_asm_symbols(content) {
-        map.entry(sym.name.clone()).or_insert(sym);
-    }
-    map
-}
-
 #[derive(Debug, Clone)]
 struct MemoryRegionInfo {
     origin: Option<i64>,
@@ -821,14 +813,6 @@ pub(crate) fn extract_linker_symbols(content: &str) -> Vec<CachedSymbol> {
     }
 
     out
-}
-
-pub(crate) fn extract_linker_symbols_map(content: &str) -> HashMap<String, CachedSymbol> {
-    let mut map = HashMap::new();
-    for sym in extract_linker_symbols(content) {
-        map.entry(sym.name.clone()).or_insert(sym);
-    }
-    map
 }
 
 fn find_assignment_eq(line: &str) -> Option<usize> {

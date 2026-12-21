@@ -1,7 +1,8 @@
 use crate::cache::{
-    get_cached_project_defines, hash_cli_defines, put_cached_project_defines, scan_project_files,
-    CachedEnumFileIndex, CachedEnumerator, CachedFile, CachedMacroDef,
+    get_cached_project_defines, hash_cli_defines, put_cached_project_defines, relative_slash_path,
+    scan_project_files, CachedEnumFileIndex, CachedEnumerator, CachedFile, CachedMacroDef,
 };
+use crate::symbols::{cached_enums_index, SymbolOrigin};
 use crate::{with_parser, SupportedLang};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ pub struct MacroDef {
     pub name: String,
     pub params: Option<Vec<String>>,
     pub body: String,
+    pub origin: SymbolOrigin,
     pub source_file: Option<String>,
     pub source_line: Option<usize>,
 }
@@ -27,6 +29,7 @@ pub struct MacroEvalResult {
     pub expanded: String,
     pub numeric_value: Option<i64>,
     pub hex_value: Option<String>,
+    pub origin: SymbolOrigin,
     pub source_file: Option<String>,
     pub source_line: Option<usize>,
 }
@@ -130,12 +133,22 @@ fn cached_defines_for_file(file: &CachedFile) -> &Arc<Vec<CachedMacroDef>> {
         .get_or_init(|| Arc::new(parse_cached_defines_from_str(&file.content)))
 }
 
-/// Extract `#define` definitions from C/C++ text (supporting backslash line continuations).
-pub fn parse_defines_from_source(
+/// Extract `#define` definitions from C/C++ text with an explicit typed `SymbolOrigin`.
+pub fn parse_defines_with_origin(
     source: &str,
-    rel_path: Option<&str>,
+    origin: SymbolOrigin,
     out: &mut HashMap<String, MacroDef>,
 ) {
+    let source_file = match &origin {
+        SymbolOrigin::WorkspaceFile { rel_path } => Some(rel_path.clone()),
+        SymbolOrigin::Sysinc { .. } | SymbolOrigin::Toolchain { .. } => {
+            Some(origin.display_rel_path())
+        }
+        SymbolOrigin::CurrentSnippet
+        | SymbolOrigin::CurrentDocument
+        | SymbolOrigin::CliDefine
+        | SymbolOrigin::MacroVirtual => None,
+    };
     for item in parse_cached_defines_from_str(source) {
         out.insert(
             item.name.clone(),
@@ -143,20 +156,84 @@ pub fn parse_defines_from_source(
                 name: item.name,
                 params: item.params,
                 body: item.body,
-                source_file: rel_path.map(String::from),
+                origin: origin.clone(),
+                source_file: source_file.clone(),
                 source_line: Some(item.source_line),
             },
         );
     }
 }
 
-fn strip_line_comment(s: &str) -> &str {
-    let s = s.split("//").next().unwrap_or(s);
-    if let Some(idx) = s.find("/*") {
-        &s[..idx]
-    } else {
-        s
+/// Extract `#define` definitions from C/C++ text (supporting backslash line continuations).
+pub fn parse_defines_from_source(
+    source: &str,
+    rel_path: Option<&str>,
+    out: &mut HashMap<String, MacroDef>,
+) {
+    let origin = match rel_path {
+        Some(rel) => SymbolOrigin::from_display_rel(rel),
+        None => SymbolOrigin::MacroVirtual,
+    };
+    parse_defines_with_origin(source, origin, out);
+}
+
+/// Strip C `//` and `/* ... */` comments while preserving string/char literals (e.g. `"https://..."`)
+/// and keeping tokens after inline block comments (`/* c */ 42` -> ` 42`).
+fn strip_line_comment(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut last_copy = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                out.push_str(&s[last_copy..i]);
+                return out;
+            }
+            if bytes[i + 1] == b'*' {
+                out.push_str(&s[last_copy..i]);
+                out.push(' ');
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return out;
+                }
+                last_copy = i;
+                continue;
+            }
+        }
+        i += 1;
     }
+
+    out.push_str(&s[last_copy..]);
+    out
 }
 
 /// Shared, cache-backed macro collection avoiding unnecessary `HashMap` cloning on warm hits
@@ -168,7 +245,7 @@ pub fn collect_project_defines_shared(
     current_code: Option<&str>,
 ) -> Arc<HashMap<String, MacroDef>> {
     let search_root = project_root.unwrap_or(workspace_root);
-    let scanned = scan_project_files(search_root, 180);
+    let scanned = scan_project_files(search_root);
     let loaded_files = &scanned.files;
 
     let cli_hash = hash_cli_defines(cli_defines);
@@ -184,13 +261,7 @@ pub fn collect_project_defines_shared(
             if !cf.has_define {
                 continue;
             }
-            let rel = cf
-                .path
-                .strip_prefix(workspace_root)
-                .or_else(|_| cf.path.strip_prefix(search_root))
-                .unwrap_or(&cf.path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = relative_slash_path(&cf.path, &[workspace_root, search_root]);
             for item in cached_defines_for_file(cf).iter() {
                 map.insert(
                     item.name.clone(),
@@ -198,6 +269,9 @@ pub fn collect_project_defines_shared(
                         name: item.name.clone(),
                         params: item.params.clone(),
                         body: item.body.clone(),
+                        origin: SymbolOrigin::WorkspaceFile {
+                            rel_path: rel.clone(),
+                        },
                         source_file: Some(rel.clone()),
                         source_line: Some(item.source_line),
                     },
@@ -211,7 +285,8 @@ pub fn collect_project_defines_shared(
                     name: k.clone(),
                     params: None,
                     body: v.clone(),
-                    source_file: Some("workspace / IDE -D".to_string()),
+                    origin: SymbolOrigin::CliDefine,
+                    source_file: None,
                     source_line: None,
                 },
             );
@@ -230,12 +305,47 @@ pub fn collect_project_defines_shared(
     if let Some(code) = current_code {
         if code.contains("#define") {
             let mut merged = (*base_map).clone();
-            parse_defines_from_source(code, Some("当前代码块"), &mut merged);
+            parse_defines_with_origin(code, SymbolOrigin::CurrentSnippet, &mut merged);
             return Arc::new(merged);
         }
     }
 
     base_map
+}
+
+/// Scope-aware macro collection supporting BOTH full workspaces (cached project scan + CLI `-D`)
+/// and standalone documents (`workspace_root: None` — zero disk scan, zero cache pollution),
+/// while merging same-document peer C/C++ blocks (`CurrentDocument`) below the active block (`CurrentSnippet`).
+pub fn collect_defines_for_scope(
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    cli_defines: &[(String, String)],
+    peer_code: Option<&str>,
+    current_code: Option<&str>,
+) -> Arc<HashMap<String, MacroDef>> {
+    let base_map = match workspace_root {
+        Some(ws) => collect_project_defines_shared(ws, project_root, cli_defines, None),
+        None => Arc::new(HashMap::new()),
+    };
+
+    let has_peer = peer_code.is_some_and(|c| c.contains("#define"));
+    let has_cur = current_code.is_some_and(|c| c.contains("#define"));
+    if !has_peer && !has_cur {
+        return base_map;
+    }
+
+    let mut merged = (*base_map).clone();
+    if let Some(peer) = peer_code {
+        if has_peer {
+            parse_defines_with_origin(peer, SymbolOrigin::CurrentDocument, &mut merged);
+        }
+    }
+    if let Some(code) = current_code {
+        if has_cur {
+            parse_defines_with_origin(code, SymbolOrigin::CurrentSnippet, &mut merged);
+        }
+    }
+    Arc::new(merged)
 }
 
 /// Collect macros from project defines (`-D`), project `.h`/`.c` files, and the active code block.
@@ -489,6 +599,7 @@ pub fn evaluate_macro(
         expanded,
         numeric_value,
         hex_value,
+        origin: def.origin.clone(),
         source_file: def.source_file.clone(),
         source_line: def.source_line,
     })
@@ -558,17 +669,22 @@ fn extract_raw_enums_from_source(source: &str) -> CachedEnumFileIndex {
     CachedEnumFileIndex { groups, names }
 }
 
-fn cached_enums_for_file(file: &CachedFile) -> &Arc<CachedEnumFileIndex> {
-    file.enums
-        .get_or_init(|| Arc::new(extract_raw_enums_from_source(&file.content)))
-}
-
 fn materialize_enum_groups(
     groups: &[Vec<CachedEnumerator>],
-    rel_path: Option<&str>,
+    origin: &SymbolOrigin,
     defines: &HashMap<String, MacroDef>,
     out: &mut HashMap<String, MacroDef>,
 ) {
+    let source_file = match origin {
+        SymbolOrigin::WorkspaceFile { rel_path } => Some(rel_path.clone()),
+        SymbolOrigin::Sysinc { .. } | SymbolOrigin::Toolchain { .. } => {
+            Some(origin.display_rel_path())
+        }
+        SymbolOrigin::CurrentSnippet
+        | SymbolOrigin::CurrentDocument
+        | SymbolOrigin::CliDefine
+        | SymbolOrigin::MacroVirtual => None,
+    };
     for group in groups {
         let mut next_val: i128 = 0;
         for item in group {
@@ -598,7 +714,8 @@ fn materialize_enum_groups(
                     name: item.name.clone(),
                     params: None,
                     body: body_str,
-                    source_file: rel_path.map(String::from),
+                    origin: origin.clone(),
+                    source_file: source_file.clone(),
                     source_line: Some(item.line_no),
                 },
             );
@@ -619,7 +736,11 @@ pub fn parse_enum_constants_from_source(
         return;
     }
     let idx = extract_raw_enums_from_source(source);
-    materialize_enum_groups(&idx.groups, rel_path, defines, out);
+    let origin = match rel_path {
+        Some(rel) => SymbolOrigin::from_display_rel(rel),
+        None => SymbolOrigin::MacroVirtual,
+    };
+    materialize_enum_groups(&idx.groups, &origin, defines, out);
 }
 
 fn evaluate_macro_lookup<L: MacroLookup>(name: &str, defines: &L) -> Option<MacroEvalResult> {
@@ -660,6 +781,7 @@ fn evaluate_macro_lookup<L: MacroLookup>(name: &str, defines: &L) -> Option<Macr
         expanded,
         numeric_value,
         hex_value,
+        origin: def.origin.clone(),
         source_file: def.source_file.clone(),
         source_line: def.source_line,
     })
@@ -673,12 +795,28 @@ pub fn evaluate_enum_constant(
     defines: &HashMap<String, MacroDef>,
     current_code: Option<&str>,
 ) -> Option<MacroEvalResult> {
-    let search_root = project_root.unwrap_or(workspace_root);
-    let scanned = scan_project_files(search_root, 180);
+    evaluate_enum_constant_in_scope(
+        Some(workspace_root),
+        project_root,
+        name,
+        defines,
+        None,
+        current_code,
+    )
+}
 
-    // Check current_code first if it declares `enum` and contains `name` (highest precedence)
-    let mut snippet_idx: Option<CachedEnumFileIndex> = None;
+/// Scope-aware C `enum` constant evaluation across optional workspace files, same-document peer
+/// code blocks, and the active code block (zero disk scan when `workspace_root` is `None`).
+pub fn evaluate_enum_constant_in_scope(
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    name: &str,
+    defines: &HashMap<String, MacroDef>,
+    peer_code: Option<&str>,
+    current_code: Option<&str>,
+) -> Option<MacroEvalResult> {
     let mut found_anywhere = false;
+    let mut snippet_idx: Option<CachedEnumFileIndex> = None;
     if let Some(code) = current_code {
         if code.contains("enum") && code.contains(name) {
             let idx = extract_raw_enums_from_source(code);
@@ -688,21 +826,36 @@ pub fn evaluate_enum_constant(
             snippet_idx = Some(idx);
         }
     }
+    let mut peer_idx: Option<CachedEnumFileIndex> = None;
+    if let Some(peer) = peer_code {
+        if peer.contains("enum") && peer.contains(name) {
+            let idx = extract_raw_enums_from_source(peer);
+            if idx.names.contains(name) {
+                found_anywhere = true;
+            }
+            peer_idx = Some(idx);
+        }
+    }
 
-    // Scan cached file enum indices; only Tree-sitter parse files that contain both "enum" and `name`
-    // (or have already been indexed), returning `None` in microseconds for non-enum hovers!
-    let mut matched_files: Vec<(Arc<CachedFile>, Arc<CachedEnumFileIndex>)> = Vec::new();
-    for cf in scanned.files.iter() {
-        if !cf.has_enum {
-            continue;
-        }
-        if cf.enums.get().is_none() && !cf.content.contains(name) {
-            continue;
-        }
-        let idx = Arc::clone(cached_enums_for_file(cf));
-        if idx.names.contains(name) {
-            found_anywhere = true;
-            matched_files.push((Arc::clone(cf), idx));
+    let scanned = workspace_root.map(|ws| {
+        let search_root = project_root.unwrap_or(ws);
+        (ws, search_root, scan_project_files(search_root))
+    });
+
+    // Scan cached single-pass AST enum indices only when a real workspace is active
+    let mut matched_files: Vec<Arc<CachedFile>> = Vec::new();
+    if let Some((_, _, ref sc)) = scanned {
+        for cf in sc.files.iter() {
+            if !cf.has_enum {
+                continue;
+            }
+            if cf.ast_index.get().is_none() && !cf.content.contains(name) {
+                continue;
+            }
+            if cached_enums_index(cf).names.contains(name) {
+                found_anywhere = true;
+                matched_files.push(Arc::clone(cf));
+            }
         }
     }
 
@@ -711,18 +864,19 @@ pub fn evaluate_enum_constant(
     }
 
     let mut enums: HashMap<String, MacroDef> = HashMap::new();
-    for (cf, idx) in &matched_files {
-        let rel = cf
-            .path
-            .strip_prefix(workspace_root)
-            .or_else(|_| cf.path.strip_prefix(search_root))
-            .unwrap_or(&cf.path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        materialize_enum_groups(&idx.groups, Some(&rel), defines, &mut enums);
+    if let Some((ws, search_root, _)) = scanned.as_ref() {
+        for cf in &matched_files {
+            let idx = cached_enums_index(cf);
+            let rel = relative_slash_path(&cf.path, &[ws, search_root]);
+            let origin = SymbolOrigin::WorkspaceFile { rel_path: rel };
+            materialize_enum_groups(&idx.groups, &origin, defines, &mut enums);
+        }
+    }
+    if let Some(ref idx) = peer_idx {
+        materialize_enum_groups(&idx.groups, &SymbolOrigin::CurrentDocument, defines, &mut enums);
     }
     if let Some(ref idx) = snippet_idx {
-        materialize_enum_groups(&idx.groups, Some("当前代码块"), defines, &mut enums);
+        materialize_enum_groups(&idx.groups, &SymbolOrigin::CurrentSnippet, defines, &mut enums);
     }
 
     if !enums.contains_key(name) {
@@ -736,25 +890,41 @@ pub fn evaluate_enum_constant(
     if result.as_ref().is_some_and(|r| r.numeric_value.is_some()) {
         return result;
     }
-    // Cross-file enum dependency fallback: if this enumerator's expression referenced an enum
-    // declared in another project header, materialize the remaining enum files and re-evaluate.
+
+    // Cross-file / cross-block enum dependency fallback
     let mut all_enums = HashMap::new();
-    for cf in scanned.files.iter() {
-        if !cf.has_enum {
-            continue;
+    if let Some((ws, search_root, ref sc)) = scanned {
+        for cf in sc.files.iter() {
+            if !cf.has_enum {
+                continue;
+            }
+            let idx = cached_enums_index(cf);
+            let rel = relative_slash_path(&cf.path, &[ws, search_root]);
+            let origin = SymbolOrigin::WorkspaceFile { rel_path: rel };
+            materialize_enum_groups(&idx.groups, &origin, defines, &mut all_enums);
         }
-        let idx = cached_enums_for_file(cf);
-        let rel = cf
-            .path
-            .strip_prefix(workspace_root)
-            .or_else(|_| cf.path.strip_prefix(search_root))
-            .unwrap_or(&cf.path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        materialize_enum_groups(&idx.groups, Some(&rel), defines, &mut all_enums);
     }
-    if let Some(idx) = snippet_idx {
-        materialize_enum_groups(&idx.groups, Some("当前代码块"), defines, &mut all_enums);
+    if let Some(peer) = peer_code {
+        if peer.contains("enum") {
+            let idx = peer_idx.unwrap_or_else(|| extract_raw_enums_from_source(peer));
+            materialize_enum_groups(
+                &idx.groups,
+                &SymbolOrigin::CurrentDocument,
+                defines,
+                &mut all_enums,
+            );
+        }
+    }
+    if let Some(code) = current_code {
+        if code.contains("enum") {
+            let idx = snippet_idx.unwrap_or_else(|| extract_raw_enums_from_source(code));
+            materialize_enum_groups(
+                &idx.groups,
+                &SymbolOrigin::CurrentSnippet,
+                defines,
+                &mut all_enums,
+            );
+        }
     }
     let full_lookup = CombinedLookup {
         primary: &all_enums,
@@ -763,17 +933,38 @@ pub fn evaluate_enum_constant(
     evaluate_macro_lookup(name, &full_lookup).or(result)
 }
 
+fn normalize_macro_rel_path(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./");
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
 /// Start a translation unit with external macros only. The directive scanner
 /// applies the open buffer's defines in order, including its own header guard.
 pub fn file_predefines(
     project: Arc<HashMap<String, MacroDef>>,
     path: &str,
 ) -> Arc<HashMap<String, MacroDef>> {
-    if !project.values().any(|def| def.source_file.as_deref() == Some(path)) {
+    let target = normalize_macro_rel_path(path);
+    let matches_file = |def: &MacroDef| -> bool {
+        if let SymbolOrigin::WorkspaceFile { ref rel_path } = def.origin {
+            if normalize_macro_rel_path(rel_path) == target {
+                return true;
+            }
+        }
+        def.source_file
+            .as_deref()
+            .is_some_and(|sf| normalize_macro_rel_path(sf) == target)
+    };
+    if !project.values().any(matches_file) {
         return project;
     }
     let mut external = project;
-    Arc::make_mut(&mut external).retain(|_, def| def.source_file.as_deref() != Some(path));
+    Arc::make_mut(&mut external).retain(|_, def| !matches_file(def));
     external
 }
 
@@ -810,10 +1001,11 @@ pub fn find_inactive_regions(
             continue;
         }
         let rest = trimmed.trim_start_matches('#').trim();
-        let (directive, arg) = match rest.find(char::is_whitespace) {
-            Some(pos) => (&rest[..pos], strip_line_comment(&rest[pos..]).trim()),
-            None => (rest, ""),
+        let (directive, arg_owned) = match rest.find(char::is_whitespace) {
+            Some(pos) => (&rest[..pos], strip_line_comment(&rest[pos..]).trim().to_string()),
+            None => (rest, String::new()),
         };
+        let arg = arg_owned.as_str();
 
         match directive {
             "ifdef" | "ifndef" | "if" => {
@@ -913,7 +1105,8 @@ pub fn find_inactive_regions(
                             name: item.name,
                             params: item.params,
                             body: item.body,
-                            source_file: Some("当前代码块".to_string()),
+                            origin: SymbolOrigin::CurrentSnippet,
+                            source_file: None,
                             source_line: Some(line_no),
                         }),
                     );
@@ -1367,7 +1560,14 @@ impl<'a> ExprParser<'a> {
             }
             Some(Tok::Tilde) => {
                 self.next();
-                Some(!(self.parse_unary()?) & 0xFFFF_FFFF)
+                let v = self.parse_unary()?;
+                // Preserve 32-bit unsigned register mask ergonomics for 0..=u32::MAX (e.g. `~(1U << 3)` -> `0xFFFF_FFF7`),
+                // while keeping full 64-bit precision for negative or >32-bit values (e.g. `~(1ULL << 40)`).
+                if (0..=u32::MAX as i128).contains(&v) {
+                    Some((!v) & 0xFFFF_FFFF)
+                } else {
+                    Some(!v)
+                }
             }
             Some(Tok::Bang) => {
                 self.next();
@@ -1484,6 +1684,7 @@ typedef enum {
                 name: "USE_HAL_DRIVER".to_string(),
                 params: None,
                 body: "1".to_string(),
+                origin: SymbolOrigin::CliDefine,
                 source_file: None,
                 source_line: None,
             },
@@ -1506,5 +1707,35 @@ typedef enum {
         assert_eq!(inactive[0].end_line, 3);
         assert_eq!(inactive[1].start_line, 8);
         assert_eq!(inactive[1].end_line, 8);
+    }
+
+    #[test]
+    fn preserves_string_urls_inline_block_comments_64bit_not_and_normalized_predefines() {
+        let src = r#"
+#define API_URL "https://example.com/v1" // trailing comment
+#define INLINE_VAL /* offset */ 42U /* end */
+#define BIT40 (1ULL << 40)
+#define MASK64 (~BIT40)
+#define MASK32 (~(1U << 3))
+"#;
+        let mut defs = HashMap::new();
+        parse_defines_from_source(src, Some("inc/cfg.h"), &mut defs);
+
+        let url = evaluate_macro("API_URL", &defs).unwrap();
+        assert_eq!(url.raw_body, "\"https://example.com/v1\"");
+
+        let val = evaluate_macro("INLINE_VAL", &defs).unwrap();
+        assert_eq!(val.numeric_value, Some(42));
+
+        let m32 = evaluate_macro("MASK32", &defs).unwrap();
+        assert_eq!(m32.numeric_value, Some(0xFFFF_FFF7));
+
+        let m64 = evaluate_macro("MASK64", &defs).unwrap();
+        assert_eq!(m64.numeric_value, Some(!(1i64 << 40)));
+
+        // Windows backslash / `./` path normalization in file_predefines
+        let shared = Arc::new(defs);
+        let stripped = file_predefines(Arc::clone(&shared), r".\inc\cfg.h");
+        assert!(!stripped.contains_key("INLINE_VAL"));
     }
 }

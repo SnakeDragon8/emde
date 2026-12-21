@@ -1,0 +1,341 @@
+import {
+  closeHistory,
+  redo,
+  redoNoScroll,
+  undo,
+  undoNoScroll,
+} from "prosemirror-history";
+import type { Node as PMNode } from "prosemirror-model";
+import type { EditorView } from "prosemirror-view";
+import {
+  focusDriftDrawerForAnchor,
+  getCodeBlockViewForDom,
+  syncAllDriftedCodeBlocks,
+  syncSingleDriftAnchor,
+} from "@/codeblock/CodeBlockNodeView";
+import { findHeadingPosByFragment } from "@/utils/linkTarget";
+import { scrollElementWithinContainer } from "@/utils/scrollWithin";
+import { extractOutline, flashElement, pmSearchKey } from "./editorPlugins";
+import {
+  getBlockSource,
+  parseMarkdownToDoc,
+  type RoundtripContext,
+} from "./markdownRoundtrip";
+import { emdeSchema } from "./schema";
+import type { SlashMenuState } from "./SlashMenu";
+
+export interface ProseMirrorEditorHandle {
+  scrollToPos: (pos: number) => void;
+  scrollToLine: (lineNo: number, opts?: { instant?: boolean; flash?: boolean }) => void;
+  scrollToHeading: (fragment: string) => boolean;
+  extractDiagramAtPos: (pos: number, markdownImageRef: string) => void;
+  restoreInlineAtPos: (pos: number, htmlSource: string) => void;
+  convertToHexBlockAtPos: (pos: number, rawText: string) => void;
+  setSearch: (query: string, activeIndex: number) => number;
+  replaceCurrent: (replacement: string) => number;
+  replaceAll: (replacement: string) => number;
+  clearSearch: () => void;
+  applyMarkdownUndoable: (nextMarkdown: string) => void;
+  insertImage: (src: string, alt: string) => void;
+  undo: (opts?: { preserveScroll?: boolean }) => boolean;
+  redo: (opts?: { preserveScroll?: boolean }) => boolean;
+  focus: () => void;
+  focusDriftAnchor: (src: string, locatorLabel: string) => boolean;
+  syncSingleDriftAnchor: (src: string, locatorLabel: string) => boolean;
+  syncAllDrifted: () => number;
+}
+
+function countTextLines(text: string): number {
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+export function executeSlashCommandOnView(
+  view: EditorView,
+  st: SlashMenuState,
+  commandId: string
+): void {
+  let tr = view.state.tr.delete(st.from, st.to);
+  const $pos = tr.doc.resolve(st.from);
+  const blockStart = $pos.before($pos.depth);
+  const blockEnd = $pos.after($pos.depth);
+  const emptyParagraph =
+    $pos.parent.type === emdeSchema.nodes.paragraph && $pos.parent.content.size === 0;
+
+  const insertBlock = (node: PMNode) => {
+    if (emptyParagraph) {
+      tr = tr.replaceWith(blockStart, blockEnd, node);
+    } else {
+      tr = tr.insert(blockEnd, node);
+    }
+  };
+
+  if (commandId === "code") {
+    insertBlock(
+      emdeSchema.nodes.code_block.create({ language: "c", info: "c", fence: "```", live: false })
+    );
+  } else if (commandId === "math") {
+    insertBlock(emdeSchema.nodes.math_block.create({ latex: "f(x) = a x + b" }));
+  } else if (commandId === "mermaid") {
+    insertBlock(
+      emdeSchema.nodes.code_block.create(
+        { language: "mermaid", info: "mermaid", fence: "```", live: false },
+        [emdeSchema.text("flowchart LR\n  A[开始] --> B[处理] --> C[完成]")]
+      )
+    );
+  } else if (commandId === "html") {
+    insertBlock(
+      emdeSchema.nodes.code_block.create(
+        { language: "html", info: "html live", fence: "```", live: true },
+        [
+          emdeSchema.text(
+            '<!doctype html><html><body style="margin:0;padding:12px;font-family:sans-serif;background:var(--emde-bg);color:var(--emde-fg)"><div>交互卡片</div></body></html>'
+          ),
+        ]
+      )
+    );
+  } else if (commandId === "table") {
+    const th = (t: string) =>
+      emdeSchema.nodes.table_header.create(
+        null,
+        emdeSchema.nodes.paragraph.create(null, emdeSchema.text(t))
+      );
+    const td = (t: string) =>
+      emdeSchema.nodes.table_cell.create(
+        null,
+        emdeSchema.nodes.paragraph.create(null, emdeSchema.text(t))
+      );
+    const tableNode = emdeSchema.nodes.table.create(null, [
+      emdeSchema.nodes.table_row.create(null, [th("字段"), th("说明"), th("备注")]),
+      emdeSchema.nodes.table_row.create(null, [td("REG_A"), td("示例"), td("-")]),
+      emdeSchema.nodes.table_row.create(null, [td("REG_B"), td("示例"), td("-")]),
+    ]);
+    insertBlock(tableNode);
+  } else if (commandId === "h2" || commandId === "h3") {
+    tr = tr.setBlockType(blockStart + 1, blockEnd - 1, emdeSchema.nodes.heading, {
+      level: commandId === "h2" ? 2 : 3,
+    });
+  } else if (commandId === "todo") {
+    const li = emdeSchema.nodes.list_item.create(
+      { checked: false },
+      emdeSchema.nodes.paragraph.create()
+    );
+    insertBlock(emdeSchema.nodes.bullet_list.create(null, [li]));
+  } else if (commandId === "quote") {
+    insertBlock(emdeSchema.nodes.blockquote.create(null, emdeSchema.nodes.paragraph.create()));
+  } else if (commandId === "callout-note") {
+    insertBlock(
+      emdeSchema.nodes.blockquote.create({ callout: "note" }, emdeSchema.nodes.paragraph.create())
+    );
+  } else if (commandId === "callout-warning") {
+    insertBlock(
+      emdeSchema.nodes.blockquote.create(
+        { callout: "warning" },
+        emdeSchema.nodes.paragraph.create()
+      )
+    );
+  } else if (commandId === "hr") {
+    insertBlock(emdeSchema.nodes.horizontal_rule.create());
+  }
+
+  view.dispatch(tr.scrollIntoView());
+  view.focus();
+}
+
+export function createProseMirrorEditorHandle(opts: {
+  view: EditorView;
+  getScrollContainer: () => HTMLElement | null;
+  setRoundtripCtx: (nextCtx: RoundtripContext) => void;
+}): ProseMirrorEditorHandle {
+  const { view, getScrollContainer, setRoundtripCtx } = opts;
+  return {
+    scrollToPos(pos: number) {
+      const domInfo = view.domAtPos(Math.min(pos + 1, view.state.doc.content.size));
+      const el = domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
+      scrollElementWithinContainer(el, getScrollContainer(), {
+        block: "start",
+        behavior: "smooth",
+      });
+      flashElement(el);
+    },
+    scrollToHeading(fragment: string): boolean {
+      const headings = extractOutline(view.state.doc);
+      const pos = findHeadingPosByFragment(headings, fragment);
+      if (pos === null) return false;
+      const domInfo = view.domAtPos(Math.min(pos + 1, view.state.doc.content.size));
+      const el = domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
+      scrollElementWithinContainer(el, getScrollContainer(), {
+        block: "start",
+        behavior: "smooth",
+      });
+      flashElement(el);
+      return true;
+    },
+    scrollToLine(lineNo: number, scrollOpts?: { instant?: boolean; flash?: boolean }) {
+      // Map 1-based markdown line number to corresponding top-level ProseMirror block
+      let currentLine = 1;
+      let targetPos = 0;
+      let targetBlockStart = 1;
+      let targetChild: PMNode | null = null;
+      let pos = 0;
+      for (let i = 0; i < view.state.doc.childCount; i++) {
+        const child = view.state.doc.child(i);
+        const raw = getBlockSource(child);
+        const blockLines = countTextLines(raw);
+        const endLine = currentLine + blockLines - 1;
+        targetPos = pos;
+        targetBlockStart = currentLine;
+        targetChild = child;
+        if (lineNo <= endLine) break;
+        const nextChild = i + 1 < view.state.doc.childCount ? view.state.doc.child(i + 1) : null;
+        const tight =
+          child.type === emdeSchema.nodes.html_comment &&
+          nextChild?.type === emdeSchema.nodes.code_block;
+        currentLine = endLine + (tight ? 1 : 2);
+        pos += child.nodeSize;
+      }
+      const nodeDom = view.nodeDOM(targetPos);
+      // For fenced code blocks, delegate directly to CodeMirror's native line-height model
+      // so virtualized off-screen lines scroll accurately instead of indexing `.cm-line` DOM nodes.
+      if (targetChild?.type === emdeSchema.nodes.code_block && nodeDom instanceof HTMLElement) {
+        const innerLine = Math.max(1, lineNo - targetBlockStart);
+        const cbView = getCodeBlockViewForDom(nodeDom);
+        if (cbView?.scrollToCodeLine(innerLine, getScrollContainer(), scrollOpts)) {
+          return;
+        }
+      }
+      const el: HTMLElement | null =
+        nodeDom instanceof HTMLElement
+          ? nodeDom
+          : view.domAtPos(Math.min(targetPos + 1, view.state.doc.content.size)).node.parentElement;
+      scrollElementWithinContainer(el, getScrollContainer(), {
+        block: "center",
+        behavior: scrollOpts?.instant ? "auto" : "smooth",
+      });
+      if (scrollOpts?.flash !== false) {
+        flashElement(el);
+      }
+    },
+    extractDiagramAtPos(pos: number, markdownImageRef: string) {
+      const node = view.state.doc.nodeAt(pos);
+      if (!node || node.type !== emdeSchema.nodes.code_block) return;
+      const match = markdownImageRef.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      if (!match) return;
+      const alt = match[1];
+      const src = match[2];
+      const emdeMatch = src.match(/#emde=([^&#\s]+)$/);
+      const diagramNode = emdeSchema.nodes.diagram_embed.create({
+        alt,
+        src,
+        emdeFile: emdeMatch ? emdeMatch[1] : "",
+      });
+      const tr = closeHistory(view.state.tr.replaceWith(pos, pos + node.nodeSize, diagramNode));
+      view.dispatch(tr);
+    },
+    restoreInlineAtPos(pos: number, htmlSource: string) {
+      const node = view.state.doc.nodeAt(pos);
+      if (!node || node.type !== emdeSchema.nodes.diagram_embed) return;
+      const codeNode = emdeSchema.nodes.code_block.create(
+        { language: "html", info: "html live", fence: "```", live: true },
+        htmlSource ? [emdeSchema.text(htmlSource)] : []
+      );
+      view.dispatch(closeHistory(view.state.tr.replaceWith(pos, pos + node.nodeSize, codeNode)));
+    },
+    convertToHexBlockAtPos(pos: number, rawText: string) {
+      const $pos = view.state.doc.resolve(Math.min(pos, view.state.doc.content.size));
+      const start = $pos.before($pos.depth || 1);
+      const end = $pos.after($pos.depth || 1);
+      const hexNode = emdeSchema.nodes.code_block.create(
+        { language: "hex", info: "hex", fence: "```", live: false },
+        emdeSchema.text(rawText)
+      );
+      const tr = view.state.tr.replaceWith(start, end, hexNode);
+      view.dispatch(tr);
+    },
+    setSearch(query: string, activeIndex: number): number {
+      const tr = view.state.tr.setMeta(pmSearchKey, { query, activeIndex });
+      view.dispatch(tr);
+      const searchState = pmSearchKey.getState(view.state);
+      if (searchState && searchState.activeIndex >= 0) {
+        const match = searchState.matches[searchState.activeIndex];
+        if (match) {
+          const domInfo = view.domAtPos(match.from);
+          const el = domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
+          scrollElementWithinContainer(el, getScrollContainer(), {
+            block: "center",
+            behavior: "smooth",
+          });
+        }
+      }
+      return searchState?.matches.length ?? 0;
+    },
+    replaceCurrent(replacement: string): number {
+      const st = pmSearchKey.getState(view.state);
+      if (!st || st.activeIndex < 0 || !st.matches[st.activeIndex]) return 0;
+      const m = st.matches[st.activeIndex];
+      const tr = view.state.tr.insertText(replacement, m.from, m.to);
+      tr.setMeta(pmSearchKey, { query: st.query, activeIndex: st.activeIndex });
+      view.dispatch(tr);
+      return pmSearchKey.getState(view.state)?.matches.length ?? 0;
+    },
+    replaceAll(replacement: string): number {
+      const st = pmSearchKey.getState(view.state);
+      if (!st || st.matches.length === 0) return 0;
+      let tr = view.state.tr;
+      // Apply in reverse document order so earlier positions stay exact in ONE undoable transaction
+      for (let i = st.matches.length - 1; i >= 0; i--) {
+        const m = st.matches[i];
+        tr = tr.insertText(replacement, m.from, m.to);
+      }
+      tr.setMeta(pmSearchKey, { query: st.query, activeIndex: 0 });
+      view.dispatch(tr);
+      return st.matches.length;
+    },
+    clearSearch() {
+      view.dispatch(view.state.tr.setMeta(pmSearchKey, { query: "", activeIndex: -1 }));
+    },
+    applyMarkdownUndoable(nextMarkdown: string) {
+      const { doc: nextDoc, ctx: nextCtx } = parseMarkdownToDoc(nextMarkdown);
+      setRoundtripCtx(nextCtx);
+      const tr = closeHistory(
+        view.state.tr.replaceWith(0, view.state.doc.content.size, nextDoc.content)
+      );
+      view.dispatch(tr);
+      view.focus();
+    },
+    insertImage(src: string, alt: string) {
+      const imgNode = emdeSchema.nodes.image.create({ src, alt });
+      view.dispatch(view.state.tr.replaceSelectionWith(imgNode).scrollIntoView());
+      view.focus();
+    },
+    undo(undoOpts?: { preserveScroll?: boolean }): boolean {
+      const applied = (undoOpts?.preserveScroll ? undoNoScroll : undo)(view.state, view.dispatch);
+      if (applied && !undoOpts?.preserveScroll) {
+        view.focus();
+      }
+      return applied;
+    },
+    redo(redoOpts?: { preserveScroll?: boolean }): boolean {
+      const applied = (redoOpts?.preserveScroll ? redoNoScroll : redo)(view.state, view.dispatch);
+      if (applied && !redoOpts?.preserveScroll) {
+        view.focus();
+      }
+      return applied;
+    },
+    focus() {
+      view.focus();
+    },
+    focusDriftAnchor(src: string, locatorLabel: string): boolean {
+      return focusDriftDrawerForAnchor(src, locatorLabel, view);
+    },
+    syncSingleDriftAnchor(src: string, locatorLabel: string): boolean {
+      return syncSingleDriftAnchor(src, locatorLabel, view);
+    },
+    syncAllDrifted(): number {
+      return syncAllDriftedCodeBlocks(view);
+    },
+  };
+}

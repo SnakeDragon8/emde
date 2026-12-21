@@ -3,6 +3,7 @@ import type { Node as PMNode } from "prosemirror-model";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
 import { emdeSchema } from "./schema";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
+import { isSourceAnchorComment, parseSourceAnchorMeta } from "@/utils/anchorComment";
 
 export type ChipKind =
   | "math_inline"
@@ -40,7 +41,7 @@ function nodeTypeToChipKind(node: PMNode): ChipKind | null {
   if (node.type === emdeSchema.nodes.diagram_embed) return "diagram_embed";
   if (
     node.type === emdeSchema.nodes.html_comment &&
-    /emde:src=/.test(String(node.attrs.content || ""))
+    isSourceAnchorComment(String(node.attrs.content || ""))
   ) {
     return "source_anchor";
   }
@@ -86,13 +87,9 @@ export function getChipCopyText(doc: PMNode, chip: ChipSelectionState): string {
   }
   if (chip.kind === "source_anchor") {
     const raw = String(node.attrs.content || "");
-    const src = raw.match(/emde:src="([^"]+)"/)?.[1];
-    const sym = raw.match(/symbol="([^"]+)"/)?.[1];
-    const reg = raw.match(/region="([^"]+)"/)?.[1];
-    const lines = raw.match(/lines="([^"]+)"/)?.[1];
-    if (src) {
-      const target = sym ? sym : reg ? `#${reg}` : lines ? `L${lines}` : "";
-      return target ? `${src} › ${target}` : src;
+    const meta = parseSourceAnchorMeta(raw);
+    if (meta) {
+      return meta.locatorLabel ? `${meta.src} › ${meta.locatorLabel}` : meta.src;
     }
     return raw;
   }
@@ -146,23 +143,36 @@ export function copyActiveChip(view: EditorView, clipboardEvent?: ClipboardEvent
   if (!chip) return false;
 
   const plain = getChipCopyText(view.state.doc, chip);
+  const node = view.state.doc.nodeAt(chip.from);
+  let richHtml: string | null = null;
+  if (chip.kind === "math_inline") {
+    const latex = String(node?.attrs.latex || "");
+    richHtml = `<span data-emde-math-inline="true" data-latex="${escapeHtmlAttr(latex)}">${escapeHtmlAttr(latex)}</span>`;
+  } else if (chip.kind === "math_block") {
+    const latex = String(node?.attrs.latex || "");
+    richHtml = `<div data-emde-math-block="true" data-latex="${escapeHtmlAttr(latex)}">${escapeHtmlAttr(latex)}</div>`;
+  }
+
   if (clipboardEvent?.clipboardData) {
     clipboardEvent.preventDefault();
     clipboardEvent.clipboardData.setData("text/plain", plain);
-    const node = view.state.doc.nodeAt(chip.from);
-    if (chip.kind === "math_inline") {
-      const latex = String(node?.attrs.latex || "");
-      clipboardEvent.clipboardData.setData(
-        "text/html",
-        `<span data-emde-math-inline="true" data-latex="${escapeHtmlAttr(latex)}">${escapeHtmlAttr(latex)}</span>`
-      );
-    } else if (chip.kind === "math_block") {
-      const latex = String(node?.attrs.latex || "");
-      clipboardEvent.clipboardData.setData(
-        "text/html",
-        `<div data-emde-math-block="true" data-latex="${escapeHtmlAttr(latex)}">${escapeHtmlAttr(latex)}</div>`
-      );
+    if (richHtml) {
+      clipboardEvent.clipboardData.setData("text/html", richHtml);
     }
+  } else if (
+    richHtml &&
+    typeof ClipboardItem !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.write === "function"
+  ) {
+    void navigator.clipboard
+      .write([
+        new ClipboardItem({
+          "text/plain": new Blob([plain], { type: "text/plain" }),
+          "text/html": new Blob([richHtml], { type: "text/html" }),
+        }),
+      ])
+      .catch(() => writeClipboardSafe(plain));
   } else {
     writeClipboardSafe(plain);
   }
@@ -192,7 +202,6 @@ export function copyChipAtPos(view: EditorView, pos: number): boolean {
  * Inline code (`code` mark) belongs strictly to Class-A text flow so it is always directly editable.
  */
 export function createChipSelectionPlugin(): Plugin<ChipSelectionState | null> {
-  let lastDomCopyAt = 0;
   return new Plugin<ChipSelectionState | null>({
     key: chipSelectionKey,
     state: {
@@ -252,15 +261,9 @@ export function createChipSelectionPlugin(): Plugin<ChipSelectionState | null> {
         const isMod = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
         const key = event.key.toLowerCase();
         if (isMod && key === "c") {
-          const pressedAt = Date.now();
-          window.setTimeout(() => {
-            if (lastDomCopyAt >= pressedAt) return;
-            const cur = getChipSelection(view.state);
-            if (cur && cur.from === chip.from && cur.to === chip.to) {
-              copyActiveChip(view);
-            }
-          }, 20);
-          return false;
+          event.preventDefault();
+          copyActiveChip(view);
+          return true;
         }
         if (event.key === "Escape") {
           clearChipSelection(view);
@@ -272,7 +275,6 @@ export function createChipSelectionPlugin(): Plugin<ChipSelectionState | null> {
         copy(view, event) {
           const chip = getChipSelection(view.state);
           if (!chip) return false;
-          lastDomCopyAt = Date.now();
           return copyActiveChip(view, event as ClipboardEvent);
         },
         cut(view, event) {

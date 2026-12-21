@@ -18,3 +18,11 @@ export interface ContextScrollMemory {
   lastFlashedFocusKey: string;
   prevRelPath: string;
 }
+
+export function buildContextFocusKey(
+  entry: ContextWindowEntry,
+  historyIndex: number,
+  focusSeq?: number
+): string {
+  return `${entry.location.relPath}:${entry.location.startLine}:${entry.location.name}:${historyIndex}:${focusSeq ?? 0}`;
+}

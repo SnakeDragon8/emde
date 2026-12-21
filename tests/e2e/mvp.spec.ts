@@ -888,6 +888,7 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
 
   test("Phase 2: supports source anchor drift diff + undoable sync, macro expansion, inactive #if dimming, Context Window, C struct layout & external hunk review", async ({
     page,
+    workspace,
   }) => {
 
     await page.goto("/");
@@ -1392,15 +1393,11 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await page.keyboard.press("End");
     await page.keyboard.type(" LOCAL");
     // Simulate external disk write on the now-dirty document
-    await page.evaluate(() => {
-      const mock = (window as unknown as { __EMDE_MOCK__?: { files: Map<string, string>; simulateExternalWrite: (p: string, c: string) => void } }).__EMDE_MOCK__;
-      if (!mock) return;
-      const cur = mock.files.get("docs/code_semantics_demo.md") || "";
-      mock.simulateExternalWrite(
-        "docs/code_semantics_demo.md",
-        `${cur}\n\n## 3. 外部新增验证节\n\n来自外部脚本写入。\n`
-      );
-    });
+    const curDisk = await workspace.readFile("docs/code_semantics_demo.md");
+    await workspace.externalWrite(
+      "docs/code_semantics_demo.md",
+      `${curDisk}\n\n## 3. 外部新增验证节\n\n来自外部脚本写入。\n`
+    );
     const reviewBtn = page.getByTestId("toast-host").getByRole("button", { name: "按块审查" });
     await expect(reviewBtn).toBeVisible();
     await reviewBtn.click();

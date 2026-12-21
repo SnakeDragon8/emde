@@ -1,5 +1,5 @@
 use crate::{
-    cache::{get_or_load_file, scan_project_files, CachedFile},
+    cache::{get_or_load_file, normalize_cache_path, scan_project_files, CachedFile},
     clangd::LspDefinitionInfo,
     symbols::{is_asm_local_label, is_asm_path, is_linker_path},
     with_parser, SupportedLang,
@@ -673,6 +673,23 @@ pub fn find_references(
     find_references_scoped(root, project, name, locations, None)
 }
 
+fn rel_within_roots(path: &Path, ws_base: &Path, project_base: &Path) -> Option<String> {
+    let rel = if let Ok(r) = path.strip_prefix(ws_base) {
+        r.to_string_lossy().replace('\\', "/")
+    } else if project_base != ws_base {
+        let r = path.strip_prefix(project_base).ok()?;
+        let sub = r.to_string_lossy().replace('\\', "/");
+        if let Some(proj_name) = project_base.file_name().and_then(|n| n.to_str()) {
+            format!("{proj_name}/{sub}")
+        } else {
+            sub
+        }
+    } else {
+        return None;
+    };
+    Some(rel.trim_start_matches("./").to_string())
+}
+
 pub fn find_references_scoped(
     root: &Path,
     project: &Path,
@@ -684,22 +701,22 @@ pub fn find_references_scoped(
     if !valid_symbol(name) {
         return out;
     }
-    let Ok(base) = root.canonicalize() else {
+    let Ok(base) = root.canonicalize().map(|p| normalize_cache_path(&p)) else {
         return out;
     };
+    let project_base = project
+        .canonicalize()
+        .map(|p| normalize_cache_path(&p))
+        .unwrap_or_else(|_| base.clone());
     if is_asm_local_label(name) {
         if let Some(origin) = origin_file {
-            if let Ok(canon) = origin.canonicalize() {
-                if canon.starts_with(&base) && is_asm_path(&canon) {
-                    if let (Ok(rel), Some(cf)) = (canon.strip_prefix(&base), get_or_load_file(&canon))
-                    {
-                        scan_asm_or_ld_cached(
-                            &cf,
-                            &rel.to_string_lossy().replace('\\', "/"),
-                            name,
-                            true,
-                            &mut out,
-                        );
+            if let Ok(canon) = origin.canonicalize().map(|p| normalize_cache_path(&p)) {
+                if is_asm_path(&canon) {
+                    if let (Some(rel), Some(cf)) = (
+                        rel_within_roots(&canon, &base, &project_base),
+                        get_or_load_file(&canon),
+                    ) {
+                        scan_asm_or_ld_cached(&cf, &rel, name, true, &mut out);
                     }
                 }
             }
@@ -708,8 +725,11 @@ pub fn find_references_scoped(
     }
     let mut files = BTreeMap::<_, BTreeSet<_>>::new();
     for location in locations {
-        if let Ok(path) = Path::new(&location.file_path).canonicalize() {
-            if path.starts_with(&base) {
+        if let Ok(path) = Path::new(&location.file_path)
+            .canonicalize()
+            .map(|p| normalize_cache_path(&p))
+        {
+            if rel_within_roots(&path, &base, &project_base).is_some() {
                 files
                     .entry(path)
                     .or_default()
@@ -719,22 +739,14 @@ pub fn find_references_scoped(
     }
     let mut saw_local_c_def = false;
     for (path, positions) in files {
-        let rel = path
-            .strip_prefix(&base)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let Some(rel) = rel_within_roots(&path, &base, &project_base) else {
+            continue;
+        };
         if let Some(cf) = get_or_load_file(&path) {
             if scan_cached(&cf, &rel, name, Some(&positions), &mut out) {
                 saw_local_c_def = true;
             }
         }
-    }
-    let Ok(project) = project.canonicalize() else {
-        return out;
-    };
-    if !project.starts_with(&base) {
-        return out;
     }
     if !out.is_empty() {
         // clangd only indexes C/C++ AST declarations/expressions; append cross-language ASM,
@@ -744,12 +756,11 @@ pub fn find_references_scoped(
                 .iter()
                 .map(|r| (r.rel_path.clone(), r.line, r.col))
                 .collect();
-            let scanned = scan_project_files(&project, usize::MAX);
+            let scanned = scan_project_files(&project_base);
             for cf in scanned.ref_files.iter() {
-                let Ok(rel_p) = cf.path.strip_prefix(&base) else {
+                let Some(rel) = rel_within_roots(&cf.path, &base, &project_base) else {
                     continue;
                 };
-                let rel = rel_p.to_string_lossy().replace('\\', "/");
                 if is_asm_path(&cf.path) || is_linker_path(&cf.path) {
                     let mut extra = Vec::new();
                     scan_cached(cf, &rel, name, None, &mut extra);
@@ -771,16 +782,10 @@ pub fn find_references_scoped(
         }
         return out;
     }
-    let scanned = scan_project_files(&project, usize::MAX);
+    let scanned = scan_project_files(&project_base);
     for cf in scanned.ref_files.iter() {
-        if let Ok(rel) = cf.path.strip_prefix(&base) {
-            scan_cached(
-                cf,
-                &rel.to_string_lossy().replace('\\', "/"),
-                name,
-                None,
-                &mut out,
-            );
+        if let Some(rel) = rel_within_roots(&cf.path, &base, &project_base) {
+            scan_cached(cf, &rel, name, None, &mut out);
         }
     }
     out
@@ -980,5 +985,23 @@ unsigned test_asm(unsigned pm_val) {
         let pm_hits = find_references(root, root, "pm", &[]);
         let pm_lines: Vec<usize> = pm_hits.iter().map(|h| h.line).collect();
         assert_eq!(pm_lines, vec![3, 7, 10], "expected only C variable `pm`, got {pm_hits:?}");
+    }
+
+    #[test]
+    fn finds_references_in_external_sibling_project_root() {
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("docs");
+        let firmware = outer.path().join("firmware");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&firmware).unwrap();
+        fs::write(
+            firmware.join("motor.c"),
+            "void Motor_Run(void) {}\nvoid main_loop(void) { Motor_Run(); }\n",
+        )
+        .unwrap();
+
+        let hits = find_references(&ws, &firmware, "Motor_Run", &[]);
+        assert_eq!(hits.len(), 2, "external sibling projectRoot must yield references: {hits:?}");
+        assert!(hits.iter().all(|h| h.rel_path == "firmware/motor.c"));
     }
 }
