@@ -8,7 +8,7 @@ import type {
 import { References } from "./References";
 import type {
   AbiSpec,
-  ContextMenuAction,
+  ContextMenuEntry,
   F8HighlightEntry,
   InspectorSelection,
   MacroEvalResult,
@@ -71,7 +71,7 @@ interface RightInspectorProps {
   onClearContext: () => void;
   onRefreshProofread: () => void;
   onJumpIssueLine: (line: number) => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onClose: () => void;
 }
 

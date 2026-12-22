@@ -156,7 +156,7 @@ export function usePreferencesAndToasts() {
     rootEl.style.setProperty("--emde-doc-font-size", `${fontSize}px`);
     rootEl.style.setProperty("--emde-code-font-size", `${Math.max(12, fontSize - 1.5)}px`);
     rootEl.style.backgroundColor =
-      theme === "dark" ? "#14171d" : theme === "sepia" ? "#ede6d9" : "#f7f8fa";
+      theme === "dark" ? "#0b0b0c" : theme === "sepia" ? "#ede6d9" : "#f1f4f9";
     void bridge.setWindowTheme(theme);
     try {
       localStorage.setItem("emde:theme", theme);

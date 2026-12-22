@@ -101,18 +101,15 @@ export function buildSandboxedSrcdoc(
 
   const themeVars =
     effectivePalette === "dark"
-      ? `--emde-bg:#121419;--emde-surface:#171a22;--emde-fg:#dfe3ec;--emde-muted:#7f8798;--emde-border:#232834;--emde-accent:#58a6ff;`
+      ? `--emde-bg:#0f0f10;--emde-surface:#0a0a0b;--emde-fg:#d8d8d9;--emde-muted:#7e7e88;--emde-border:#242428;--emde-accent:#58a6ff;`
       : effectivePalette === "sepia"
       ? `--emde-bg:#f8f4ec;--emde-surface:#f0e9dc;--emde-fg:#2c261f;--emde-muted:#7a6f60;--emde-border:#e2d9c8;--emde-accent:#2c5d8f;`
-      : `--emde-bg:#fcfcfd;--emde-surface:#f5f7fa;--emde-fg:#1d2430;--emde-muted:#6e7787;--emde-border:#e6e8ee;--emde-accent:#2563eb;`;
+      : `--emde-bg:#f8fafc;--emde-surface:#f1f5f9;--emde-fg:#080a0f;--emde-muted:#525c6e;--emde-border:#dae2ec;--emde-accent:#2563eb;`;
 
   const colorScheme = effectivePalette === "dark" ? "dark" : "light";
   const baseBg = darkAdapt === "invert" ? "#ffffff" : "var(--emde-bg)";
 
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none';">`;
-
-  const darkSmoothing =
-    effectivePalette === "dark" ? "-webkit-font-smoothing: antialiased;" : "";
 
   const themeStyle = `<style data-emde-injected="true">
 :root {
@@ -128,7 +125,7 @@ html, body {
   color: var(--emde-fg);
   font-family: var(--emde-font-sans);
   text-rendering: optimizeLegibility;
-  ${darkSmoothing}
+  -webkit-font-smoothing: auto;
   overflow-x: auto;
 }
 button, input, select, textarea {

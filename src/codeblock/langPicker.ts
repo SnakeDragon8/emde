@@ -1,30 +1,38 @@
 import { registerBlockingOverlay } from "@/utils/overlayBus";
 
-export const LANGUAGE_PRESETS: Array<{ info: string; tag: string }> = [
-  { info: "c", tag: "C / 嵌入式" },
-  { info: "cpp", tag: "C++" },
-  { info: "asm", tag: "汇编 (ARM/RISC-V)" },
-  { info: "ld", tag: "链接脚本 (LD/SCT/ICF)" },
-  { info: "cmake", tag: "CMake" },
-  { info: "make", tag: "Makefile" },
-  { info: "dts", tag: "设备树 (DTS)" },
-  { info: "kconfig", tag: "Kconfig" },
-  { info: "verilog", tag: "Verilog / SV" },
-  { info: "rust", tag: "Rust" },
-  { info: "python", tag: "Python" },
-  { info: "bash", tag: "Shell" },
-  { info: "json", tag: "JSON" },
-  { info: "yaml", tag: "YAML" },
-  { info: "toml", tag: "TOML" },
-  { info: "ini", tag: "INI / CFG" },
-  { info: "diff", tag: "Diff / Patch" },
-  { info: "javascript", tag: "JavaScript" },
-  { info: "typescript", tag: "TypeScript" },
-  { info: "css", tag: "CSS" },
-  { info: "mermaid", tag: "流程图" },
-  { info: "html live", tag: "交互 HTML" },
-  { info: "svg live", tag: "矢量 SVG" },
-  { info: "text", tag: "纯文本" },
+export interface LanguagePreset {
+  info: string;
+  aliases?: string[];
+}
+
+export const LANGUAGE_PRESETS: LanguagePreset[] = [
+  { info: "c", aliases: ["h"] },
+  { info: "cpp", aliases: ["c++", "cc", "cxx", "hpp"] },
+  { info: "asm", aliases: ["s", "armasm", "gas"] },
+  { info: "ld", aliases: ["lds", "linker", "sct", "icf"] },
+  { info: "cmake" },
+  { info: "make", aliases: ["makefile", "mk"] },
+  { info: "dts", aliases: ["devicetree", "dtsi"] },
+  { info: "kconfig" },
+  { info: "verilog", aliases: ["sv", "systemverilog", "v"] },
+  { info: "rust", aliases: ["rs"] },
+  { info: "python", aliases: ["py"] },
+  { info: "bash", aliases: ["sh", "shell", "zsh"] },
+  { info: "json" },
+  { info: "yaml", aliases: ["yml"] },
+  { info: "toml" },
+  { info: "ini", aliases: ["cfg", "conf"] },
+  { info: "diff", aliases: ["patch"] },
+  { info: "javascript", aliases: ["js"] },
+  { info: "typescript", aliases: ["ts"] },
+  { info: "css" },
+  { info: "mermaid", aliases: ["mmd"] },
+  { info: "html" },
+  { info: "html live" },
+  { info: "svg" },
+  { info: "svg live" },
+  { info: "markdown", aliases: ["md"] },
+  { info: "text", aliases: ["txt", "plain"] },
 ];
 
 export interface OpenLangPickerOptions {
@@ -32,24 +40,64 @@ export interface OpenLangPickerOptions {
   currentInfo: string;
   onSelect: (nextInfoRaw: string) => void;
   onClosed: () => void;
+  /** Focus input synchronously on mount so rapid ` ```c<Enter> ` never drops a keystroke. */
+  immediateFocus?: boolean;
+  /** When true, pressing Enter on an empty input confirms plain text rather than selecting preset #0. */
+  emptySelectsPlain?: boolean;
+  /** Called when Escape dismisses the picker so focus can drop cleanly into the code editor. */
+  onDismissFocusCode?: () => void;
+  /** Called when Backspace is pressed on an empty input (lets a fresh empty fence revert to prose). */
+  onCancelEmpty?: () => void;
+}
+
+export function matchLanguagePresets(filter: string): LanguagePreset[] {
+  const q = filter.trim().toLowerCase();
+  if (!q) return LANGUAGE_PRESETS.slice();
+
+  const scored: Array<{ preset: LanguagePreset; rank: number; order: number }> = [];
+  LANGUAGE_PRESETS.forEach((preset, order) => {
+    const infoLower = preset.info.toLowerCase();
+    const aliases = preset.aliases ?? [];
+    if (infoLower === q) {
+      scored.push({ preset, rank: 0, order });
+    } else if (aliases.includes(q)) {
+      scored.push({ preset, rank: 1, order });
+    } else if (infoLower.startsWith(q)) {
+      scored.push({ preset, rank: 2, order });
+    } else if (aliases.some((a) => a.startsWith(q))) {
+      scored.push({ preset, rank: 3, order });
+    } else if (infoLower.includes(q)) {
+      scored.push({ preset, rank: 4, order });
+    }
+  });
+
+  scored.sort((a, b) => a.rank - b.rank || a.order - b.order);
+  const matched = scored.map((s) => s.preset);
+  if (!matched.some((p) => p.info.toLowerCase() === q)) {
+    matched.push({ info: q });
+  }
+  return matched;
 }
 
 export function openCodeBlockLangPicker(opts: OpenLangPickerOptions): () => void {
   let closed = false;
   let releaseOverlay: () => void = () => {};
+  let matched: LanguagePreset[] = [];
+  let activeIdx = 0;
+  let navigatedWithArrows = false;
   const rect = opts.anchorEl.getBoundingClientRect();
 
   const picker = document.createElement("div");
   picker.className = "emde-lang-picker";
   picker.setAttribute("data-testid", "lang-picker");
-  picker.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 190))}px`;
+  picker.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 140))}px`;
   const top =
     rect.bottom + 240 > window.innerHeight ? Math.max(46, rect.top - 235) : rect.bottom + 4;
   picker.style.top = `${top}px`;
 
   const input = document.createElement("input");
   input.type = "text";
-  input.placeholder = "筛选或输入语言…";
+  input.setAttribute("aria-label", "语言");
   input.value = "";
   picker.appendChild(input);
 
@@ -57,73 +105,123 @@ export function openCodeBlockLangPicker(opts: OpenLangPickerOptions): () => void
   list.className = "emde-lang-picker-list";
   picker.appendChild(list);
 
-  const close = () => {
+  const close = (focusCode = false) => {
     if (closed) return;
     closed = true;
     opts.onClosed();
     releaseOverlay();
     document.removeEventListener("mousedown", onOutsideDown, true);
     picker.remove();
+    if (focusCode) {
+      opts.onDismissFocusCode?.();
+    }
   };
-  releaseOverlay = registerBlockingOverlay("lang-picker", { onEscape: close });
+  releaseOverlay = registerBlockingOverlay("lang-picker", { onEscape: () => close(true) });
 
   const applyLang = (nextInfoRaw: string) => {
-    close();
+    close(false);
     opts.onSelect(nextInfoRaw);
+  };
+
+  const syncActiveHighlight = () => {
+    const buttons = list.querySelectorAll<HTMLButtonElement>(".emde-lang-option");
+    buttons.forEach((btn, idx) => {
+      const isActive = idx === activeIdx;
+      btn.classList.toggle("active", isActive);
+      if (isActive && navigatedWithArrows) {
+        btn.scrollIntoView({ block: "nearest" });
+      }
+    });
   };
 
   const renderOptions = (filter: string) => {
     list.innerHTML = "";
-    const q = filter.trim().toLowerCase();
-    const matched = LANGUAGE_PRESETS.filter(
-      (p) => !q || p.info.includes(q) || p.tag.toLowerCase().includes(q)
-    );
-    if (q && !matched.some((p) => p.info === q)) {
-      matched.unshift({ info: q, tag: "自定义" });
+    matched = matchLanguagePresets(filter);
+    const q = filter.trim();
+    if (q) {
+      activeIdx = 0;
+    } else {
+      const curIdx = matched.findIndex((p) => p.info === opts.currentInfo);
+      activeIdx = curIdx >= 0 ? curIdx : 0;
     }
-    for (const preset of matched) {
+    navigatedWithArrows = false;
+
+    matched.forEach((preset, idx) => {
       const opt = document.createElement("button");
       opt.type = "button";
-      opt.className = `emde-lang-option ${preset.info === opts.currentInfo ? "active" : ""}`;
-      const nameSpan = document.createElement("span");
-      nameSpan.textContent = preset.info;
-      const tagSpan = document.createElement("span");
-      tagSpan.className = "emde-lang-option-tag";
-      tagSpan.textContent = preset.tag;
-      opt.append(nameSpan, tagSpan);
+      opt.className = `emde-lang-option ${idx === activeIdx ? "active" : ""}`;
+      opt.textContent = preset.info;
+      opt.addEventListener("mouseenter", () => {
+        activeIdx = idx;
+        syncActiveHighlight();
+      });
       opt.addEventListener("mousedown", (e) => {
         e.preventDefault();
         e.stopPropagation();
         applyLang(preset.info);
       });
       list.appendChild(opt);
-    }
+    });
   };
 
   renderOptions("");
   input.addEventListener("input", () => renderOptions(input.value));
   input.addEventListener("keydown", (ev) => {
     ev.stopPropagation();
-    if (ev.key === "Enter") {
+    if (ev.isComposing) return;
+    if (ev.key === "ArrowDown") {
       ev.preventDefault();
-      const firstBtn = list.querySelector<HTMLButtonElement>(".emde-lang-option");
-      if (input.value.trim()) applyLang(input.value);
-      else if (firstBtn) firstBtn.dispatchEvent(new MouseEvent("mousedown"));
+      if (matched.length > 0) {
+        navigatedWithArrows = true;
+        activeIdx = (activeIdx + 1) % matched.length;
+        syncActiveHighlight();
+      }
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (matched.length > 0) {
+        navigatedWithArrows = true;
+        activeIdx = (activeIdx - 1 + matched.length) % matched.length;
+        syncActiveHighlight();
+      }
+    } else if (ev.key === "Enter" || ev.key === "Tab") {
+      ev.preventDefault();
+      const raw = input.value.trim();
+      if (raw) {
+        applyLang(matched[activeIdx]?.info ?? raw);
+      } else if (navigatedWithArrows && matched[activeIdx]) {
+        applyLang(matched[activeIdx].info);
+      } else if (opts.emptySelectsPlain) {
+        applyLang("text");
+      } else if (matched[activeIdx]) {
+        applyLang(matched[activeIdx].info);
+      } else {
+        close(true);
+      }
+    } else if (ev.key === "Backspace" && input.value.length === 0 && opts.onCancelEmpty) {
+      ev.preventDefault();
+      close(false);
+      opts.onCancelEmpty();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
-      close();
+      close(true);
     }
   });
 
   const onOutsideDown = (ev: MouseEvent) => {
     if (!picker.contains(ev.target as Node) && ev.target !== opts.anchorEl) {
-      close();
+      close(false);
     }
   };
 
   document.body.appendChild(picker);
   document.addEventListener("mousedown", onOutsideDown, true);
-  requestAnimationFrame(() => input.focus());
+  if (opts.immediateFocus) {
+    input.focus({ preventScroll: true });
+  } else {
+    requestAnimationFrame(() => {
+      if (!closed) input.focus({ preventScroll: true });
+    });
+  }
 
-  return close;
+  return () => close(false);
 }

@@ -15,20 +15,58 @@ export interface InputMethodState {
 }
 export type ReadingWidth = "standard" | "wide";
 
-export interface ContextMenuAction {
+export type ContextMenuIconId =
+  | "cut"
+  | "copy"
+  | "paste"
+  | "delete"
+  | "bold"
+  | "italic"
+  | "code"
+  | "link"
+  | "quote"
+  | "ordered-list"
+  | "bullet-list"
+  | "task-list";
+
+export interface ContextMenuIconButton {
   id: string;
   label: string;
   shortcut?: string;
+  icon: ContextMenuIconId;
+  active?: boolean;
+  disabled?: boolean;
+  danger?: boolean;
+  run: () => void;
+}
+
+export interface ContextMenuAction {
+  kind?: "item";
+  id: string;
+  label: string;
+  shortcut?: string;
+  checked?: boolean;
   danger?: boolean;
   disabled?: boolean;
   dividerBefore?: boolean;
-  run: () => void;
+  submenu?: ContextMenuEntry[];
+  run?: () => void;
 }
+
+export interface ContextMenuIconRow {
+  kind: "icon-row";
+  id: string;
+  columns?: number;
+  dividerBefore?: boolean;
+  buttons: ContextMenuIconButton[];
+}
+
+export type ContextMenuEntry = ContextMenuAction | ContextMenuIconRow;
 
 export interface ContextMenuState {
   x: number;
   y: number;
-  items: ContextMenuAction[];
+  items: ContextMenuEntry[];
 }
 
 export interface WorkspaceConfig {

@@ -7,10 +7,12 @@ import {
   wrappingInputRule,
   InputRule,
 } from "prosemirror-inputrules";
+import { isInTable } from "prosemirror-tables";
 import type { Node as PMNode } from "prosemirror-model";
 import type { OutlineItem } from "@/types/emde";
 import { emdeSchema, normalizeCalloutKind } from "./schema";
 import { isImeComposing } from "./imeGuard";
+import { META_AUTO_FOCUS_CODE, META_AUTO_OPEN_LANG_PICKER } from "./typoraKeymap";
 
 export interface SearchState {
   query: string;
@@ -118,7 +120,10 @@ function markRule(regex: RegExp, markType: typeof emdeSchema.marks.strong): Inpu
     const tr = state.tr.delete(start, end);
     tr.insertText(inner, start);
     tr.addMark(start, start + inner.length, markType.create());
-    tr.removeStoredMark(markType);
+    const remainingMarks = (state.storedMarks ?? state.doc.resolve(start).marks()).filter(
+      (m) => m.type !== markType
+    );
+    tr.setStoredMarks(remainingMarks);
     return tr;
   });
 }
@@ -134,12 +139,25 @@ export function buildImeSafeInputRules(): Plugin {
   const taskItemRule = new InputRule(/^\s*[-+*]\s\[([ xX])\]\s$/, (state, match, start, end) => {
     const checked = match[1].toLowerCase() === "x";
     const $start = state.doc.resolve(start);
-    if ($start.parent.type !== emdeSchema.nodes.paragraph) return null;
+    if ($start.parent.type !== emdeSchema.nodes.paragraph || isInTable(state)) return null;
     const item = emdeSchema.nodes.list_item.create({ checked }, [
       emdeSchema.nodes.paragraph.create(),
     ]);
     const list = emdeSchema.nodes.bullet_list.create({ marker: "-" }, [item]);
     return state.tr.replaceWith($start.before(), Math.max($start.after(), end), list);
+  });
+
+  // Inside an existing bullet list item, typing `[ ] ` or `[x] ` converts that item to a task checkbox
+  const listCheckboxRule = new InputRule(/^\[([ xX])\]\s$/, (state, match, start, end) => {
+    const $start = state.doc.resolve(start);
+    if ($start.parent.type !== emdeSchema.nodes.paragraph || $start.depth < 2) return null;
+    const itemDepth = $start.depth - 1;
+    const item = $start.node(itemDepth);
+    if (item.type !== emdeSchema.nodes.list_item || $start.index(itemDepth) !== 0) return null;
+    const checked = match[1].toLowerCase() === "x";
+    const tr = state.tr.delete(start, end);
+    tr.setNodeMarkup($start.before(itemDepth), undefined, { ...item.attrs, checked });
+    return tr;
   });
 
   const bulletRule = wrappingInputRule(/^\s*([-+*])\s$/, emdeSchema.nodes.bullet_list, (m) => ({
@@ -151,27 +169,105 @@ export function buildImeSafeInputRules(): Plugin {
     (match) => ({ order: +match[1] }),
     (match, node) => node.childCount + node.attrs.order === +match[1]
   );
-  const codeBlockRule = textblockTypeInputRule(
-    /^```([a-zA-Z0-9_+-]*)\s$/,
-    emdeSchema.nodes.code_block,
-    (match) => ({
-      language: (match[1] || "").toLowerCase(),
-      info: match[1] || "",
-      fence: "```",
-      live: false,
-    })
-  );
-  const hrRule = new InputRule(/^---\s$/, (state, _m, start) => {
+
+  // Instant Typora-style fence: typing the 3rd backtick/tilde (` ``` ` or `~~~`) on an empty line
+  // immediately creates a code block and focuses the language input (`c` + Enter -> C code line 1).
+  const instantFenceRule = new InputRule(/^(```|~~~)$/, (state, match, start, end) => {
     const $start = state.doc.resolve(start);
+    if (
+      $start.parent.type !== emdeSchema.nodes.paragraph ||
+      $start.parentOffset !== 0 ||
+      end !== $start.end() ||
+      isInTable(state)
+    ) {
+      return null;
+    }
+    const parentDepth = $start.depth - 1;
+    const parentNode = $start.node(parentDepth);
+    const childIdx = $start.index(parentDepth);
+    if (!parentNode.canReplaceWith(childIdx, childIdx + 1, emdeSchema.nodes.code_block)) {
+      return null;
+    }
+    const blockStart = $start.before();
+    const blockEnd = $start.after();
+    const fence = match[1].startsWith("~") ? "~~~" : "```";
+    const codeNode = emdeSchema.nodes.code_block.create({
+      language: "",
+      info: "",
+      fence,
+      live: false,
+    });
+    const tr = state.tr.replaceWith(blockStart, blockEnd, codeNode);
+    tr.setSelection(TextSelection.create(tr.doc, blockStart + 1));
+    tr.setMeta(META_AUTO_OPEN_LANG_PICKER, blockStart);
+    return tr;
+  });
+
+  // Secondary rule: ` ```lang ` + Space (when fence was pasted or undone and user appends language + Space)
+  const codeBlockRule = new InputRule(
+    /^(```|~~~)([a-zA-Z0-9_+.#-]+)\s$/,
+    (state, match, start, end) => {
+      const $start = state.doc.resolve(start);
+      if ($start.parent.type !== emdeSchema.nodes.paragraph || $start.parentOffset !== 0 || isInTable(state)) {
+        return null;
+      }
+      const parentDepth = $start.depth - 1;
+      if (
+        !$start
+          .node(parentDepth)
+          .canReplaceWith($start.index(parentDepth), $start.index(parentDepth) + 1, emdeSchema.nodes.code_block)
+      ) {
+        return null;
+      }
+      const blockStart = $start.before();
+      const blockEnd = Math.max($start.after(), end);
+      const fence = match[1].startsWith("~") ? "~~~" : "```";
+      const info = match[2] || "";
+      const language = info.toLowerCase();
+      const codeNode = emdeSchema.nodes.code_block.create({
+        language,
+        info,
+        fence,
+        live: false,
+      });
+      const tr = state.tr.replaceWith(blockStart, blockEnd, codeNode);
+      tr.setSelection(TextSelection.create(tr.doc, blockStart + 1));
+      tr.setMeta(META_AUTO_FOCUS_CODE, blockStart);
+      return tr;
+    }
+  );
+  const hrRule = new InputRule(/^(?:---|\*\*\*|___)\s$/, (state, _m, start) => {
+    const $start = state.doc.resolve(start);
+    if ($start.parent.type !== emdeSchema.nodes.paragraph || isInTable(state)) return null;
     const hr = emdeSchema.nodes.horizontal_rule.create();
     const para = emdeSchema.nodes.paragraph.create();
-    return state.tr.replaceWith($start.before(), $start.after(), [hr, para]);
+    const tr = state.tr.replaceWith($start.before(), $start.after(), [hr, para]);
+    tr.setSelection(TextSelection.create(tr.doc, Math.min($start.before() + hr.nodeSize + 1, tr.doc.content.size - 1)));
+    return tr;
   });
   const inlineMathRule = new InputRule(/(?<!\\)\$([^$\s][^$]*?)\$$/, (state, match, start, end) => {
     const latex = match[1].trim();
     if (!latex) return null;
     return state.tr.replaceWith(start, end, emdeSchema.nodes.math_inline.create({ latex }));
   });
+  const inlineImageRule = new InputRule(/!\[([^\]]*)\]\(([^)\s]+)\)$/, (state, match, start, end) => {
+    const alt = match[1] || "";
+    const src = match[2].trim();
+    if (!src) return null;
+    return state.tr.replaceWith(start, end, emdeSchema.nodes.image.create({ src, alt }));
+  });
+  const inlineLinkRule = new InputRule(
+    /(?<!!)\[([^\]]+)\]\(([^)\s]+)\)$/,
+    (state, match, start, end) => {
+      const label = match[1];
+      const href = match[2].trim();
+      if (!label || !href) return null;
+      const linkMark = emdeSchema.marks.link.create({ href });
+      const tr = state.tr.replaceWith(start, end, emdeSchema.text(label, [linkMark]));
+      tr.removeStoredMark(emdeSchema.marks.link);
+      return tr;
+    }
+  );
 
   const calloutRule = new InputRule(
     /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s$/i,
@@ -207,10 +303,14 @@ export function buildImeSafeInputRules(): Plugin {
       calloutRule,
       blockquoteRule,
       taskItemRule,
+      listCheckboxRule,
       bulletRule,
       orderedRule,
+      instantFenceRule,
       codeBlockRule,
       hrRule,
+      inlineImageRule,
+      inlineLinkRule,
       inlineMathRule,
       boldRule,
       italicRule,

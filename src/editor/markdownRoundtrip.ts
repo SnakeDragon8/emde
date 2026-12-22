@@ -305,9 +305,49 @@ export function computeNodeFingerprint(node: PMNode): string {
   return fingerprint(node, serializeBlockFresh(node));
 }
 
-// Persistent PM nodes survive unrelated edits; keep rawSource OUT of PM node attrs so
-// 200-step undo history never clones megabytes of raw Markdown strings.
+export interface SourceLineRange {
+  /** 1-based inclusive start line in the Markdown source passed to `parseMarkdownToDoc`. */
+  startLine: number;
+  /** 1-based inclusive end line in the Markdown source passed to `parseMarkdownToDoc`. */
+  endLine: number;
+  /** For `code_block`, the 1-based source line corresponding to line 1 inside the code content. */
+  contentStartLine?: number;
+}
+
+// Persistent PM nodes survive unrelated edits; keep rawSource & line ranges OUT of PM node attrs
+// so 200-step undo history never clones megabytes of raw Markdown strings or metadata.
 const blockSources = new WeakMap<PMNode, string>();
+const nodeLineRanges = new WeakMap<PMNode, SourceLineRange>();
+
+export function getNodeLineRange(node: PMNode): SourceLineRange | undefined {
+  return nodeLineRanges.get(node);
+}
+
+function attachLineRange(node: PMNode, range: SourceLineRange | null): PMNode {
+  if (range) {
+    nodeLineRanges.set(node, range);
+  }
+  return node;
+}
+
+function mapToLineRange(
+  map: [number, number] | null,
+  lineOffset: number,
+  segLines: string[]
+): SourceLineRange | null {
+  if (!map) return null;
+  const [start, end] = map;
+  if (start < 0 || start >= segLines.length) return null;
+  let actualEnd = Math.min(end, segLines.length);
+  while (actualEnd > start + 1 && segLines[actualEnd - 1].trim() === "") {
+    actualEnd--;
+  }
+  if (actualEnd <= start) actualEnd = start + 1;
+  return {
+    startLine: lineOffset + start + 1,
+    endLine: lineOffset + actualEnd,
+  };
+}
 const MAX_RAW_ORIGIN_ENTRIES = 20_000;
 let nextRawOriginId = 1;
 const rawOriginRegistry = new Map<number, { rawSource: string; rawHash: string }>();
@@ -350,6 +390,8 @@ function attachRoundtripMeta(node: PMNode, rawSource: string | null, skipHash = 
     node.marks
   );
   blockSources.set(tagged, rawSource);
+  const existingRange = nodeLineRanges.get(node);
+  if (existingRange) nodeLineRanges.set(tagged, existingRange);
   return tagged;
 }
 
@@ -386,8 +428,13 @@ export function parseMarkdownToDoc(
     if (endIdx > 0) {
       const rawFm = allLines.slice(0, endIdx + 1).join("\n");
       const inner = allLines.slice(1, endIdx).join("\n");
-      const fmNode = emdeSchema.nodes.frontmatter.create({ content: inner });
-      topBlocks.push(attachRoundtripMeta(fmNode, rawFm, skipHash));
+      const fmNode = attachRoundtripMeta(
+        emdeSchema.nodes.frontmatter.create({ content: inner }),
+        rawFm,
+        skipHash
+      );
+      attachLineRange(fmNode, { startLine: 1, endLine: endIdx + 1 });
+      topBlocks.push(fmNode);
       bodyStartLine = endIdx + 1;
       while (bodyStartLine < allLines.length && allLines[bodyStartLine].trim() === "") {
         bodyStartLine++;
@@ -403,7 +450,7 @@ export function parseMarkdownToDoc(
   if (bodyText.trim().length > 0) {
     const env: { references?: Record<string, unknown> } = {};
     const tokens = md.parse(bodyText, env);
-    const nodes = tokensToBlocks(tokens, bodyLines, true, skipHash);
+    const nodes = tokensToBlocks(tokens, bodyLines, true, skipHash, bodyStartLine);
     topBlocks.push(...nodes);
 
     if (env.references && Object.keys(env.references).length > 0) {
@@ -436,7 +483,7 @@ export function parseMarkdownToDoc(
   }
 
   if (topBlocks.length === 0) {
-    topBlocks.push(emdeSchema.nodes.paragraph.create());
+    topBlocks.push(attachLineRange(emdeSchema.nodes.paragraph.create(), { startLine: 1, endLine: 1 }));
   }
 
   return {
@@ -461,7 +508,8 @@ function tokensToBlocks(
   tokens: Token[],
   segLines: string[],
   isTopLevel: boolean,
-  skipHash = false
+  skipHash = false,
+  lineOffset = 0
 ): PMNode[] {
   const result: PMNode[] = [];
   let i = 0;
@@ -475,6 +523,7 @@ function tokensToBlocks(
       const inlineContent = inlineTok ? parseInlineTokens(inlineTok.children || []) : [];
       let node = emdeSchema.nodes.heading.create({ level }, inlineContent);
       if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 3;
       continue;
@@ -483,6 +532,7 @@ function tokensToBlocks(
     if (tok.type === "paragraph_open") {
       const inlineTok = tokens[i + 1];
       const rawSlice = isTopLevel ? sliceLines(segLines, tok.map) : null;
+      const paraRange = mapToLineRange(tok.map, lineOffset, segLines);
 
       // Check if this paragraph is purely a sidecar diagram image `![alt](path.png#emde=foo.emde.html)`
       const inlineChildren = inlineTok?.children || [];
@@ -490,6 +540,7 @@ function tokensToBlocks(
       if (isTopLevel && diagramMatch) {
         let node = emdeSchema.nodes.diagram_embed.create(diagramMatch);
         node = attachRoundtripMeta(node, rawSlice, skipHash);
+        attachLineRange(node, paraRange);
         result.push(node);
         i += 3;
         continue;
@@ -503,6 +554,7 @@ function tokensToBlocks(
       ) {
         let node = emdeSchema.nodes.math_block.create({ latex: inlineChildren[0].content });
         if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash);
+        attachLineRange(node, paraRange);
         result.push(node);
         i += 3;
         continue;
@@ -511,6 +563,7 @@ function tokensToBlocks(
       const inlineContent = inlineTok ? parseInlineTokens(inlineChildren) : [];
       let node = emdeSchema.nodes.paragraph.create(null, inlineContent);
       if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash);
+      attachLineRange(node, paraRange);
       result.push(node);
       i += 3;
       continue;
@@ -519,6 +572,7 @@ function tokensToBlocks(
     if (tok.type === "math_block") {
       let node = emdeSchema.nodes.math_block.create({ latex: tok.content });
       if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 1;
       continue;
@@ -536,6 +590,12 @@ function tokensToBlocks(
         textNode ? [textNode] : []
       );
       if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      const codeRange = mapToLineRange(tok.map, lineOffset, segLines);
+      if (codeRange) {
+        codeRange.contentStartLine =
+          tok.type === "fence" ? codeRange.startLine + 1 : codeRange.startLine;
+      }
+      attachLineRange(node, codeRange);
       result.push(node);
       i += 1;
       continue;
@@ -544,6 +604,7 @@ function tokensToBlocks(
     if (tok.type === "hr") {
       let node = emdeSchema.nodes.horizontal_rule.create();
       if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 1;
       continue;
@@ -553,6 +614,7 @@ function tokensToBlocks(
       const raw = (isTopLevel ? sliceLines(segLines, tok.map) : null) ?? tok.content.trimEnd();
       let node = emdeSchema.nodes.html_comment.create({ content: raw.trim() });
       if (isTopLevel) node = attachRoundtripMeta(node, raw, skipHash);
+      attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 1;
       continue;
@@ -560,13 +622,20 @@ function tokensToBlocks(
 
     if (tok.type === "blockquote_open") {
       const closeIdx = findClosingIndex(tokens, i, "blockquote_open", "blockquote_close");
-      const rawInner = tokensToBlocks(tokens.slice(i + 1, closeIdx), segLines, false, skipHash);
+      const rawInner = tokensToBlocks(
+        tokens.slice(i + 1, closeIdx),
+        segLines,
+        false,
+        skipHash,
+        lineOffset
+      );
       const { callout, blocks } = extractCalloutFromBlocks(rawInner);
       let node = emdeSchema.nodes.blockquote.create(
         { callout },
         blocks.length ? blocks : [emdeSchema.nodes.paragraph.create()]
       );
       if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i = closeIdx + 1;
       continue;
@@ -576,7 +645,12 @@ function tokensToBlocks(
       const closeType =
         tok.type === "bullet_list_open" ? "bullet_list_close" : "ordered_list_close";
       const closeIdx = findClosingIndex(tokens, i, tok.type, closeType);
-      const listItems = parseListItems(tokens.slice(i + 1, closeIdx), segLines);
+      const listItems = parseListItems(
+        tokens.slice(i + 1, closeIdx),
+        segLines,
+        skipHash,
+        lineOffset
+      );
       let node: PMNode;
       if (tok.type === "bullet_list_open") {
         const marker = tok.markup || "-";
@@ -587,6 +661,7 @@ function tokensToBlocks(
         node = emdeSchema.nodes.ordered_list.create({ order }, listItems);
       }
       if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i = closeIdx + 1;
       continue;
@@ -594,10 +669,17 @@ function tokensToBlocks(
 
     if (tok.type === "table_open") {
       const closeIdx = findClosingIndex(tokens, i, "table_open", "table_close");
-      const rows = parseTableRows(tokens.slice(i + 1, closeIdx));
+      const tableRange = mapToLineRange(tok.map, lineOffset, segLines);
+      const rows = parseTableRows(
+        tokens.slice(i + 1, closeIdx),
+        segLines,
+        lineOffset,
+        tableRange?.startLine
+      );
       if (rows.length > 0) {
         let node = emdeSchema.nodes.table.create(null, rows);
         if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+        attachLineRange(node, tableRange);
         result.push(node);
       }
       i = closeIdx + 1;
@@ -642,13 +724,25 @@ function findClosingIndex(
   return tokens.length - 1;
 }
 
-function parseListItems(tokens: Token[], segLines: string[]): PMNode[] {
+function parseListItems(
+  tokens: Token[],
+  segLines: string[],
+  skipHash = false,
+  lineOffset = 0
+): PMNode[] {
   const items: PMNode[] = [];
   let i = 0;
   while (i < tokens.length) {
     if (tokens[i].type === "list_item_open") {
+      const itemRange = mapToLineRange(tokens[i].map, lineOffset, segLines);
       const closeIdx = findClosingIndex(tokens, i, "list_item_open", "list_item_close");
-      const inner = tokensToBlocks(tokens.slice(i + 1, closeIdx), segLines, false);
+      const inner = tokensToBlocks(
+        tokens.slice(i + 1, closeIdx),
+        segLines,
+        false,
+        skipHash,
+        lineOffset
+      );
       let checked: boolean | null = null;
 
       // Detect GFM task item `[ ] ` or `[x] ` at beginning of first paragraph
@@ -660,6 +754,8 @@ function parseListItems(tokens: Token[], segLines: string[]): PMNode[] {
           checked = m[1].toLowerCase() === "x";
           // Strip the leading `[x] ` prefix from first text child
           const stripped = stripLeadingCharsFromParagraph(firstPara, m[0].length);
+          const origRange = nodeLineRanges.get(firstPara);
+          if (origRange) attachLineRange(stripped, origRange);
           inner[0] = stripped;
         }
       }
@@ -667,8 +763,19 @@ function parseListItems(tokens: Token[], segLines: string[]): PMNode[] {
       const content =
         inner.length > 0 && inner[0].type === emdeSchema.nodes.paragraph
           ? inner
-          : [emdeSchema.nodes.paragraph.create(), ...inner];
-      items.push(emdeSchema.nodes.list_item.create({ checked }, content));
+          : [
+              attachLineRange(
+                emdeSchema.nodes.paragraph.create(),
+                itemRange ? { startLine: itemRange.startLine, endLine: itemRange.startLine } : null
+              ),
+              ...inner,
+            ];
+      if (!nodeLineRanges.get(content[0]) && itemRange) {
+        attachLineRange(content[0], { startLine: itemRange.startLine, endLine: itemRange.startLine });
+      }
+      const itemNode = emdeSchema.nodes.list_item.create({ checked }, content);
+      attachLineRange(itemNode, itemRange);
+      items.push(itemNode);
       i = closeIdx + 1;
     } else {
       i++;
@@ -700,6 +807,14 @@ function extractCalloutFromBlocks(blocks: PMNode[]): {
     return { callout: null, blocks };
   }
   const stripped = stripLeadingCharsFromParagraph(firstPara, m[0].length);
+  const firstRange = nodeLineRanges.get(firstPara);
+  if (firstRange) {
+    const startShift = m[0].includes("\n") ? 1 : 0;
+    attachLineRange(stripped, {
+      startLine: Math.min(firstRange.endLine, firstRange.startLine + startShift),
+      endLine: firstRange.endLine,
+    });
+  }
   const rest = blocks.slice(1);
   if (stripped.content.size === 0 && rest.length > 0) {
     return { callout, blocks: rest };
@@ -729,11 +844,17 @@ function stripLeadingCharsFromParagraph(para: PMNode, count: number): PMNode {
   return emdeSchema.nodes.paragraph.create(para.attrs, newChildren);
 }
 
-function parseTableRows(tokens: Token[]): PMNode[] {
+function parseTableRows(
+  tokens: Token[],
+  segLines: string[],
+  lineOffset = 0,
+  tableStartLine?: number
+): PMNode[] {
   const rows: PMNode[] = [];
   let i = 0;
   while (i < tokens.length) {
     if (tokens[i].type === "tr_open") {
+      const rowTok = tokens[i];
       const closeIdx = findClosingIndex(tokens, i, "tr_open", "tr_close");
       const cells: PMNode[] = [];
       let j = i + 1;
@@ -766,7 +887,23 @@ function parseTableRows(tokens: Token[]): PMNode[] {
         }
       }
       if (cells.length > 0) {
-        rows.push(emdeSchema.nodes.table_row.create(null, cells));
+        const rowIdx = rows.length;
+        const rowNode = emdeSchema.nodes.table_row.create(null, cells);
+        const mappedRange = mapToLineRange(rowTok.map, lineOffset, segLines);
+        const fallbackLine =
+          tableStartLine !== undefined
+            ? rowIdx === 0
+              ? tableStartLine
+              : tableStartLine + 1 + rowIdx
+            : undefined;
+        attachLineRange(
+          rowNode,
+          mappedRange ??
+            (fallbackLine !== undefined
+              ? { startLine: fallbackLine, endLine: fallbackLine }
+              : null)
+        );
+        rows.push(rowNode);
       }
       i = closeIdx + 1;
     } else {

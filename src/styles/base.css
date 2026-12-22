@@ -13,14 +13,9 @@ body,
   font-family: var(--emde-font-ui);
   background: var(--emde-bg);
   color: var(--emde-fg);
+  /* Preserve native Windows ClearType subpixel rendering across all themes (avoid grayscale AA thinning/blurring CJK in Dark mode) */
   -webkit-font-smoothing: auto;
   text-rendering: optimizeLegibility;
-}
-
-/* On Windows DirectWrite, grayscale antialiasing thins dark-on-light text; limit it strictly to Dark mode */
-:root[data-theme="dark"],
-:root[data-theme="dark"] body {
-  -webkit-font-smoothing: antialiased;
 }
 
 button,

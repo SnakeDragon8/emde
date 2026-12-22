@@ -105,6 +105,22 @@ export const bridge = {
     return typeof selected === "string" ? selected : null;
   },
 
+  async openImageDialog(): Promise<string | null> {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "选择要插入的图片",
+      filters: [
+        {
+          name: "图片文件",
+          extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"],
+        },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
   async openFileDialog(): Promise<string[]> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({

@@ -2,7 +2,7 @@ import { NodeSelection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 import type { InspectorSelection, ViewMode } from "@/types/emde";
 import { clearOtherCodeBlockSelections } from "@/codeblock/CodeBlockNodeView";
-import { hideCtrlHoverPeek } from "@/codeblock/ctrlHoverPeek";
+import { hideCtrlHoverPeek, isCtrlNavActive } from "@/codeblock/ctrlHoverPeek";
 import { handleProseMouseDown, type ClickCadenceState } from "./clickSelectionController";
 import {
   collectDocCodeSnippets,
@@ -84,7 +84,8 @@ export function handleProseEditorMouseDown(
   }
 
   // Unified Ctrl+Click Navigation inside Prose (links + source anchors + inline code + prefixed numbers)
-  if (event.button === 0 && (event.ctrlKey || event.metaKey)) {
+  // Active when physical Ctrl/Meta is held OR Sticky Ctrl exploration mode (double-tap Ctrl) is locked.
+  if (event.button === 0 && isCtrlNavActive(event)) {
     const linkEl = target.closest("a[href]") as HTMLAnchorElement | null;
     if (linkEl && !target.closest(".emde-codeblock-wrapper, .emde-diagram-embed")) {
       const rawHref = linkEl.getAttribute("href") || "";
@@ -179,7 +180,9 @@ export function handleProseEditorMouseDown(
     }
 
     // Suppress ProseMirror's legacy Ctrl+Click block NodeSelection on headings/paragraphs/lists
+    // (only when physical Ctrl/Meta is held; in Sticky Ctrl mode plain prose remains selectable).
     if (
+      (event.ctrlKey || event.metaKey) &&
       !target.closest(
         ".emde-codeblock-wrapper, .emde-math-popover, .emde-fm-editor, textarea, input, a"
       )

@@ -21,7 +21,7 @@ import { selectAll } from "@codemirror/commands";
 import type { FindReferences } from "@/services/references";
 import { fileLanguage, markdownPath } from "@/services/fileLanguage";
 import type {
-  ContextMenuAction,
+  ContextMenuEntry,
   F8HighlightEntry,
   MacroEvalResult,
   SymbolLocation,
@@ -32,6 +32,7 @@ import { ProseMirrorEditor, type ProseMirrorEditorHandle } from "@/editor/ProseM
 import { prepareMath } from "@/viewers/MathNodeView";
 import { pulseSelectionCopy, writeClipboardSafe } from "@/utils/copyFeedback";
 import { CodeInteractions } from "@/codeblock/codeInteractions";
+import { isCtrlNavActive } from "@/codeblock/ctrlHoverPeek";
 import {
   createF8HighlightExtension,
   setF8HighlightsEffect,
@@ -172,7 +173,7 @@ interface ContextWindowPaneProps {
   onContextJumpIndex: (idx: number) => void;
   onClearContext: () => void;
   onCopyInline: (key: string, val: string) => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
 }
 
 export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
@@ -681,21 +682,32 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       showRenderedMd,
     ]);
 
-    // When displaying Markdown in Rendered mode, prepare KaTeX and center-scroll onto the target line
-    // BEFORE paint (`useLayoutEffect`), then silently keep centered only if async layout changes height.
+    // When displaying Markdown in Rendered mode, prepare KaTeX, apply persistent line/symbol focus
+    // highlight, and center-scroll BEFORE paint (`useLayoutEffect`), then silently keep centered
+    // only while async layout (KaTeX / CodeMirror / images) settles.
     useLayoutEffect(() => {
       if (!showRenderedMd) return;
       const host = pmHostRef.current;
       ctxCodeRef.current = host;
       void prepareMath(ctxFullCode);
-      if (ctxStartLine <= 1) {
+      const focusSymbol =
+        currentCtx.location.kind === "reference" || currentCtx.location.kind === "symbol"
+          ? currentCtx.location.name
+          : undefined;
+
+      if (!showFocusRow && startDocLine <= 1) {
+        pmEditorRef.current?.clearFocusHighlight();
         if (host) host.scrollTop = 0;
         return;
       }
+
+      const shouldFlash = scrollMemoryRef.current.lastFlashedFocusKey !== ctxFocusKey;
       let userInteracted = false;
       let expectedScrollTop: number | null = null;
+      let positionedOnce = false;
       let ro: ResizeObserver | null = null;
       let stopTimer = 0;
+
       const stopSettle = () => {
         userInteracted = true;
         ro?.disconnect();
@@ -705,38 +717,68 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
           stopTimer = 0;
         }
       };
+
+      const recordProgrammaticScroll = () => {
+        if (!host) return;
+        expectedScrollTop = host.scrollTop;
+        if (host.clientHeight > 0) positionedOnce = true;
+      };
+
       const onScroll = () => {
         if (!host) return;
-        if (expectedScrollTop !== null && Math.abs(host.scrollTop - expectedScrollTop) <= 4) {
+        if (expectedScrollTop !== null) {
+          const matched = Math.abs(host.scrollTop - expectedScrollTop) <= 6;
           expectedScrollTop = null;
-          return;
+          if (matched) return;
         }
-        expectedScrollTop = null;
-        stopSettle();
+        if (positionedOnce) {
+          stopSettle();
+        }
       };
+
       host?.addEventListener("wheel", stopSettle, { passive: true });
       host?.addEventListener("pointerdown", stopSettle, { passive: true });
       host?.addEventListener("touchstart", stopSettle, { passive: true });
       host?.addEventListener("scroll", onScroll, { passive: true });
 
-      // Position synchronously before first paint (zero top-of-doc -> target-line jump!)
-      pmEditorRef.current?.scrollToLine(ctxStartLine, { instant: true, flash: true });
-      expectedScrollTop = host?.scrollTop ?? null;
+      const scrollTarget = (flash: boolean) => {
+        pmEditorRef.current?.scrollToLine(startDocLine, {
+          instant: true,
+          flash,
+          persistent: showFocusRow,
+          symbol: focusSymbol,
+          onScrolled: recordProgrammaticScroll,
+          shouldContinue: () => !userInteracted,
+        });
+      };
 
-      // If async KaTeX / Mermaid / syntax layout changes content height shortly after mount,
-      // re-center silently without re-triggering flash animation or touching outer ancestors.
-      let lastHeight = host?.scrollHeight ?? 0;
-      if (host && typeof ResizeObserver !== "undefined" && host.firstElementChild) {
+      // Position synchronously before first paint (zero top-of-doc -> target-line jump!)
+      scrollTarget(shouldFlash);
+
+      // If async KaTeX / Mermaid / CodeMirror measure / image layout changes dimensions shortly
+      // after mount (or host transitions from 0 -> >0 height), re-center silently without flashing.
+      let lastScrollHeight = host?.scrollHeight ?? 0;
+      let lastClientHeight = host?.clientHeight ?? 0;
+      if (host && typeof ResizeObserver !== "undefined") {
         ro = new ResizeObserver(() => {
           if (userInteracted || !host || host.clientHeight === 0) return;
-          if (host.scrollHeight !== lastHeight) {
-            lastHeight = host.scrollHeight;
-            pmEditorRef.current?.scrollToLine(ctxStartLine, { instant: true, flash: false });
-            expectedScrollTop = host.scrollTop;
+          const nextScrollHeight = host.scrollHeight;
+          const nextClientHeight = host.clientHeight;
+          if (
+            !positionedOnce ||
+            nextScrollHeight !== lastScrollHeight ||
+            nextClientHeight !== lastClientHeight
+          ) {
+            lastScrollHeight = nextScrollHeight;
+            lastClientHeight = nextClientHeight;
+            scrollTarget(false);
           }
         });
-        ro.observe(host.firstElementChild);
-        stopTimer = window.setTimeout(stopSettle, 420);
+        ro.observe(host);
+        if (host.firstElementChild) {
+          ro.observe(host.firstElementChild);
+        }
+        stopTimer = window.setTimeout(stopSettle, 650);
       }
 
       return () => {
@@ -747,7 +789,18 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         ro?.disconnect();
         if (stopTimer) window.clearTimeout(stopTimer);
       };
-    }, [showRenderedMd, ctxRelPath, ctxFocusKey, ctxStartLine, ctxFullCode, ctxCodeRef]);
+    }, [
+      showRenderedMd,
+      ctxRelPath,
+      ctxFocusKey,
+      startDocLine,
+      showFocusRow,
+      currentCtx.location.kind,
+      currentCtx.location.name,
+      ctxFullCode,
+      ctxCodeRef,
+      scrollMemoryRef,
+    ]);
 
     useEffect(() => {
       const view = viewRef.current;
@@ -786,7 +839,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
               key={idx}
               className={`emde-ctx-sym-link${cls ? ` ${cls}` : ""}`}
               onClick={(e) => {
-                if (!(e.ctrlKey || e.metaKey)) return;
+                if (!isCtrlNavActive(e)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onTrackSymbol(tok.text, lookupCode, anchorSrc ? { anchorSrc } : undefined);

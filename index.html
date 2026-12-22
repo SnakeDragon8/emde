@@ -16,11 +16,11 @@
           var rw = localStorage.getItem("emde:readingWidth");
           if (rw === "standard" || rw === "wide") r.setAttribute("data-reading-width", rw);
           var fs = Number(localStorage.getItem("emde:fontSize"));
-          if (Number.isFinite(fs) && fs >= 14 && fs <= 20) {
+          if (Number.isFinite(fs) && fs >= 12 && fs <= 24) {
             r.style.setProperty("--emde-doc-font-size", fs + "px");
-            r.style.setProperty("--emde-code-font-size", Math.max(13, fs - 1.5) + "px");
+            r.style.setProperty("--emde-code-font-size", Math.max(12, fs - 1.5) + "px");
           }
-          var bg = t === "dark" ? "#14171d" : t === "sepia" ? "#ede6d9" : "#f7f8fa";
+          var bg = t === "dark" ? "#0b0b0c" : t === "sepia" ? "#ede6d9" : "#f1f4f9";
           r.style.backgroundColor = bg;
         } catch (e) {}
       })();

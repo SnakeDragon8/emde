@@ -30,6 +30,9 @@ const COLD_SETTLE_MS = 105;
 const WARM_FOLLOW_MS = 35;
 const GLIDE_HIDE_GRACE_MS = 65;
 const MAX_CACHE_ENTRIES = 128;
+const DOUBLE_TAP_CTRL_WINDOW_MS = 380;
+const MAX_CTRL_TAP_HOLD_MS = 300;
+const CTRL_UNLOCK_COOLDOWN_MS = 420;
 
 let activeAbi: AbiSpec = { pointerBits: 32, endian: "little", pack: null };
 let activeAbiKey = "32:little:0";
@@ -47,7 +50,153 @@ let lastPointerCoords: { x: number; y: number } | null = null;
 let globalListenersAttached = false;
 let frozenOnBlur = false;
 let screenshotHoldUntil = 0;
+let ctrlLocked = false;
+let ctrlTapDownAt = 0;
+let ctrlTapSoiled = false;
+let lastCleanCtrlTapAt = 0;
+let ctrlUnlockCooldownUntil = 0;
 const ctrlHoverResetListeners = new Set<() => void>();
+const ctrlLockListeners = new Set<(locked: boolean) => void>();
+
+function notifyCtrlLockChanged(locked: boolean): void {
+  for (const fn of ctrlLockListeners) {
+    try {
+      fn(locked);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+export function isCtrlLocked(): boolean {
+  return ctrlLocked;
+}
+
+/**
+ * Single source of truth for whether Ctrl-navigation (hover peek / click jump / bit dashboard)
+ * is active — true when physical Ctrl/Meta is held OR Sticky Ctrl mode (double-tap Ctrl) is locked.
+ */
+export function isCtrlNavActive(ev?: { ctrlKey?: boolean; metaKey?: boolean } | null): boolean {
+  return ctrlLocked || Boolean(ev && (ev.ctrlKey || ev.metaKey));
+}
+
+export function setCtrlLocked(next: boolean): void {
+  if (ctrlLocked === next) return;
+  ctrlLocked = next;
+  syncCtrlPressedClass(next);
+  if (!next) {
+    frozenOnBlur = false;
+    screenshotHoldUntil = 0;
+    hideCtrlHoverPeek();
+    notifyCtrlHoverReset();
+  }
+  notifyCtrlLockChanged(next);
+}
+
+export function subscribeCtrlLock(listener: (locked: boolean) => void): () => void {
+  ctrlLockListeners.add(listener);
+  return () => {
+    ctrlLockListeners.delete(listener);
+  };
+}
+
+/** Reset internal double-tap timing state (primarily for deterministic unit tests). */
+export function resetCtrlLockStateForTest(): void {
+  ctrlLocked = false;
+  ctrlTapDownAt = 0;
+  ctrlTapSoiled = false;
+  lastCleanCtrlTapAt = 0;
+  ctrlUnlockCooldownUntil = 0;
+  syncCtrlPressedClass(false);
+}
+
+/**
+ * Pure state-machine step for clean double-tap Ctrl detection, called from global capture listeners
+ * and unit-tested directly against chords (`Ctrl+C`/`Ctrl+V`), long holds, clicks, and unlock taps.
+ */
+export function recordCtrlTapKeyDown(opts: {
+  key: string;
+  repeat?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  now?: number;
+  allowLock?: boolean;
+}): void {
+  const now = opts.now ?? Date.now();
+  if (opts.key === "Control") {
+    if (opts.repeat || opts.altKey || opts.shiftKey || opts.metaKey) {
+      ctrlTapSoiled = true;
+      ctrlTapDownAt = 0;
+    } else {
+      ctrlTapDownAt = now;
+      ctrlTapSoiled = false;
+    }
+    return;
+  }
+  ctrlTapSoiled = true;
+  ctrlTapDownAt = 0;
+  lastCleanCtrlTapAt = 0;
+  if (opts.key === "Escape" && ctrlLocked && (opts.allowLock ?? canShowPeek())) {
+    ctrlUnlockCooldownUntil = now + CTRL_UNLOCK_COOLDOWN_MS;
+    setCtrlLocked(false);
+  }
+}
+
+export function soilCtrlTap(): void {
+  ctrlTapSoiled = true;
+  ctrlTapDownAt = 0;
+  lastCleanCtrlTapAt = 0;
+}
+
+export function recordCtrlTapKeyUp(opts: {
+  key: string;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  now?: number;
+  allowLock?: boolean;
+}): "locked" | "unlocked" | "none" {
+  if (opts.key !== "Control") return "none";
+  const now = opts.now ?? Date.now();
+  const isCleanTap =
+    !ctrlTapSoiled &&
+    ctrlTapDownAt > 0 &&
+    now - ctrlTapDownAt <= MAX_CTRL_TAP_HOLD_MS &&
+    !opts.altKey &&
+    !opts.shiftKey &&
+    !opts.metaKey;
+  ctrlTapDownAt = 0;
+  ctrlTapSoiled = false;
+
+  if (!isCleanTap) {
+    lastCleanCtrlTapAt = 0;
+    return "none";
+  }
+
+  if (ctrlLocked) {
+    lastCleanCtrlTapAt = 0;
+    ctrlUnlockCooldownUntil = now + CTRL_UNLOCK_COOLDOWN_MS;
+    setCtrlLocked(false);
+    return "unlocked";
+  }
+
+  if (now < ctrlUnlockCooldownUntil) {
+    return "none";
+  }
+
+  if (lastCleanCtrlTapAt > 0 && now - lastCleanCtrlTapAt <= DOUBLE_TAP_CTRL_WINDOW_MS) {
+    lastCleanCtrlTapAt = 0;
+    if (opts.allowLock ?? canShowPeek()) {
+      setCtrlLocked(true);
+      return "locked";
+    }
+    return "none";
+  }
+
+  lastCleanCtrlTapAt = now;
+  return "none";
+}
 
 function notifyCtrlHoverReset(): void {
   for (const fn of ctrlHoverResetListeners) {
@@ -97,6 +246,7 @@ export function shouldPreserveCtrlHoverOnLeave(ev?: MouseEvent): boolean {
 }
 
 export function shouldPreserveCtrlHoverOnKeyRelease(ev: KeyboardEvent): boolean {
+  if (ctrlLocked) return true;
   if (typeof document !== "undefined" && !document.hasFocus()) return true;
   if (ev.altKey) return true;
   if (Date.now() < screenshotHoldUntil) return true;
@@ -140,7 +290,8 @@ export function getLastCtrlPointerCoords(): { x: number; y: number } | null {
 
 export function syncCtrlPressedClass(pressed: boolean): void {
   if (typeof document === "undefined") return;
-  document.documentElement.classList.toggle("emde-ctrl-pressed", pressed);
+  document.documentElement.classList.toggle("emde-ctrl-pressed", pressed || ctrlLocked);
+  document.documentElement.classList.toggle("emde-ctrl-locked", ctrlLocked);
 }
 
 /**
@@ -162,7 +313,7 @@ export function ensureCtrlHoverGlobalTracking(): void {
     (ev: MouseEvent) => {
       lastPointerCoords = { x: ev.clientX, y: ev.clientY };
       if (!document.hasFocus()) return;
-      if (ev.ctrlKey || ev.metaKey) {
+      if (isCtrlNavActive(ev)) {
         frozenOnBlur = false;
         syncCtrlPressedClass(true);
       } else if (Date.now() < screenshotHoldUntil) {
@@ -179,11 +330,18 @@ export function ensureCtrlHoverGlobalTracking(): void {
     { capture: true, passive: true }
   );
 
-  // Sync pressed class in capture phase; preserve card on modifier / screenshot chords,
-  // dismiss immediately on regular typing or editor shortcuts (Ctrl+C / Ctrl+K / Escape).
+  // Sync pressed class in capture phase; detect clean double-tap Ctrl for sticky exploration mode;
+  // preserve card on modifier / screenshot chords, dismiss on regular typing or shortcuts.
   window.addEventListener(
     "keydown",
     (ev: KeyboardEvent) => {
+      recordCtrlTapKeyDown({
+        key: ev.key,
+        repeat: ev.repeat,
+        altKey: ev.altKey,
+        shiftKey: ev.shiftKey,
+        metaKey: ev.metaKey,
+      });
       if (ev.key === "Control" || ev.key === "Meta") {
         frozenOnBlur = false;
         syncCtrlPressedClass(true);
@@ -210,16 +368,25 @@ export function ensureCtrlHoverGlobalTracking(): void {
   );
 
   // Instant dismiss the moment Ctrl/Meta is released during normal focused usage;
-  // preserve cleanly when a screenshot overlay steals focus or Alt/screenshot chord is active.
+  // preserve cleanly when sticky Ctrl is locked or a screenshot overlay / chord is active.
   window.addEventListener(
     "keyup",
     (ev: KeyboardEvent) => {
       if (ev.key === "Control" || ev.key === "Meta") {
-        if (shouldPreserveCtrlHoverOnKeyRelease(ev)) {
-          frozenOnBlur = true;
+        const lockTransition = recordCtrlTapKeyUp({
+          key: ev.key,
+          altKey: ev.altKey,
+          shiftKey: ev.shiftKey,
+          metaKey: ev.metaKey,
+        });
+        if (lockTransition === "locked" || lockTransition === "unlocked") {
           return;
         }
-        const stillHeld = ev.ctrlKey || ev.metaKey;
+        if (shouldPreserveCtrlHoverOnKeyRelease(ev)) {
+          if (!ctrlLocked) frozenOnBlur = true;
+          return;
+        }
+        const stillHeld = isCtrlNavActive(ev);
         syncCtrlPressedClass(stillHeld);
         if (!stillHeld) {
           frozenOnBlur = false;
@@ -235,13 +402,14 @@ export function ensureCtrlHoverGlobalTracking(): void {
   window.addEventListener(
     "mousedown",
     (ev: MouseEvent) => {
+      soilCtrlTap();
       // The calculator owns this interaction. Avoid dispatching a global
       // editor/decoration reset on every bit flip.
       if ((ev.target as Element | null)?.closest?.(".emde-number-hover")) return;
       frozenOnBlur = false;
       screenshotHoldUntil = 0;
       hideCtrlHoverPeek();
-      if (!(ev.ctrlKey || ev.metaKey)) {
+      if (!isCtrlNavActive(ev)) {
         syncCtrlPressedClass(false);
         notifyCtrlHoverReset();
       }
@@ -249,9 +417,18 @@ export function ensureCtrlHoverGlobalTracking(): void {
     true
   );
 
+  window.addEventListener(
+    "wheel",
+    () => {
+      soilCtrlTap();
+    },
+    { capture: true, passive: true }
+  );
+
   // Screenshot-friendly blur: freeze active Ctrl+Hover card & underline while external capture overlay runs;
   // auto-clear cleanly the moment window focus returns to EMDE.
   window.addEventListener("blur", () => {
+    soilCtrlTap();
     if (cardEl || document.documentElement.classList.contains("emde-ctrl-pressed")) {
       frozenOnBlur = true;
     }
@@ -263,7 +440,9 @@ export function ensureCtrlHoverGlobalTracking(): void {
       screenshotHoldUntil = 0;
       syncCtrlPressedClass(false);
       hideCtrlHoverPeek();
-      notifyCtrlHoverReset();
+      if (!ctrlLocked) {
+        notifyCtrlHoverReset();
+      }
     }
   });
 

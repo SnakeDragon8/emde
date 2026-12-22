@@ -1,4 +1,10 @@
-import type { ContextMenuAction } from "@/types/emde";
+import type { ContextMenuAction, ContextMenuEntry } from "@/types/emde";
+import {
+  HEADING_LABELS,
+  type HeadingLevel,
+  type InsertBlockKind,
+  type ProseContextSnapshot,
+} from "@/editor/pmCommands";
 
 export interface TextEditCoreHandlers {
   hasSelection: boolean;
@@ -39,129 +45,268 @@ export function buildTextEditCore(h: TextEditCoreHandlers): ContextMenuAction[] 
   ];
 }
 
+export interface ProseTableMenuHandlers {
+  onAddRowBefore: () => void;
+  onAddRowAfter: () => void;
+  onAddColBefore: () => void;
+  onAddColAfter: () => void;
+  onMoveRowUp: () => void;
+  onMoveRowDown: () => void;
+  onMoveColLeft: () => void;
+  onMoveColRight: () => void;
+  onDeleteRow: () => void;
+  onDeleteCol: () => void;
+  onCopyTable: () => void;
+  onFormatTable: () => void;
+  onDeleteTable: () => void;
+}
+
 export interface ProseContextMenuOptions {
-  core: TextEditCoreHandlers;
-  hasRangeSelection: boolean;
+  context: ProseContextSnapshot;
   existingLinkHref: string | null;
-  onBold: () => void;
-  onItalic: () => void;
-  onStrike: () => void;
-  onHighlight?: () => void;
-  onUnderline?: () => void;
-  onInlineCode: () => void;
-  onOpenLink?: () => void;
-  onEditLink: () => void;
-  onRemoveLink?: () => void;
+  core: {
+    onCut: () => void;
+    onCopy: () => void;
+    onPaste: () => void;
+    onDelete: () => void;
+    canDelete: boolean;
+  };
+  copyPasteAs: {
+    onCopyMarkdown: () => void;
+    onCopyHtml: () => void;
+    onCopySimplified: () => void;
+    onCopyPlainText: () => void;
+    onPastePlainText: () => void;
+  };
+  format: {
+    onBold: () => void;
+    onItalic: () => void;
+    onInlineCode: () => void;
+    onEditLink: () => void;
+    onOpenLink?: () => void;
+    onRemoveLink?: () => void;
+    onStrike: () => void;
+    onUnderline: () => void;
+    onHighlight: () => void;
+    onClearFormat: () => void;
+    onToggleQuote: () => void;
+    onToggleOrderedList: () => void;
+    onToggleBulletList: () => void;
+    onToggleTaskList: () => void;
+    onSetHeading: (level: HeadingLevel) => void;
+    onSetParagraph: () => void;
+  };
+  insert: {
+    onInsertImage: () => void;
+    onInsertBlock: (kind: InsertBlockKind) => void;
+    onInsertParagraphAbove: () => void;
+    onInsertParagraphBelow: () => void;
+  };
+  onDeleteHr?: () => void;
   onInspectSymbol?: () => void;
   onFindReferences?: () => void;
   onOpenBitCalculator?: () => void;
-  table?: {
-    onAddRow: () => void;
-    onAddCol: () => void;
-    onDeleteRow: () => void;
-    onDeleteCol: () => void;
-    onDeleteTable: () => void;
-  } | null;
+  table?: ProseTableMenuHandlers | null;
 }
 
-export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMenuAction[] {
-  const items = buildTextEditCore(opts.core);
+export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMenuEntry[] {
+  const { context: ctx } = opts;
+  const onHr = ctx.block.kind === "horizontal_rule";
+  const hasSel = ctx.hasRangeSelection;
 
-  if (opts.hasRangeSelection) {
-    items.push(
-      {
-        id: "fmt-bold",
-        label: "加粗",
-        shortcut: "Ctrl+B",
-        dividerBefore: true,
-        run: opts.onBold,
-      },
-      {
-        id: "fmt-italic",
-        label: "斜体",
-        shortcut: "Ctrl+I",
-        run: opts.onItalic,
-      },
-      {
-        id: "fmt-strike",
-        label: "删除线",
-        shortcut: "Alt+Shift+5",
-        run: opts.onStrike,
-      },
-      ...(opts.onUnderline
-        ? [
-            {
-              id: "fmt-underline",
-              label: "下划线",
-              shortcut: "Ctrl+U",
-              run: opts.onUnderline,
-            },
-          ]
-        : []),
-      ...(opts.onHighlight
-        ? [
-            {
-              id: "fmt-highlight",
-              label: "高亮",
-              shortcut: "==",
-              run: opts.onHighlight,
-            },
-          ]
-        : []),
-      {
-        id: "fmt-code",
-        label: "行内代码",
-        shortcut: "Ctrl+`",
-        run: opts.onInlineCode,
-      },
-      ...(opts.existingLinkHref && opts.onOpenLink
-        ? [
-            {
-              id: "fmt-open-link",
-              label: "打开链接",
-              shortcut: "Ctrl+单击",
-              dividerBefore: true,
-              run: opts.onOpenLink,
-            },
-          ]
-        : []),
-      {
-        id: "fmt-link",
-        label: opts.existingLinkHref ? "编辑链接" : "添加链接",
-        dividerBefore: !(opts.existingLinkHref && opts.onOpenLink),
-        run: opts.onEditLink,
-      }
-    );
-    if (opts.existingLinkHref && opts.onRemoveLink) {
-      items.push({
-        id: "fmt-unlink",
-        label: "移除链接",
-        run: opts.onRemoveLink,
-      });
-    }
-  } else if (opts.existingLinkHref) {
-    if (opts.onOpenLink) {
-      items.push({
-        id: "fmt-open-link",
-        label: "打开链接",
-        shortcut: "Ctrl+单击",
-        dividerBefore: true,
-        run: opts.onOpenLink,
-      });
-    }
+  // Zone 1: Top 4-icon Clipboard & Delete Strip (Typora signature)
+  const items: ContextMenuEntry[] = [
+    {
+      kind: "icon-row",
+      id: "edit-strip",
+      columns: 4,
+      buttons: [
+        {
+          id: "edit-cut",
+          label: "剪切",
+          shortcut: "Ctrl+X",
+          icon: "cut",
+          disabled: !hasSel && !onHr,
+          run: opts.core.onCut,
+        },
+        {
+          id: "edit-copy",
+          label: "复制",
+          shortcut: "Ctrl+C",
+          icon: "copy",
+          disabled: !hasSel && !onHr,
+          run: opts.core.onCopy,
+        },
+        {
+          id: "edit-paste",
+          label: "粘贴",
+          shortcut: "Ctrl+V",
+          icon: "paste",
+          run: opts.core.onPaste,
+        },
+        {
+          id: "edit-delete",
+          label: "删除",
+          shortcut: "Delete",
+          icon: "delete",
+          danger: true,
+          disabled: !opts.core.canDelete,
+          run: opts.core.onDelete,
+        },
+      ],
+    },
+    // Zone 2: Copy / Paste As cascading submenu
+    {
+      id: "copy-paste-as",
+      label: "复制 / 粘贴为...",
+      submenu: [
+        {
+          id: "copy-as-md",
+          label: "复制为 Markdown",
+          shortcut: "Ctrl+Shift+C",
+          disabled: !hasSel,
+          run: opts.copyPasteAs.onCopyMarkdown,
+        },
+        {
+          id: "copy-as-html",
+          label: "复制为 HTML 代码",
+          disabled: !hasSel,
+          run: opts.copyPasteAs.onCopyHtml,
+        },
+        {
+          id: "copy-as-simplified",
+          label: "复制内容并简化格式",
+          disabled: !hasSel,
+          run: opts.copyPasteAs.onCopySimplified,
+        },
+        {
+          id: "copy-as-plain",
+          label: "复制为纯文本",
+          disabled: !hasSel,
+          run: opts.copyPasteAs.onCopyPlainText,
+        },
+        {
+          id: "paste-as-plain",
+          label: "粘贴为纯文本",
+          shortcut: "Ctrl+Shift+V",
+          dividerBefore: true,
+          run: opts.copyPasteAs.onPastePlainText,
+        },
+      ],
+    },
+    // Zone 3: 2x4 Inline Marks + Block Container Icon Grid
+    {
+      kind: "icon-row",
+      id: "format-inline",
+      columns: 4,
+      dividerBefore: true,
+      buttons: [
+        {
+          id: "fmt-bold",
+          label: "加粗",
+          shortcut: "Ctrl+B",
+          icon: "bold",
+          active: ctx.activeMarks.strong,
+          disabled: onHr,
+          run: opts.format.onBold,
+        },
+        {
+          id: "fmt-italic",
+          label: "斜体",
+          shortcut: "Ctrl+I",
+          icon: "italic",
+          active: ctx.activeMarks.em,
+          disabled: onHr,
+          run: opts.format.onItalic,
+        },
+        {
+          id: "fmt-code",
+          label: "行内代码",
+          shortcut: "Ctrl+`",
+          icon: "code",
+          active: ctx.activeMarks.code,
+          disabled: onHr,
+          run: opts.format.onInlineCode,
+        },
+        {
+          id: "fmt-link",
+          label: opts.existingLinkHref ? "编辑链接" : "添加链接",
+          shortcut: "Ctrl+Shift+L",
+          icon: "link",
+          active: ctx.activeMarks.link || Boolean(opts.existingLinkHref),
+          disabled: onHr,
+          run: opts.format.onEditLink,
+        },
+      ],
+    },
+    {
+      kind: "icon-row",
+      id: "format-block",
+      columns: 4,
+      buttons: [
+        {
+          id: "blk-quote",
+          label: "引用",
+          shortcut: "Ctrl+Shift+>",
+          icon: "quote",
+          active: ctx.inBlockquote,
+          disabled: !ctx.canWrapBlock,
+          run: opts.format.onToggleQuote,
+        },
+        {
+          id: "blk-ol",
+          label: "有序列表",
+          icon: "ordered-list",
+          active: ctx.listKind === "ordered",
+          disabled: !ctx.canWrapBlock,
+          run: opts.format.onToggleOrderedList,
+        },
+        {
+          id: "blk-ul",
+          label: "无序列表",
+          icon: "bullet-list",
+          active: ctx.listKind === "bullet",
+          disabled: !ctx.canWrapBlock,
+          run: opts.format.onToggleBulletList,
+        },
+        {
+          id: "blk-task",
+          label: "任务列表",
+          icon: "task-list",
+          active: ctx.listKind === "task",
+          disabled: !ctx.canWrapBlock,
+          run: opts.format.onToggleTaskList,
+        },
+      ],
+    },
+  ];
+
+  // Contextual Link / EMDE Engineering Superpowers (appear ONLY when right-clicking relevant tokens)
+  let addedContextSection = false;
+  if (opts.existingLinkHref && opts.format.onOpenLink) {
     items.push({
-      id: "fmt-link",
-      label: "编辑链接",
-      dividerBefore: !opts.onOpenLink,
-      run: opts.onEditLink,
+      id: "fmt-open-link",
+      label: "打开链接",
+      shortcut: "Ctrl+单击",
+      dividerBefore: true,
+      run: opts.format.onOpenLink,
     });
-    if (opts.onRemoveLink) {
+    addedContextSection = true;
+    if (opts.format.onRemoveLink) {
       items.push({
         id: "fmt-unlink",
         label: "移除链接",
-        run: opts.onRemoveLink,
+        run: opts.format.onRemoveLink,
       });
     }
+  } else if (opts.existingLinkHref && opts.format.onRemoveLink) {
+    items.push({
+      id: "fmt-unlink",
+      label: "移除链接",
+      dividerBefore: true,
+      run: opts.format.onRemoveLink,
+    });
+    addedContextSection = true;
   }
 
   if (opts.onInspectSymbol || opts.onFindReferences || opts.onOpenBitCalculator) {
@@ -170,63 +315,293 @@ export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMen
         id: "prose-inspect-symbol",
         label: "在侧栏查看",
         shortcut: "Ctrl+单击",
-        dividerBefore: true,
+        dividerBefore: !addedContextSection,
         run: opts.onInspectSymbol,
       });
+      addedContextSection = true;
     }
     if (opts.onFindReferences) {
       items.push({
         id: "find-references",
         label: "查找引用",
         shortcut: "Shift+F12",
-        dividerBefore: !opts.onInspectSymbol,
+        dividerBefore: !addedContextSection,
         run: opts.onFindReferences,
       });
+      addedContextSection = true;
     }
     if (opts.onOpenBitCalculator) {
       items.push({
         id: "prose-bit-calc",
         label: "位域计算",
         shortcut: "Ctrl+单击",
-        dividerBefore: !opts.onInspectSymbol && !opts.onFindReferences,
+        dividerBefore: !addedContextSection,
         run: opts.onOpenBitCalculator,
       });
+      addedContextSection = true;
     }
   }
 
-  if (opts.table) {
-    items.push(
-      {
-        id: "tbl-add-row",
-        label: "下方插入行",
-        dividerBefore: true,
-        run: opts.table.onAddRow,
-      },
-      {
-        id: "tbl-add-col",
-        label: "右侧插入列",
-        run: opts.table.onAddCol,
-      },
-      {
-        id: "tbl-del-row",
-        label: "删除当前行",
-        dividerBefore: true,
-        run: opts.table.onDeleteRow,
-      },
-      {
-        id: "tbl-del-col",
-        label: "删除当前列",
-        run: opts.table.onDeleteCol,
-      },
-      {
-        id: "tbl-del",
-        label: "删除表格",
-        danger: true,
-        dividerBefore: true,
-        run: opts.table.onDeleteTable,
-      }
-    );
+  // Zone 4: Dynamic Context-Aware Block Submenu (Heading/Paragraph | Table | Horizontal Rule)
+  if (ctx.block.kind === "table" && opts.table) {
+    items.push({
+      id: "block-table",
+      label: "表格",
+      dividerBefore: true,
+      submenu: [
+        { id: "tbl-row-before", label: "上方插入行", run: opts.table.onAddRowBefore },
+        {
+          id: "tbl-row-after",
+          label: "下方插入行",
+          shortcut: "Ctrl+Enter",
+          run: opts.table.onAddRowAfter,
+        },
+        { id: "tbl-col-before", label: "左侧插入列", run: opts.table.onAddColBefore },
+        { id: "tbl-col-after", label: "右侧插入列", run: opts.table.onAddColAfter },
+        {
+          id: "tbl-move-row-up",
+          label: "上移该行",
+          shortcut: "Alt+↑",
+          dividerBefore: true,
+          disabled: !ctx.canMoveRowUp,
+          run: opts.table.onMoveRowUp,
+        },
+        {
+          id: "tbl-move-row-down",
+          label: "下移该行",
+          shortcut: "Alt+↓",
+          disabled: !ctx.canMoveRowDown,
+          run: opts.table.onMoveRowDown,
+        },
+        {
+          id: "tbl-move-col-left",
+          label: "左移该列",
+          shortcut: "Alt+←",
+          disabled: !ctx.canMoveColLeft,
+          run: opts.table.onMoveColLeft,
+        },
+        {
+          id: "tbl-move-col-right",
+          label: "右移该列",
+          shortcut: "Alt+→",
+          disabled: !ctx.canMoveColRight,
+          run: opts.table.onMoveColRight,
+        },
+        {
+          id: "tbl-del-row",
+          label: "删除行",
+          shortcut: "Ctrl+Shift+⌫",
+          dividerBefore: true,
+          run: opts.table.onDeleteRow,
+        },
+        { id: "tbl-del-col", label: "删除列", run: opts.table.onDeleteCol },
+        {
+          id: "tbl-copy",
+          label: "复制表格",
+          dividerBefore: true,
+          run: opts.table.onCopyTable,
+        },
+        {
+          id: "tbl-format",
+          label: "格式化表格源码",
+          run: opts.table.onFormatTable,
+        },
+        {
+          id: "tbl-del",
+          label: "删除表格",
+          danger: true,
+          dividerBefore: true,
+          run: opts.table.onDeleteTable,
+        },
+      ],
+    });
+  } else if (ctx.block.kind === "horizontal_rule") {
+    items.push({
+      id: "block-hr",
+      label: "水平分割线",
+      dividerBefore: true,
+      submenu: [
+        { id: "hr-para-above", label: "段落（上方）", run: opts.insert.onInsertParagraphAbove },
+        { id: "hr-para-below", label: "段落（下方）", run: opts.insert.onInsertParagraphBelow },
+        ...(opts.onDeleteHr
+          ? [
+              {
+                id: "hr-delete",
+                label: "删除分割线",
+                danger: true,
+                dividerBefore: true,
+                run: opts.onDeleteHr,
+              },
+            ]
+          : []),
+      ],
+    });
+  } else {
+    const activeHeadingLevel = ctx.block.kind === "heading" ? ctx.block.level : null;
+    const blockLabel = activeHeadingLevel ? HEADING_LABELS[activeHeadingLevel] : "段落";
+    const headingLevels: HeadingLevel[] = [1, 2, 3, 4, 5, 6];
+    items.push({
+      id: "block-paragraph",
+      label: blockLabel,
+      dividerBefore: true,
+      submenu: [
+        ...headingLevels.map((lvl) => ({
+          id: `blk-h${lvl}`,
+          label: HEADING_LABELS[lvl],
+          shortcut: `Ctrl+${lvl}`,
+          checked: activeHeadingLevel === lvl,
+          run: () => opts.format.onSetHeading(lvl),
+        })),
+        {
+          id: "blk-paragraph",
+          label: "段落",
+          shortcut: "Ctrl+Shift+0",
+          dividerBefore: true,
+          checked: activeHeadingLevel === null,
+          run: opts.format.onSetParagraph,
+        },
+      ],
+    });
   }
+
+  // Extra inline format submenu (Strikethrough / Underline / Highlight / Clear Format)
+  if (!onHr) {
+    items.push({
+      id: "format-more",
+      label: "格式",
+      submenu: [
+        {
+          id: "fmt-strike",
+          label: "删除线",
+          shortcut: "Alt+Shift+5",
+          checked: ctx.activeMarks.strike,
+          run: opts.format.onStrike,
+        },
+        {
+          id: "fmt-underline",
+          label: "下划线",
+          shortcut: "Ctrl+U",
+          checked: ctx.activeMarks.underline,
+          run: opts.format.onUnderline,
+        },
+        {
+          id: "fmt-highlight",
+          label: "高亮",
+          shortcut: "==",
+          checked: ctx.activeMarks.highlight,
+          run: opts.format.onHighlight,
+        },
+        {
+          id: "fmt-clear",
+          label: "清除格式",
+          dividerBefore: true,
+          run: opts.format.onClearFormat,
+        },
+      ],
+    });
+  }
+
+  // Zone 5: Context-Sensitive Insert Submenu
+  const insertSubmenu: ContextMenuEntry[] = ctx.canInsertBlock
+    ? [
+        {
+          id: "ins-image",
+          label: "图像",
+          shortcut: "Ctrl+Shift+I",
+          run: opts.insert.onInsertImage,
+        },
+        {
+          id: "ins-footnote",
+          label: "脚注",
+          dividerBefore: true,
+          run: () => opts.insert.onInsertBlock("footnote"),
+        },
+        {
+          id: "ins-link-ref",
+          label: "链接引用",
+          run: () => opts.insert.onInsertBlock("link_ref"),
+        },
+        {
+          id: "ins-hr",
+          label: "水平分割线",
+          run: () => opts.insert.onInsertBlock("hr"),
+        },
+        {
+          id: "ins-table",
+          label: "表格",
+          shortcut: "Ctrl+T",
+          run: () => opts.insert.onInsertBlock("table"),
+        },
+        {
+          id: "ins-code",
+          label: "代码块",
+          shortcut: "Ctrl+Shift+K",
+          run: () => opts.insert.onInsertBlock("code_block"),
+        },
+        {
+          id: "ins-math",
+          label: "公式块",
+          shortcut: "Ctrl+Shift+M",
+          run: () => opts.insert.onInsertBlock("math_block"),
+        },
+        {
+          id: "ins-toc",
+          label: "内容目录",
+          run: () => opts.insert.onInsertBlock("toc"),
+        },
+        {
+          id: "ins-frontmatter",
+          label: "YAML Front Matter",
+          run: () => opts.insert.onInsertBlock("frontmatter"),
+        },
+        {
+          id: "ins-mermaid",
+          label: "Mermaid 图表",
+          dividerBefore: true,
+          run: () => opts.insert.onInsertBlock("mermaid"),
+        },
+        {
+          id: "ins-html",
+          label: "HTML 交互沙箱",
+          run: () => opts.insert.onInsertBlock("html_sandbox"),
+        },
+        {
+          id: "ins-para-above",
+          label: "段落（上方）",
+          dividerBefore: true,
+          run: opts.insert.onInsertParagraphAbove,
+        },
+        {
+          id: "ins-para-below",
+          label: "段落（下方）",
+          run: opts.insert.onInsertParagraphBelow,
+        },
+      ]
+    : [
+        {
+          id: "ins-image",
+          label: "图像",
+          shortcut: "Ctrl+Shift+I",
+          run: opts.insert.onInsertImage,
+        },
+        {
+          id: "ins-para-above",
+          label: "段落（上方）",
+          dividerBefore: true,
+          run: opts.insert.onInsertParagraphAbove,
+        },
+        {
+          id: "ins-para-below",
+          label: "段落（下方）",
+          run: opts.insert.onInsertParagraphBelow,
+        },
+      ];
+
+  items.push({
+    id: "insert-menu",
+    label: "插入",
+    submenu: insertSubmenu,
+  });
 
   return items;
 }

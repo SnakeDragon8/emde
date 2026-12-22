@@ -11,7 +11,7 @@ import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import { indentUnit } from "@codemirror/language";
 import { exitCode } from "prosemirror-commands";
 import { closeHistory, undo as pmUndo, redo as pmRedo } from "prosemirror-history";
-import { Selection } from "prosemirror-state";
+import { Selection, TextSelection } from "prosemirror-state";
 import type { Node as PMNode } from "prosemirror-model";
 import type { EditorView as PMView, NodeView } from "prosemirror-view";
 import type {
@@ -21,6 +21,11 @@ import type {
   ThemeMode,
   ViewMode,
 } from "@/types/emde";
+import {
+  createCodeBlockFocusExtension,
+  setCodeBlockFocusEffect,
+} from "./codeBlockFocus";
+import { createCloseBracketsExtension } from "./closeBrackets";
 import {
   createF8HighlightExtension,
   setF8HighlightsEffect,
@@ -57,6 +62,7 @@ import {
   registerCodeBlockView,
   unregisterCodeBlockView,
   type CodeBlockRegistryEntry,
+  type CodeLineScrollOptions,
 } from "./codeBlockRegistry";
 import { CodeBlockDriftController } from "./codeBlockDrift";
 import { CodeBlockPreviewController } from "./codeBlockPreview";
@@ -66,6 +72,7 @@ export {
   broadcastF8Highlights,
   broadcastThemeToCodeBlocks,
   broadcastViewModeToCodeBlocks,
+  clearCodeBlockFocusHighlights,
   clearOtherCodeBlockSelections,
   enterCodeBlockFromProse,
   focusDriftDrawerForAnchor,
@@ -76,6 +83,7 @@ export {
   syncAllDriftedCodeBlocks,
   syncSingleDriftAnchor,
   toggleDriftDrawerForAnchor,
+  type CodeLineScrollOptions,
 } from "./codeBlockRegistry";
 
 export interface CodeBlockViewContext extends CodeInteractionContext {
@@ -159,6 +167,8 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   private analyzedVersion = -1;
   private semanticTimer: number | null = null;
   private jumpFlashTimer: number | null = null;
+  private focusSeq = 0;
+  private hasFocusHighlight = false;
   private closeLangPicker: (() => void) | null = null;
   private surfaceId: string;
   private unregisterSurface: (() => void) | null = null;
@@ -487,8 +497,10 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
         this.langCompartment.of(buildCodeSurfaceLanguageExtension(this.lang())),
         this.wrapCompartment.of([]),
         this.interactions.extensions(),
+        createCodeBlockFocusExtension(),
         createInactiveRegionsExtension(),
         createF8HighlightExtension(this.ctx.getF8Highlights(), this.ctx.onToggleF8Term),
+        ...(this.isReadOnly ? [] : [createCloseBracketsExtension()]),
         cmKeymap.of(
           this.isReadOnly
             ? [...this.boundaryKeymap()]
@@ -580,8 +592,23 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       this.startAnalysis();
     }
 
+    if (!this.isReadOnly) {
+      this.dom.addEventListener("emde-open-lang-picker", () => {
+        if (!this.destroyed) {
+          this.openLangPicker({ immediateFocus: true, fromFenceTrigger: true });
+        }
+      });
+      this.dom.addEventListener("emde-focus-code", () => {
+        if (!this.destroyed && !this.preview.isShowing) {
+          this.cm.focus();
+        }
+      });
+    }
+
+    const hasContent = this.node.textContent.trim().length > 0;
     const autoPreview =
-      (this.preview.isHtmlOrSvg() && Boolean(this.node.attrs.live)) || this.lang() === "mermaid";
+      hasContent &&
+      ((this.preview.isHtmlOrSvg() && Boolean(this.node.attrs.live)) || this.lang() === "mermaid");
     this.preview.setupIntersectionObserver();
     this.preview.setPreviewMode(autoPreview, false);
 
@@ -599,48 +626,107 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
 
   /**
    * Scroll the enclosing document container to a 1-based line inside this code block using
-   * CodeMirror 6's native line-height model (works accurately even for virtualized offscreen lines).
+   * CodeMirror 6's native line-height model (works accurately even for virtualized offscreen lines)
+   * and applies a CM6-managed focus decoration that survives measure / syntax updates.
    */
   public scrollToCodeLine(
     oneBasedLine: number,
     scrollContainer: HTMLElement | null,
-    opts?: { instant?: boolean; flash?: boolean }
+    opts?: CodeLineScrollOptions
   ): boolean {
-    if (this.destroyed || this.collapsed || this.preview.isShowing) return false;
+    if (this.destroyed) return false;
+    if (this.collapsed) {
+      this.setCollapsed(false);
+    }
+    if (this.preview.isShowing) {
+      this.preview.setPreviewMode(false, false);
+    }
+    this.startAnalysis();
     const clampedLine = Math.max(1, Math.min(this.cm.state.doc.lines, oneBasedLine));
     const lineInfo = this.cm.state.doc.line(clampedLine);
-    const block = this.cm.lineBlockAt(lineInfo.from);
-    if (scrollContainer) {
-      const containerRect = scrollContainer.getBoundingClientRect();
-      const contentRect = this.cm.contentDOM.getBoundingClientRect();
-      const targetTopInViewport = contentRect.top + block.top + block.height / 2;
-      const desiredTop =
-        scrollContainer.scrollTop +
-        (targetTopInViewport - containerRect.top) -
-        containerRect.height / 2;
-      scrollContainer.scrollTo({
-        top: Math.max(0, desiredTop),
-        behavior: opts?.instant ? "auto" : "smooth",
-      });
+    const persistent = opts?.persistent ?? false;
+    const flash = opts?.flash !== false;
+    const reqSeq = ++this.focusSeq;
+
+    if (this.jumpFlashTimer !== null) {
+      window.clearTimeout(this.jumpFlashTimer);
+      this.jumpFlashTimer = null;
     }
-    if (opts?.flash !== false) {
-      const domAt = this.cm.domAtPos(lineInfo.from);
-      const lineEl =
-        domAt.node instanceof HTMLElement
-          ? domAt.node.closest<HTMLElement>(".cm-line")
-          : domAt.node.parentElement?.closest<HTMLElement>(".cm-line");
-      if (lineEl) {
-        lineEl.classList.remove("emde-jump-flash");
-        void lineEl.offsetWidth;
-        lineEl.classList.add("emde-jump-flash");
-        if (this.jumpFlashTimer !== null) window.clearTimeout(this.jumpFlashTimer);
+
+    if (persistent || flash) {
+      this.hasFocusHighlight = true;
+      this.cm.dispatch({
+        effects: setCodeBlockFocusEffect.of({
+          line: clampedLine,
+          symbol: opts?.symbol,
+          flash,
+          flashSeq: reqSeq,
+          persistent,
+        }),
+      });
+      if (!persistent) {
         this.jumpFlashTimer = window.setTimeout(() => {
           this.jumpFlashTimer = null;
-          lineEl.classList.remove("emde-jump-flash");
+          if (!this.destroyed && this.focusSeq === reqSeq) {
+            this.hasFocusHighlight = false;
+            this.cm.dispatch({ effects: setCodeBlockFocusEffect.of(null) });
+          }
         }, 1100);
       }
     }
+
+    const positionScroll = (instant: boolean) => {
+      if (this.destroyed || !scrollContainer) return;
+      const containerRect = scrollContainer.getBoundingClientRect();
+      if (containerRect.height <= 0) return;
+      const block = this.cm.lineBlockAt(lineInfo.from);
+      const contentRect = this.cm.contentDOM.getBoundingClientRect();
+      const targetTopInViewport = contentRect.top + block.top + block.height / 2;
+      const rawTop =
+        scrollContainer.scrollTop +
+        (targetTopInViewport - containerRect.top) -
+        containerRect.height / 2;
+      const maxScroll = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+      const clamped = Math.max(0, Math.min(maxScroll, Math.round(rawTop)));
+      if (instant) {
+        if (Math.abs(scrollContainer.scrollTop - clamped) > 1) {
+          scrollContainer.scrollTop = clamped;
+        }
+      } else {
+        scrollContainer.scrollTo({
+          top: clamped,
+          behavior: "smooth",
+        });
+      }
+      opts?.onScrolled?.();
+    };
+
+    positionScroll(Boolean(opts?.instant));
+
+    if (scrollContainer && opts?.instant) {
+      this.cm.requestMeasure({
+        read: () => null,
+        write: () => {
+          if (this.destroyed || this.focusSeq !== reqSeq) return;
+          if (opts?.shouldContinue && !opts.shouldContinue()) return;
+          positionScroll(true);
+        },
+      });
+    }
     return true;
+  }
+
+  public clearFocusHighlight(): void {
+    ++this.focusSeq;
+    if (this.jumpFlashTimer !== null) {
+      window.clearTimeout(this.jumpFlashTimer);
+      this.jumpFlashTimer = null;
+    }
+    if (!this.hasFocusHighlight) return;
+    this.hasFocusHighlight = false;
+    if (!this.destroyed) {
+      this.cm.dispatch({ effects: setCodeBlockFocusEffect.of(null) });
+    }
   }
 
   public isCodeEditable(): boolean {
@@ -786,22 +872,39 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
     animateHeightTransition(this.bodyEl, fromHeight);
   }
 
-  private openLangPicker(): void {
+  private openLangPicker(opts?: { immediateFocus?: boolean; fromFenceTrigger?: boolean }): void {
     if (this.closeLangPicker) {
       this.closeLangPicker();
-      return;
+      if (!opts?.fromFenceTrigger) return;
     }
+    const fromFence = Boolean(opts?.fromFenceTrigger);
     const currentInfo = String(this.node.attrs.info || this.lang() || "text").trim();
     this.closeLangPicker = openCodeBlockLangPicker({
       anchorEl: this.langBadge,
       currentInfo,
+      immediateFocus: opts?.immediateFocus,
+      emptySelectsPlain: fromFence,
       onClosed: () => {
         this.closeLangPicker = null;
       },
+      onDismissFocusCode: () => {
+        if (!this.destroyed && !this.preview.isShowing) {
+          this.cm.focus();
+        }
+      },
+      onCancelEmpty: fromFence
+        ? () => {
+            if (!this.destroyed && this.node.textContent.length === 0) {
+              this.revertEmptyBlockToParagraph();
+            }
+          }
+        : undefined,
       onSelect: (nextInfoRaw) => {
-        const nextInfo = nextInfoRaw.trim() || "text";
-        const nextLang = (nextInfo.split(/\s+/)[0] || "").toLowerCase();
-        const nextLive = /\blive\b/.test(nextInfo);
+        const trimmed = nextInfoRaw.trim();
+        const isPlain = !trimmed || trimmed.toLowerCase() === "text";
+        const nextInfo = isPlain ? "" : trimmed;
+        const nextLang = isPlain ? "" : (nextInfo.split(/\s+/)[0] || "").toLowerCase();
+        const nextLive = !isPlain && /\blive\b/.test(nextInfo);
         const pos = this.getPos();
         if (pos !== undefined) {
           const tr = this.pmView.state.tr.setNodeMarkup(pos, undefined, {
@@ -810,10 +913,40 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
             language: nextLang,
             live: nextLive,
           });
-          this.pmView.dispatch(closeHistory(tr));
+          this.pmView.dispatch(fromFence ? tr : closeHistory(tr));
+        }
+        if (!this.destroyed && !this.preview.isShowing) {
+          this.cm.focus();
         }
       },
     });
+  }
+
+  private revertEmptyBlockToParagraph(): boolean {
+    if (this.isReadOnly) return false;
+    const pos = this.getPos();
+    if (pos === undefined) return false;
+    const paraType = this.pmView.state.schema.nodes.paragraph;
+    if (!paraType) return false;
+    const tr = this.pmView.state.tr.replaceWith(pos, pos + this.node.nodeSize, paraType.create());
+    tr.setSelection(TextSelection.create(tr.doc, Math.min(pos + 1, tr.doc.content.size - 1)));
+    this.pmView.dispatch(tr.scrollIntoView());
+    this.pmView.focus();
+    return true;
+  }
+
+  private insertExitParagraph(dir: -1 | 1): boolean {
+    if (this.isReadOnly) return false;
+    const pos = this.getPos();
+    if (pos === undefined) return false;
+    const paraType = this.pmView.state.schema.nodes.paragraph;
+    if (!paraType) return false;
+    const insertAt = dir < 0 ? pos : pos + this.node.nodeSize;
+    const tr = this.pmView.state.tr.insert(insertAt, paraType.create());
+    tr.setSelection(TextSelection.create(tr.doc, insertAt + 1));
+    this.pmView.dispatch(tr.scrollIntoView());
+    this.pmView.focus();
+    return true;
   }
 
   public applyF8Highlights(entries: F8HighlightEntry[]): void {
@@ -842,7 +975,19 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
         const pos = this.getPos();
         if (pos === undefined) return false;
         const targetPos = dir < 0 ? pos : pos + this.node.nodeSize;
+        const docSize = this.pmView.state.doc.content.size;
+        if (!this.isReadOnly && ((dir < 0 && targetPos === 0) || (dir > 0 && targetPos === docSize))) {
+          return this.insertExitParagraph(dir);
+        }
         const selection = Selection.near(this.pmView.state.doc.resolve(targetPos), dir);
+        // If Selection.near bounced back inside this same code block, synthesize an adjacent paragraph.
+        if (
+          !this.isReadOnly &&
+          selection.from >= pos &&
+          selection.to <= pos + this.node.nodeSize
+        ) {
+          return this.insertExitParagraph(dir);
+        }
         const tr = this.pmView.state.tr.setSelection(selection).scrollIntoView();
         this.pmView.dispatch(tr);
         this.pmView.focus();
@@ -856,13 +1001,22 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       { key: "ArrowLeft", run: maybeEscape("char", -1) },
       { key: "ArrowRight", run: maybeEscape("char", 1) },
       {
+        key: "Backspace",
+        run: (view: CMView): boolean => {
+          if (this.isReadOnly || view.composing) return false;
+          const sel = view.state.selection.main;
+          if (!sel.empty || view.state.doc.length > 0) return false;
+          return this.revertEmptyBlockToParagraph();
+        },
+      },
+      {
         key: "Mod-Enter",
         run: () => {
           if (exitCode(this.pmView.state, this.pmView.dispatch)) {
             this.pmView.focus();
             return true;
           }
-          return false;
+          return this.insertExitParagraph(1);
         },
       },
     ];

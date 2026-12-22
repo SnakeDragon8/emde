@@ -7,11 +7,13 @@ import {
   getCtrlPeekActiveAbi,
   getLastCtrlPointerCoords,
   hideCtrlHoverPeek,
+  isCtrlNavActive,
   requestCtrlHoverPeek,
   scheduleHideCtrlHoverPeek,
   shouldPreserveCtrlHoverOnKeyRelease,
   shouldPreserveCtrlHoverOnLeave,
   subscribeCtrlHoverReset,
+  subscribeCtrlLock,
   syncCtrlPressedClass,
 } from "@/codeblock/ctrlHoverPeek";
 import {
@@ -546,7 +548,7 @@ export function createInlineCodeNavController(opts: {
       }
       const codeEl = target?.closest<HTMLElement>("code.emde-inline-code") ?? null;
       hoveredInlineCodeEl = codeEl;
-      if (ev.ctrlKey || ev.metaKey) {
+      if (isCtrlNavActive(ev)) {
         syncCtrlPressedClass(true);
         pointer = { x: ev.clientX, y: ev.clientY };
         if (!hoverFrame) {
@@ -573,26 +575,30 @@ export function createInlineCodeNavController(opts: {
       hideCtrlHoverPeek();
     };
 
+    const triggerHoverAtLastPointer = () => {
+      const pt = getLastCtrlPointerCoords();
+      let targetEl = hoveredInlineCodeEl;
+      if ((!targetEl || !targetEl.isConnected) && pt) {
+        const hit = document.elementFromPoint(pt.x, pt.y) as HTMLElement | null;
+        if (hit && view.dom.contains(hit) && !hit.closest(".emde-codeblock-wrapper")) {
+          targetEl = hit.closest<HTMLElement>("code.emde-inline-code");
+          hoveredInlineCodeEl = targetEl;
+        }
+      }
+      if (targetEl) {
+        triggerInlineCodePeek(targetEl, pt);
+      } else if (pt) {
+        const hit = document.elementFromPoint(pt.x, pt.y) as HTMLElement | null;
+        if (hit && view.dom.contains(hit) && !hit.closest(".emde-codeblock-wrapper")) {
+          triggerPlainProseNumberPeek(pt);
+        }
+      }
+    };
+
     const onProseCtrlPress = (ev: KeyboardEvent) => {
       if (ev.repeat) return;
       if (ev.key === "Control" || ev.key === "Meta") {
-        const pt = getLastCtrlPointerCoords();
-        let targetEl = hoveredInlineCodeEl;
-        if ((!targetEl || !targetEl.isConnected) && pt) {
-          const hit = document.elementFromPoint(pt.x, pt.y) as HTMLElement | null;
-          if (hit && view.dom.contains(hit) && !hit.closest(".emde-codeblock-wrapper")) {
-            targetEl = hit.closest<HTMLElement>("code.emde-inline-code");
-            hoveredInlineCodeEl = targetEl;
-          }
-        }
-        if (targetEl) {
-          triggerInlineCodePeek(targetEl, pt);
-        } else if (pt) {
-          const hit = document.elementFromPoint(pt.x, pt.y) as HTMLElement | null;
-          if (hit && view.dom.contains(hit) && !hit.closest(".emde-codeblock-wrapper")) {
-            triggerPlainProseNumberPeek(pt);
-          }
-        }
+        triggerHoverAtLastPointer();
       }
     };
 
@@ -606,6 +612,10 @@ export function createInlineCodeNavController(opts: {
     const unsubscribeCtrlHoverReset = subscribeCtrlHoverReset(() => {
       clearInlineNavigable();
     });
+    const unsubscribeCtrlLock = subscribeCtrlLock((locked) => {
+      if (locked) triggerHoverAtLastPointer();
+      else clearInlineNavigable();
+    });
 
     view.dom.addEventListener("mousemove", onProseMouseMove);
     view.dom.addEventListener("mouseleave", onProseMouseLeave);
@@ -615,6 +625,7 @@ export function createInlineCodeNavController(opts: {
     return () => {
       clearInlineNavigable();
       unsubscribeCtrlHoverReset();
+      unsubscribeCtrlLock();
       view.dom.removeEventListener("mousemove", onProseMouseMove);
       view.dom.removeEventListener("mouseleave", onProseMouseLeave);
       window.removeEventListener("keydown", onProseCtrlPress);

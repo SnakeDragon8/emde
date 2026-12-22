@@ -42,11 +42,13 @@ import {
   getCtrlPeekActiveAbi,
   getLastCtrlPointerCoords,
   hideCtrlHoverPeek,
+  isCtrlNavActive,
   peekGeneration,
   requestCtrlHoverPeek,
   scheduleHideCtrlHoverPeek,
   shouldPreserveCtrlHoverOnLeave,
   subscribeCtrlHoverReset,
+  subscribeCtrlLock,
   syncCtrlPressedClass,
 } from "./ctrlHoverPeek";
 const setCtrlHoverEffect = StateEffect.define<{ from: number; to: number } | null>();
@@ -513,6 +515,14 @@ export class CodeInteractions {
     this.cm = view;
     if (this.standaloneScroll) {
       window.addEventListener("keydown", this.onKey);
+      this.unsubscribeLock = subscribeCtrlLock((locked) => {
+        if (!locked) return;
+        this.cancelPending();
+        const pt = getLastCtrlPointerCoords();
+        if (!pt || !this.cm.contentDOM.contains(document.elementFromPoint(pt.x, pt.y))) return;
+        if (this.automaticDashboard) closeUnpinnedFloatingBitCalculator();
+        this.updateCtrlHoverAt(pt.x, pt.y);
+      });
     }
     if (this.autoHoverDashboard) {
       view.scrollDOM.addEventListener("scroll", this.cancelPending);
@@ -532,6 +542,7 @@ export class CodeInteractions {
     }
     if (this.standaloneScroll) {
       window.removeEventListener("keydown", this.onKey);
+      this.unsubscribeLock?.();
       closeUnpinnedFloatingBitCalculator();
       hideCtrlHoverPeek();
     }
@@ -539,6 +550,7 @@ export class CodeInteractions {
     if (this.hoverFrame) cancelAnimationFrame(this.hoverFrame);
   }
 
+  private unsubscribeLock?: () => void;
   private unsubscribePassive?: () => void;
   private pending?: number;
   private generation = 0;
@@ -784,7 +796,7 @@ export class CodeInteractions {
       },
       mousemove: (ev) => {
         if (!document.hasFocus()) return false;
-        if (ev.ctrlKey || ev.metaKey) {
+        if (isCtrlNavActive(ev)) {
           if (this.autoHoverDashboard) {
             this.cancelPending();
             if (this.automaticDashboard) closeUnpinnedFloatingBitCalculator();
@@ -819,7 +831,7 @@ export class CodeInteractions {
         if (this.autoHoverDashboard) this.cancelPending();
         // Unified Ctrl+Click: C/C++ symbols -> Right Inspector Context Window; pure numbers -> Interactive Bit Calculator
         if (
-          (ev.ctrlKey || ev.metaKey) &&
+          isCtrlNavActive(ev) &&
           ev.button === 0 &&
           this.ctx.getViewMode() !== "write"
         ) {

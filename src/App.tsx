@@ -4,7 +4,7 @@ import { fileLanguage, markdownPath } from "@/services/fileLanguage";
 import { resolveMarkdownLinkTarget } from "@/utils/linkTarget";
 import type {
   ClangdStatus,
-  ContextMenuAction,
+  ContextMenuEntry,
   ContextMenuState,
   InspectorSelection,
   OutlineItem,
@@ -25,7 +25,7 @@ import {
   type ProseMirrorEditorHandle,
 } from "@/editor/ProseMirrorEditor";
 import { SourceEditor, type SourceEditorHandle } from "@/editor/SourceEditor";
-import { setCtrlPeekActiveAbi } from "@/codeblock/ctrlHoverPeek";
+import { setCtrlLocked, setCtrlPeekActiveAbi } from "@/codeblock/ctrlHoverPeek";
 import { modKey } from "@/utils/platform";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
 import { buildPaletteCommands } from "@/app/buildPaletteCommands";
@@ -258,6 +258,11 @@ export const App: React.FC = () => {
     setCtrlPeekActiveAbi(activeAbi);
   }, [activeAbi]);
 
+  // Auto-release sticky Ctrl exploration mode when switching into distraction-free Write mode
+  useEffect(() => {
+    if (viewMode === "write") setCtrlLocked(false);
+  }, [viewMode]);
+
   const sync = useWorkspaceSync({
     workspace,
     root,
@@ -461,11 +466,39 @@ export const App: React.FC = () => {
   );
 
   const handleOpenContextMenu = useCallback(
-    (x: number, y: number, items: ContextMenuAction[]) => {
+    (x: number, y: number, items: ContextMenuEntry[]) => {
       setContextMenu({ x, y, items });
     },
     []
   );
+
+  const handlePickImage = useCallback(() => {
+    const curTab = activeTabRef.current;
+    if (!curTab) return;
+    if (curTab.isUntitled) {
+      pushToast("请先保存当前未命名文档，再插入本地图片", { tone: "warning" });
+      return;
+    }
+    void (async () => {
+      try {
+        const imgPath = await bridge.openImageDialog();
+        if (!imgPath) return;
+        const saved = await bridge.importDroppedImage(
+          imgPath,
+          curTab.externalPath ?? curTab.relPath,
+          Boolean(curTab.externalPath)
+        );
+        const alt = saved.fileName.replace(/\.[^.]+$/, "");
+        editorHandleRef.current?.insertImage(saved.markdownPath, alt);
+        if (!curTab.externalPath) {
+          void bridge.listWorkspaceTree().then(setTree).catch(() => {});
+        }
+        pushToast(`已插入图片 ${saved.fileName}`, { tone: "success", ms: 2000 });
+      } catch (err) {
+        pushToast(`插入图片失败：${String(err)}`, { tone: "warning" });
+      }
+    })();
+  }, [activeTabRef, pushToast, setTree]);
 
   const handleOpenFind = useCallback(() => {
     setFindOpen(true);
@@ -1068,6 +1101,7 @@ export const App: React.FC = () => {
                 onToggleF8Term={handleToggleF8Term}
                 onClearAllF8={handleClearAllF8}
                 onOpenContextMenu={handleOpenContextMenu}
+                onPickImage={handlePickImage}
                 onPasteImage={handlePasteImage}
                 onLargeHtmlPasted={handleLargeHtmlPasted}
                 onHexDumpPasted={handleHexDumpPasted}

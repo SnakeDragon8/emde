@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen, RefreshCw, X } from "lucide-react";
 import type { AnchorCheckResult, EngineLogEntry } from "@/types/emde";
+import { isCtrlLocked, setCtrlLocked, subscribeCtrlLock } from "@/codeblock/ctrlHoverPeek";
 import { inputCaretController, type CaretSnapshot } from "@/utils/inputCaretController";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
 
@@ -45,9 +46,14 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
     const [caretSnap, setCaretSnap] = useState<CaretSnapshot>(() =>
       inputCaretController.getSnapshot()
     );
+    const [ctrlLocked, setCtrlLockedState] = useState<boolean>(() => isCtrlLocked());
 
     useEffect(() => {
       return inputCaretController.subscribe(setCaretSnap);
+    }, []);
+
+    useEffect(() => {
+      return subscribeCtrlLock(setCtrlLockedState);
     }, []);
 
     useEffect(() => {
@@ -206,6 +212,18 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
             </span>
           </div>
           <div className="emde-status-right">
+            {ctrlLocked && (
+              <button
+                type="button"
+                className="emde-status-ctrl-lock"
+                data-testid="status-ctrl-lock"
+                onClick={() => setCtrlLocked(false)}
+                title="持续 Ctrl 探索模式已开启（单击 Ctrl、Esc 或点击此处退出）"
+              >
+                <span className="emde-status-ctrl-dot" />
+                <span>Ctrl 锁定</span>
+              </button>
+            )}
             {fontSize !== 16 && (
               <button
                 type="button"

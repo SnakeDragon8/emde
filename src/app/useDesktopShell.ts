@@ -1,7 +1,7 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { preparePrintSemantics, preparePrintSources } from "@/codeblock/CodeBlockNodeView";
-import { ensureCtrlHoverGlobalTracking } from "@/codeblock/ctrlHoverPeek";
+import { ensureCtrlHoverGlobalTracking, hideCtrlHoverPeek } from "@/codeblock/ctrlHoverPeek";
 import type { ProseMirrorEditorHandle } from "@/editor/ProseMirrorEditor";
 import type { SourceEditorHandle } from "@/editor/SourceEditor";
 import type { CloseConfirmState } from "@/layout/CloseConfirmModal";
@@ -22,6 +22,7 @@ import { buildTextEditCore } from "@/utils/contextMenuBuilder";
 import { readClipboardSafe, writeClipboardSafe } from "@/utils/copyFeedback";
 import { inputCaretController } from "@/utils/inputCaretController";
 import { setActiveTabPopoverKey } from "@/utils/tabPopoverStore";
+import { consumeWheelZoomDelta, createWheelZoomAccumulator } from "@/utils/wheelZoom";
 import { FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN } from "./appPrefs";
 import type { PushLogFn, PushToastFn } from "./usePreferencesAndToasts";
 
@@ -481,7 +482,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
       const hasBlockingModal = Boolean(
         hunkReview || lightboxImage || desktopModalOpen || closeConfirm || contextMenu
       );
-      if (key === "k" && !hasBlockingModal) {
+      if (key === "k" && !e.shiftKey && !e.altKey && !hasBlockingModal) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
@@ -543,13 +544,13 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
       } else if (e.key === "/") {
         e.preventDefault();
         handleToggleEditorMode();
-      } else if (e.key === "=" || e.key === "+") {
+      } else if ((e.key === "=" || e.key === "+") && !e.altKey) {
         e.preventDefault();
         setFontSize((s) => Math.min(FONT_SIZE_MAX, s + 1));
-      } else if (e.key === "-") {
+      } else if (e.key === "-" && !e.altKey) {
         e.preventDefault();
         setFontSize((s) => Math.max(FONT_SIZE_MIN, s - 1));
-      } else if (e.key === "0") {
+      } else if (e.key === "0" && !e.altKey) {
         e.preventDefault();
         setFontSize(FONT_SIZE_DEFAULT);
       } else if (
@@ -616,6 +617,40 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
     desktopModalOpen,
     closeConfirm,
     contextMenu,
+  ]);
+
+  // Global Ctrl/Meta + Mouse Wheel (and Precision Trackpad Pinch) document font zoom.
+  // Capture-phase passive:false listener prevents WebView2 native page zoom while yielding to ImageLightbox.
+  const wheelZoomAccRef = useRef(createWheelZoomAccumulator());
+  useEffect(() => {
+    const onWheelZoom = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (lightboxImage) return;
+      e.preventDefault();
+      if (hunkReview || desktopModalOpen || closeConfirm || paletteOpen || contextMenu) {
+        return;
+      }
+      const step = consumeWheelZoomDelta(
+        wheelZoomAccRef.current,
+        e.deltaY,
+        e.deltaMode,
+        e.timeStamp || performance.now()
+      );
+      if (step === 0) return;
+      hideCtrlHoverPeek();
+      inputCaretController.hide();
+      setFontSize((s) => Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, s + step)));
+    };
+    window.addEventListener("wheel", onWheelZoom, { passive: false, capture: true });
+    return () => window.removeEventListener("wheel", onWheelZoom, true);
+  }, [
+    lightboxImage,
+    hunkReview,
+    desktopModalOpen,
+    closeConfirm,
+    paletteOpen,
+    contextMenu,
+    setFontSize,
   ]);
 
   return {

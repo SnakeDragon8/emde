@@ -90,7 +90,7 @@ describe("Number Hover & Sandbox Security Utils", () => {
     ]);
     expect(built.srcdoc).toContain("Content-Security-Policy");
     expect(built.srcdoc).toContain("connect-src 'none'");
-    expect(built.srcdoc).toContain("--emde-bg:#121419");
+    expect(built.srcdoc).toContain("--emde-bg:#0f0f10");
     expect(built.srcdoc).not.toContain('<script src="https://cdn.example.com/lib.js">');
 
     const sepia = buildSandboxedSrcdoc("<div>Hi</div>", "html", "sepia");

@@ -4,12 +4,12 @@ import { EditorState, NodeSelection, Plugin, TextSelection } from "prosemirror-s
 import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
 import { history, isHistoryTransaction, redo, undo } from "prosemirror-history";
 import { keymap } from "prosemirror-keymap";
-import { baseKeymap, setBlockType, toggleMark, wrapIn } from "prosemirror-commands";
-import { liftListItem, sinkListItem, splitListItem } from "prosemirror-schema-list";
+import { baseKeymap, toggleMark } from "prosemirror-commands";
+import { liftListItem, sinkListItem } from "prosemirror-schema-list";
 import { goToNextCell, isInTable, tableEditing } from "prosemirror-tables";
 import type {
   AnchorCheckResult,
-  ContextMenuAction,
+  ContextMenuEntry,
   F8HighlightEntry,
   InspectorSelection,
   MacroEvalResult,
@@ -59,13 +59,41 @@ import { pulseSelectionCopy } from "@/utils/copyFeedback";
 import { createSurfaceId, registerInteractionSurface } from "./interactionBus";
 import { inputCaretController } from "@/utils/inputCaretController";
 import {
+  addRowAfter,
+  clearInlineFormatting,
+  copySelectionAsMarkdown,
+  deleteRow,
+  insertDocumentBlock,
+  moveTableColumn,
+  moveTableRow,
+  pastePlainTextIntoView,
+  setHeadingLevel,
+  setParagraphBlock,
+  toggleBlockquote,
+  toggleListKind,
+} from "./pmCommands";
+import {
   createProseMirrorEditorHandle,
   executeSlashCommandOnView,
   type ProseMirrorEditorHandle,
 } from "./pmEditorHandle";
+import { createFocusHighlightPlugin } from "./pmLineFocus";
 import { createEmdeNodeViews } from "./pmNodeViews";
 import { handleProseContextMenu } from "./pmContextMenu";
 import { handleProseEditorMouseDown } from "./pmMouseDown";
+import {
+  adjustHeadingLevel,
+  createSelectionWrapPlugin,
+  handleExitInlineMarkRight,
+  handleSmartBackspace,
+  handleSmartEnter,
+  handleSmartTableTab,
+  META_AUTO_FOCUS_CODE,
+  META_AUTO_OPEN_EDIT,
+  META_AUTO_OPEN_LANG_PICKER,
+  selectCurrentLine,
+  selectCurrentWord,
+} from "./typoraKeymap";
 
 export type { ProseMirrorEditorHandle } from "./pmEditorHandle";
 
@@ -82,7 +110,8 @@ interface ProseMirrorEditorProps {
   onSelectInspector?: (sel: InspectorSelection) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
+  onPickImage?: () => void;
   onPasteImage?: (file: File) => Promise<string | null>;
   onLargeHtmlPasted?: (pos: number, lang: "html" | "svg", content: string, lineCount: number) => void;
   onHexDumpPasted?: (pos: number, rawText: string) => void;
@@ -121,6 +150,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   onToggleF8Term,
   onClearAllF8,
   onOpenContextMenu,
+  onPickImage,
   onPasteImage = noopAsyncNull,
   onLargeHtmlPasted = noop,
   onHexDumpPasted = noop,
@@ -158,6 +188,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
     onToggleF8Term,
     onClearAllF8,
     onOpenContextMenu,
+    onPickImage,
     onPasteImage,
     onLargeHtmlPasted,
     onHexDumpPasted,
@@ -186,6 +217,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
       onToggleF8Term,
       onClearAllF8,
       onOpenContextMenu,
+      onPickImage,
       onPasteImage,
       onLargeHtmlPasted,
       onHexDumpPasted,
@@ -302,7 +334,15 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   const handleConfirmLink = useCallback((from: number, to: number, href: string | null) => {
     setLinkPopover(null);
     const view = viewRef.current;
-    if (!view || from >= to || to > view.state.doc.content.size) return;
+    if (!view || from > to || to > view.state.doc.content.size) return;
+    if (from === to) {
+      if (href) {
+        const linkNode = emdeSchema.text(href, [emdeSchema.marks.link.create({ href })]);
+        view.dispatch(view.state.tr.insert(from, linkNode).scrollIntoView());
+      }
+      view.focus();
+      return;
+    }
     let tr = view.state.tr.removeMark(from, to, emdeSchema.marks.link);
     if (href) {
       tr = tr.addMark(from, to, emdeSchema.marks.link.create({ href }));
@@ -336,16 +376,19 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
         ...(readOnly
           ? [
               createSearchPlugin(),
+              createFocusHighlightPlugin(),
               createChipSelectionPlugin(),
               createSelectionOverlayPlugin(host),
             ]
           : [
               createImeGuardPlugin(),
               createSearchPlugin(),
+              createFocusHighlightPlugin(),
               createChipSelectionPlugin(),
               createSelectionOverlayPlugin(host),
               tableEditing(),
               history({ depth: 200, newGroupDelay: 350 }),
+              createSelectionWrapPlugin(),
               buildImeSafeInputRules(),
               createSmartPastePlugin({
                 onPasteImage: (file) => callbacksRef.current.onPasteImage(file),
@@ -363,13 +406,65 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                 "Mod-u": toggleMark(emdeSchema.marks.underline),
                 "Mod-`": toggleMark(emdeSchema.marks.code),
                 "Alt-Shift-5": toggleMark(emdeSchema.marks.strike),
-                "Shift-Ctrl-1": setBlockType(emdeSchema.nodes.heading, { level: 1 }),
-                "Shift-Ctrl-2": setBlockType(emdeSchema.nodes.heading, { level: 2 }),
-                "Shift-Ctrl-3": setBlockType(emdeSchema.nodes.heading, { level: 3 }),
-                "Shift-Ctrl-4": setBlockType(emdeSchema.nodes.heading, { level: 4 }),
-                "Shift-Ctrl-5": setBlockType(emdeSchema.nodes.heading, { level: 5 }),
-                "Shift-Ctrl-6": setBlockType(emdeSchema.nodes.heading, { level: 6 }),
-                "Shift-Ctrl->": wrapIn(emdeSchema.nodes.blockquote),
+                "Mod-1": setHeadingLevel(1),
+                "Mod-2": setHeadingLevel(2),
+                "Mod-3": setHeadingLevel(3),
+                "Mod-4": setHeadingLevel(4),
+                "Mod-5": setHeadingLevel(5),
+                "Mod-6": setHeadingLevel(6),
+                "Shift-Mod-0": setParagraphBlock(),
+                "Shift-Ctrl-1": setHeadingLevel(1),
+                "Shift-Ctrl-2": setHeadingLevel(2),
+                "Shift-Ctrl-3": setHeadingLevel(3),
+                "Shift-Ctrl-4": setHeadingLevel(4),
+                "Shift-Ctrl-5": setHeadingLevel(5),
+                "Shift-Ctrl-6": setHeadingLevel(6),
+                "Mod-Alt-=": adjustHeadingLevel(1),
+                "Mod-Alt--": adjustHeadingLevel(-1),
+                "Shift-Ctrl->": toggleBlockquote,
+                "Shift-Mod-q": toggleBlockquote,
+                "Shift-Mod-]": toggleListKind("bullet"),
+                "Shift-Mod-[": toggleListKind("ordered"),
+                "Shift-Mod-x": toggleListKind("task"),
+                "Mod-\\": clearInlineFormatting,
+                "Mod-l": selectCurrentLine,
+                "Mod-d": selectCurrentWord,
+                "Shift-Mod-c": (_st, _dispatch, v) => (v ? copySelectionAsMarkdown(v, host) : false),
+                "Shift-Mod-v": (_st, _dispatch, v) => {
+                  if (!v) return false;
+                  pastePlainTextIntoView(v);
+                  return true;
+                },
+                "Mod-t": (_st, _dispatch, v) => (v ? insertDocumentBlock("table", v) : false),
+                "Shift-Mod-k": (_st, _dispatch, v) =>
+                  v ? insertDocumentBlock("code_block", v) : false,
+                "Shift-Mod-m": (_st, _dispatch, v) =>
+                  v ? insertDocumentBlock("math_block", v) : false,
+                "Shift-Mod-i": () => {
+                  if (!callbacksRef.current.onPickImage) return false;
+                  callbacksRef.current.onPickImage();
+                  return true;
+                },
+                "Shift-Mod-l": (st, _dispatch, v) => {
+                  if (!v) return false;
+                  const { from, to } = st.selection;
+                  const coords = v.coordsAtPos(from);
+                  setLinkPopover({
+                    left: coords.left,
+                    top: coords.bottom + 6,
+                    from,
+                    to,
+                    initialHref: "",
+                    hasExistingLink: false,
+                  });
+                  return true;
+                },
+                "Mod-Enter": (s, d) => (isInTable(s) ? addRowAfter(s, d) : false),
+                "Shift-Mod-Backspace": (s, d) => (isInTable(s) ? deleteRow(s, d) : false),
+                "Alt-ArrowUp": (s, d) => (isInTable(s) ? moveTableRow(-1)(s, d) : false),
+                "Alt-ArrowDown": (s, d) => (isInTable(s) ? moveTableRow(1)(s, d) : false),
+                "Alt-ArrowLeft": (s, d) => (isInTable(s) ? moveTableColumn(-1)(s, d) : false),
+                "Alt-ArrowRight": (s, d) => (isInTable(s) ? moveTableColumn(1)(s, d) : false),
                 "Shift-Enter": (st, dispatch) => {
                   if (dispatch) {
                     dispatch(
@@ -380,13 +475,15 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                   }
                   return true;
                 },
-                Enter: splitListItem(emdeSchema.nodes.list_item),
+                Enter: handleSmartEnter,
+                Backspace: handleSmartBackspace,
                 Tab: (s, d, v) =>
-                  isInTable(s) ? goToNextCell(1)(s, d, v) : sinkListItem(emdeSchema.nodes.list_item)(s, d),
+                  isInTable(s) ? handleSmartTableTab(s, d, v) : sinkListItem(emdeSchema.nodes.list_item)(s, d),
                 "Shift-Tab": (s, d, v) =>
                   isInTable(s)
                     ? goToNextCell(-1)(s, d, v)
                     : liftListItem(emdeSchema.nodes.list_item)(s, d),
+                ArrowRight: handleExitInlineMarkRight,
                 ArrowDown: (_s, _d, v) => (v ? enterCodeBlockFromProse(v, 1) : false),
                 ArrowUp: (_s, _d, v) => (v ? enterCodeBlockFromProse(v, -1) : false),
               }),
@@ -539,6 +636,9 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             onOpenLightbox: (src, alt, rawSrc, adaptKey) =>
               callbacksRef.current.onOpenLightbox?.(src, alt, rawSrc, adaptKey),
             onOpenLink: (href) => callbacksRef.current.onOpenLink?.(href),
+            onPickImage: callbacksRef.current.onPickImage
+              ? () => callbacksRef.current.onPickImage?.()
+              : undefined,
             onTrackSymbol: (sym, code) => callbacksRef.current.onTrackSymbol?.(sym, code),
             onFindReferences: (q) => callbacksRef.current.onFindReferences(q),
             onOpenLinkPopover: setLinkPopover,
@@ -569,6 +669,24 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
       dispatchTransaction(tr) {
         const nextState = view.state.apply(tr);
         view.updateState(nextState);
+
+        if (!readOnly) {
+          const openLangPos = tr.getMeta(META_AUTO_OPEN_LANG_PICKER);
+          if (typeof openLangPos === "number") {
+            const domNode = view.nodeDOM(openLangPos) as HTMLElement | null;
+            domNode?.dispatchEvent(new CustomEvent("emde-open-lang-picker"));
+          }
+          const focusCodePos = tr.getMeta(META_AUTO_FOCUS_CODE);
+          if (typeof focusCodePos === "number") {
+            const domNode = view.nodeDOM(focusCodePos) as HTMLElement | null;
+            domNode?.dispatchEvent(new CustomEvent("emde-focus-code"));
+          }
+          const openEditPos = tr.getMeta(META_AUTO_OPEN_EDIT);
+          if (typeof openEditPos === "number") {
+            const domNode = view.nodeDOM(openEditPos) as HTMLElement | null;
+            domNode?.dispatchEvent(new CustomEvent("emde-open-edit"));
+          }
+        }
 
         if (!readOnly && isHistoryTransaction(tr)) {
           callbacksRef.current.onHistoryApplied?.();
@@ -728,7 +846,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
     };
   }, [docKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const view = viewRef.current;
     if (!view || markdown === lastEmittedRef.current) return;
     const { doc, ctx } = parseMarkdownToDoc(markdown, { readOnly });
@@ -745,7 +863,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
       tr.setSelection(findInitialSafeSelection(tr.doc));
     }
     view.dispatch(tr);
-  }, [markdown]);
+  }, [markdown, readOnly]);
 
   return (
     <>

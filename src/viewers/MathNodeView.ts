@@ -1,4 +1,5 @@
 import type { Node as PMNode } from "prosemirror-model";
+import { TextSelection } from "prosemirror-state";
 import type { EditorView, NodeView } from "prosemirror-view";
 import {
   bindNativeTextInputGuards,
@@ -279,11 +280,34 @@ export class MathNodeView implements NodeView {
       const next = input.value.trim();
       const pos = this.getPos();
       this.teardownEditPopover();
-      if (pos !== undefined && next !== rawLatex) {
-        const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
+      let tr = pos !== undefined ? this.view.state.tr : null;
+      if (tr && pos !== undefined && next !== rawLatex) {
+        tr = tr.setNodeMarkup(pos, undefined, {
           ...this.node.attrs,
           latex: next,
         });
+      }
+      if (refocusEditor && tr && pos !== undefined) {
+        const afterPos = pos + this.node.nodeSize;
+        if (this.isBlock) {
+          const nextNode = tr.doc.nodeAt(afterPos);
+          if (nextNode && nextNode.isTextblock) {
+            tr = tr.setSelection(TextSelection.create(tr.doc, afterPos + 1));
+          } else {
+            const paraType = this.view.state.schema.nodes.paragraph;
+            if (paraType) {
+              tr = tr.insert(afterPos, paraType.create());
+              tr = tr.setSelection(TextSelection.create(tr.doc, afterPos + 1));
+            }
+          }
+        } else {
+          tr = tr.setSelection(
+            TextSelection.create(tr.doc, Math.min(afterPos, tr.doc.content.size))
+          );
+        }
+        tr = tr.scrollIntoView();
+      }
+      if (tr && (tr.docChanged || tr.selectionSet)) {
         this.view.dispatch(tr);
       }
       this.renderMath(next);

@@ -60,7 +60,7 @@ it("places the source caret just after multiline Windows clipboard text", async 
     const view = EditorView.findFromDOM(content)!;
     content.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await act(async () => {
-      menu.find(action => action.id === "edit-paste")!.run();
+      menu.find(action => action.id === "edit-paste")!.run?.();
     });
     expect(onChange).toHaveBeenCalledExactlyOnceWith("一\r\n二# 标题\r\n内容");
     expect(view.state.selection.main.head).toBe("一\n二".length);

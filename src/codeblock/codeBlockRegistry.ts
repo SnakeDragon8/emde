@@ -7,9 +7,21 @@ import type {
   ViewMode,
 } from "@/types/emde";
 import { notifySemanticsRefresh } from "./codeSemantics";
-import { getLastCtrlPointerCoords } from "./ctrlHoverPeek";
+import {
+  getLastCtrlPointerCoords,
+  subscribeCtrlLock,
+} from "./ctrlHoverPeek";
 
 export const CODEBLOCK_SCROLL_ROOT_SELECTOR = ".emde-document-scroll, .emde-ctx-md-rendered";
+
+export interface CodeLineScrollOptions {
+  instant?: boolean;
+  flash?: boolean;
+  persistent?: boolean;
+  symbol?: string;
+  onScrolled?: () => void;
+  shouldContinue?: () => boolean;
+}
 
 export interface CodeBlockRegistryEntry {
   readonly dom: HTMLElement;
@@ -27,12 +39,13 @@ export interface CodeBlockRegistryEntry {
   focusAndOpenDriftDrawerPublic(): void;
   syncIfDrifted(): boolean;
   clearSelectionIfInactive(): void;
+  clearFocusHighlight(): void;
   isCodeEditable(): boolean;
   hoverAtPointer(hit: Element, pt: { x: number; y: number }): void;
   scrollToCodeLine(
     oneBasedLine: number,
     scrollContainer: HTMLElement | null,
-    opts?: { instant?: boolean; flash?: boolean }
+    opts?: CodeLineScrollOptions
   ): boolean;
 }
 
@@ -75,13 +88,19 @@ function getProximityObserver(scrollRoot: Element | null): IntersectionObserver 
   return obs;
 }
 
-function onCtrlPress(ev: KeyboardEvent) {
-  if (ev.repeat || (ev.key !== "Control" && ev.key !== "Meta")) return;
+let unsubscribeGlobalCtrlLock: (() => void) | null = null;
+
+function hoverCodeBlockAtLastPointer(): void {
   const pt = getLastCtrlPointerCoords();
   if (!pt) return;
   const hit = document.elementFromPoint(pt.x, pt.y);
   const block = hit?.closest(".emde-codeblock-wrapper");
   if (hit && block) blocksByDom.get(block)?.hoverAtPointer(hit, pt);
+}
+
+function onCtrlPress(ev: KeyboardEvent) {
+  if (ev.repeat || (ev.key !== "Control" && ev.key !== "Meta")) return;
+  hoverCodeBlockAtLastPointer();
 }
 
 export function registerCodeBlockView(
@@ -91,6 +110,9 @@ export function registerCodeBlockView(
   blocksByDom.set(entry.dom, entry);
   if (!activeCodeBlockViews.size) {
     window.addEventListener("keydown", onCtrlPress);
+    unsubscribeGlobalCtrlLock = subscribeCtrlLock((locked) => {
+      if (locked) hoverCodeBlockAtLastPointer();
+    });
   }
   activeCodeBlockViews.add(entry);
   let editorSet = codeBlocksByEditor.get(pmView);
@@ -114,6 +136,8 @@ export function unregisterCodeBlockView(
   }
   if (!activeCodeBlockViews.size) {
     window.removeEventListener("keydown", onCtrlPress);
+    unsubscribeGlobalCtrlLock?.();
+    unsubscribeGlobalCtrlLock = null;
     fallbackProximityObserver?.disconnect();
     fallbackProximityObserver = undefined;
   }
@@ -241,6 +265,17 @@ export function clearOtherCodeBlockSelections(except?: CodeBlockRegistryEntry): 
   for (const nv of activeCodeBlockViews) {
     if (nv !== except) {
       nv.clearSelectionIfInactive();
+    }
+  }
+}
+
+export function clearCodeBlockFocusHighlights(
+  pmView?: PMView | null,
+  except?: CodeBlockRegistryEntry
+): void {
+  for (const nv of getScopedCodeBlocks(pmView)) {
+    if (nv !== except) {
+      nv.clearFocusHighlight();
     }
   }
 }

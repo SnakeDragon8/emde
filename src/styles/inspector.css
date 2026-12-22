@@ -336,6 +336,11 @@
   100% { background-color: var(--focus-trace); }
 }
 
+@keyframes emdeCtxLineFlashAlt {
+  0%, 26% { background-color: var(--emde-selection-bg); }
+  100% { background-color: var(--focus-trace); }
+}
+
 .emde-ctx-code .cm-line.is-focus-line {
   --focus-trace: color-mix(in srgb, var(--emde-accent-soft) 52%, transparent);
   background-color: var(--focus-trace);
@@ -428,4 +433,92 @@ html.emde-ctrl-pressed .emde-ctx-sym-link:hover {
 .emde-ctx-md-rendered .emde-math-block {
   margin: 12px 0;
   overflow-x: auto;
+}
+
+/* Persistent focus-line & matched-symbol highlights inside Sidebar Rendered Markdown (parity with Source Mode) */
+.emde-ctx-md-rendered .cm-line.is-focus-line {
+  --focus-trace: color-mix(in srgb, var(--emde-accent-soft) 56%, transparent);
+  background-color: var(--focus-trace);
+  box-shadow: inset 2.5px 0 0 var(--emde-accent);
+}
+
+.emde-ctx-md-rendered .cm-line.is-focus-flash {
+  animation: emdeCtxLineFlash 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-md-rendered .cm-line.is-focus-flash-alt {
+  animation: emdeCtxLineFlashAlt 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-md-rendered .cm-lineNumbers .cm-gutterElement.is-focus-lno {
+  color: var(--emde-accent);
+  opacity: 1;
+  font-weight: 600;
+}
+
+.emde-ctx-md-rendered .ProseMirror .emde-ctx-focus-block {
+  --focus-trace: color-mix(in srgb, var(--emde-accent-soft) 56%, transparent);
+  background-color: var(--focus-trace);
+  box-shadow: inset 3px 0 0 var(--emde-accent);
+  border-radius: 4px;
+  padding-left: 8px;
+  padding-right: 6px;
+  margin-left: -8px;
+  margin-right: -6px;
+  transition: background-color 0.2s ease;
+}
+
+.emde-ctx-md-rendered .ProseMirror .emde-ctx-focus-block.is-focus-flash {
+  animation: emdeCtxLineFlash 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-md-rendered .ProseMirror .emde-ctx-focus-block.is-focus-flash-alt {
+  animation: emdeCtxLineFlashAlt 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tr.emde-ctx-focus-block {
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 0;
+  padding-right: 0;
+  background-color: transparent;
+  box-shadow: none;
+  border-radius: 0;
+  animation: none;
+}
+
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block > td,
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block > th,
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block:hover > td,
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block:hover > th {
+  --focus-trace: color-mix(in srgb, var(--emde-accent-soft) 62%, transparent);
+  background-color: var(--focus-trace);
+}
+
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block > td:first-child,
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block > th:first-child {
+  box-shadow: inset 3px 0 0 var(--emde-accent);
+}
+
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block.is-focus-flash > td,
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block.is-focus-flash > th {
+  animation: emdeCtxLineFlash 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block.is-focus-flash-alt > td,
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror tbody tr.emde-ctx-focus-block.is-focus-flash-alt > th {
+  animation: emdeCtxLineFlashAlt 1.4s var(--emde-motion-ease) forwards;
+}
+
+.emde-ctx-md-rendered .ProseMirror hr.emde-ctx-focus-block {
+  border-top-color: var(--emde-accent);
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.emde-ctx-md-rendered .emde-pm-surface .ProseMirror .emde-ctx-focus-symbol,
+.emde-ctx-md-rendered .cm-line .emde-ctx-focus-symbol {
+  background: color-mix(in srgb, var(--emde-accent) 22%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--emde-accent) 46%, transparent);
+  border-radius: 3px;
 }

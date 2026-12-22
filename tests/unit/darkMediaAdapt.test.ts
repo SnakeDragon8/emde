@@ -22,10 +22,10 @@ describe("Dark-mode HTML/SVG sandbox & image adaptation (Scheme C)", () => {
     expect(built.autoDarkCandidate).toBe(false);
     expect(built.darkAdapt).toBe("native");
     expect(built.srcdoc).toContain("color-scheme: dark;");
-    expect(built.srcdoc).toContain("-webkit-font-smoothing: antialiased;");
+    expect(built.srcdoc).toContain("-webkit-font-smoothing: auto;");
     expect(built.srcdoc).toContain("button, input, select, textarea");
     expect(built.srcdoc).toContain("color: inherit;");
-    expect(built.srcdoc).toContain("--emde-fg:#dfe3ec;");
+    expect(built.srcdoc).toContain("--emde-fg:#d8d8d9;");
   });
 
   it("injects CJK sans fallback before generic monospace to block Windows SimSun fallback", () => {

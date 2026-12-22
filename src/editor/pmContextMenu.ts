@@ -1,18 +1,11 @@
 import { toggleMark } from "prosemirror-commands";
 import { NodeSelection, TextSelection } from "prosemirror-state";
-import {
-  addColumnAfter,
-  addRowAfter,
-  deleteColumn,
-  deleteRow,
-  deleteTable,
-  isInTable,
-} from "prosemirror-tables";
 import type { EditorView } from "prosemirror-view";
 import type { FindReferences } from "@/services/references";
 import type {
   AnchorCheckResult,
   ContextMenuAction,
+  ContextMenuEntry,
   ThemeMode,
   ViewMode,
 } from "@/types/emde";
@@ -48,6 +41,32 @@ import { inlineReference } from "./editorPlugins";
 import { collectDocCodeSnippets, findProseNumericAtCoords } from "./inlineCodeNav";
 import { claimInteractionFocus } from "./interactionBus";
 import type { LinkPopoverState } from "./LinkPopover";
+import {
+  addColumnAfter,
+  addColumnBefore,
+  addRowAfter,
+  addRowBefore,
+  clearInlineFormatting,
+  copySelectionAsHtml,
+  copySelectionAsMarkdown,
+  copySelectionAsPlainText,
+  copySelectionSimplified,
+  deleteColumn,
+  deleteRow,
+  deleteTable,
+  formatCurrentTable,
+  insertDocumentBlock,
+  insertParagraphRelative,
+  inspectProseContext,
+  moveTableColumn,
+  moveTableRow,
+  pastePlainTextIntoView,
+  serializeCurrentTableMarkdown,
+  setHeadingLevel,
+  setParagraphBlock,
+  toggleBlockquote,
+  toggleListKind,
+} from "./pmCommands";
 import { emdeSchema } from "./schema";
 
 export function findChipNodePos(v: EditorView, atomEl: HTMLElement): number | undefined {
@@ -127,9 +146,10 @@ export interface ProseContextMenuDeps {
   getViewMode: () => ViewMode;
   getAnchorChecks: () => AnchorCheckResult[];
   onInspectSourceAnchor: (raw: string) => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
   onOpenLink?: (href: string) => void;
+  onPickImage?: () => void;
   onTrackSymbol?: (symbolName: string, contextCode?: string) => void;
   onFindReferences: FindReferences;
   onOpenLinkPopover: (state: LinkPopoverState) => void;
@@ -152,8 +172,8 @@ export function handleProseContextMenu(
   claimInteractionFocus(deps.surfaceId);
   dismissAllPassivePopovers();
 
-  // If there is no active multi-char text range selection and the user right-clicks directly
-  // on a Class-B Object/Chip (math, image, frontmatter, source anchor), focus it cleanly first.
+  // 1. Focus Class-B Object/Chip (math, image, frontmatter, source anchor) or <hr>, or move
+  // collapsed selection to the right-clicked block so context menus ALWAYS match the clicked target!
   const initSel = v.state.selection;
   const hasInitialRange = !initSel.empty && !(initSel instanceof NodeSelection);
   if (!hasInitialRange) {
@@ -171,6 +191,65 @@ export function handleProseContextMenu(
         }
       } catch {
         // Ignore unresolvable DOM positions
+      }
+    } else if (!deps.readOnly) {
+      const hrEl = target.closest("hr") as HTMLElement | null;
+      if (hrEl) {
+        try {
+          const rawPos = v.posAtDOM(hrEl, 0);
+          const hrPos = [rawPos, rawPos - 1].find(
+            (p) =>
+              p >= 0 &&
+              p < v.state.doc.content.size &&
+              v.state.doc.nodeAt(p)?.type === emdeSchema.nodes.horizontal_rule
+          );
+          if (hrPos !== undefined) {
+            v.dispatch(v.state.tr.setSelection(NodeSelection.create(v.state.doc, hrPos)));
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        const hit = v.posAtCoords({ left: event.clientX, top: event.clientY });
+        if (hit && hit.pos >= 0 && hit.pos <= v.state.doc.content.size) {
+          try {
+            const nextSel = TextSelection.near(v.state.doc.resolve(hit.pos));
+            if (nextSel.from !== v.state.selection.from || nextSel.to !== v.state.selection.to) {
+              v.dispatch(v.state.tr.setSelection(nextSel));
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } else if (!deps.readOnly) {
+    // If the user has an existing range selection but right-clicked OUTSIDE that selection,
+    // relocate cursor cleanly to the right-clicked block (just like Typora).
+    const hit = v.posAtCoords({ left: event.clientX, top: event.clientY });
+    if (hit && (hit.pos < initSel.from || hit.pos > initSel.to)) {
+      const hrEl = target.closest("hr") as HTMLElement | null;
+      if (hrEl) {
+        try {
+          const rawPos = v.posAtDOM(hrEl, 0);
+          const hrPos = [rawPos, rawPos - 1].find(
+            (p) =>
+              p >= 0 &&
+              p < v.state.doc.content.size &&
+              v.state.doc.nodeAt(p)?.type === emdeSchema.nodes.horizontal_rule
+          );
+          if (hrPos !== undefined) {
+            v.dispatch(v.state.tr.setSelection(NodeSelection.create(v.state.doc, hrPos)));
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          v.dispatch(v.state.tr.setSelection(TextSelection.near(v.state.doc.resolve(hit.pos))));
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -449,18 +528,44 @@ export function handleProseContextMenu(
     return true;
   }
 
+  const proseCtx = inspectProseContext(v.state);
+  const onHr = proseCtx.block.kind === "horizontal_rule";
+  const hrPos = proseCtx.block.kind === "horizontal_rule" ? proseCtx.block.pos : null;
+
+  const deleteCurrentTarget = () => {
+    if (hrPos !== null) {
+      const hrNode = v.state.doc.nodeAt(hrPos);
+      if (hrNode) {
+        v.dispatch(v.state.tr.delete(hrPos, hrPos + hrNode.nodeSize).scrollIntoView());
+      }
+    } else if (hasRangeSel) {
+      v.dispatch(v.state.tr.deleteSelection().scrollIntoView());
+    }
+    v.focus();
+  };
+
   const items = buildProseContextMenu({
-    hasRangeSelection: hasRangeSel,
+    context: proseCtx,
     existingLinkHref: existingHref,
     core: {
-      hasSelection: hasRangeSel,
+      canDelete: hasRangeSel || onHr,
       onCut: () => {
+        if (onHr && hrPos !== null) {
+          writeClipboardSafe("---\n");
+          deleteCurrentTarget();
+          return;
+        }
         if (!hasRangeSel) return;
         writeClipboardSafe(selectedText);
         v.dispatch(v.state.tr.deleteSelection());
         v.focus();
       },
       onCopy: () => {
+        if (onHr) {
+          writeClipboardSafe("---\n");
+          v.focus();
+          return;
+        }
         if (!hasRangeSel) return;
         writeClipboardSafe(selectedText);
         pulseSelectionCopy(deps.host.querySelector(".emde-pm-selection-layer"));
@@ -469,61 +574,127 @@ export function handleProseContextMenu(
       onPaste: () => {
         void readClipboardSafe().then((clip) => {
           if (!clip) return;
-          v.dispatch(v.state.tr.insertText(clip));
+          v.dispatch(v.state.tr.insertText(clip).scrollIntoView());
           v.focus();
         });
       },
-      onSelectAll: () => {
-        v.dispatch(
-          v.state.tr.setSelection(
-            TextSelection.create(v.state.doc, 1, Math.max(1, v.state.doc.content.size - 1))
-          )
-        );
+      onDelete: deleteCurrentTarget,
+    },
+    copyPasteAs: {
+      onCopyMarkdown: () => {
+        copySelectionAsMarkdown(v, deps.host);
+        v.focus();
+      },
+      onCopyHtml: () => {
+        copySelectionAsHtml(v, deps.host);
+        v.focus();
+      },
+      onCopySimplified: () => {
+        copySelectionSimplified(v, deps.host);
+        v.focus();
+      },
+      onCopyPlainText: () => {
+        copySelectionAsPlainText(v, deps.host);
+        v.focus();
+      },
+      onPastePlainText: () => {
+        pastePlainTextIntoView(v);
+      },
+    },
+    format: {
+      onBold: () => {
+        toggleMark(emdeSchema.marks.strong)(v.state, v.dispatch);
+        v.focus();
+      },
+      onItalic: () => {
+        toggleMark(emdeSchema.marks.em)(v.state, v.dispatch);
+        v.focus();
+      },
+      onInlineCode: () => {
+        toggleMark(emdeSchema.marks.code)(v.state, v.dispatch);
+        v.focus();
+      },
+      onEditLink: () => {
+        deps.onOpenLinkPopover({
+          left: anchorLeft,
+          top: anchorTop,
+          from: linkFrom,
+          to: linkTo,
+          initialHref: existingHref || "",
+          hasExistingLink: Boolean(existingHref),
+        });
+      },
+      onOpenLink:
+        existingHref && deps.onOpenLink ? () => deps.onOpenLink?.(existingHref!) : undefined,
+      onRemoveLink: existingHref
+        ? () => {
+            v.dispatch(v.state.tr.removeMark(linkFrom, linkTo, emdeSchema.marks.link));
+            v.focus();
+          }
+        : undefined,
+      onStrike: () => {
+        toggleMark(emdeSchema.marks.strike)(v.state, v.dispatch);
+        v.focus();
+      },
+      onUnderline: () => {
+        toggleMark(emdeSchema.marks.underline)(v.state, v.dispatch);
+        v.focus();
+      },
+      onHighlight: () => {
+        toggleMark(emdeSchema.marks.highlight)(v.state, v.dispatch);
+        v.focus();
+      },
+      onClearFormat: () => {
+        clearInlineFormatting(v.state, v.dispatch);
+        v.focus();
+      },
+      onToggleQuote: () => {
+        toggleBlockquote(v.state, v.dispatch);
+        v.focus();
+      },
+      onToggleOrderedList: () => {
+        toggleListKind("ordered")(v.state, v.dispatch);
+        v.focus();
+      },
+      onToggleBulletList: () => {
+        toggleListKind("bullet")(v.state, v.dispatch);
+        v.focus();
+      },
+      onToggleTaskList: () => {
+        toggleListKind("task")(v.state, v.dispatch);
+        v.focus();
+      },
+      onSetHeading: (level) => {
+        setHeadingLevel(level)(v.state, v.dispatch);
+        v.focus();
+      },
+      onSetParagraph: () => {
+        setParagraphBlock()(v.state, v.dispatch);
         v.focus();
       },
     },
-    onBold: () => {
-      toggleMark(emdeSchema.marks.strong)(v.state, v.dispatch);
-      v.focus();
-    },
-    onItalic: () => {
-      toggleMark(emdeSchema.marks.em)(v.state, v.dispatch);
-      v.focus();
-    },
-    onStrike: () => {
-      toggleMark(emdeSchema.marks.strike)(v.state, v.dispatch);
-      v.focus();
-    },
-    onUnderline: () => {
-      toggleMark(emdeSchema.marks.underline)(v.state, v.dispatch);
-      v.focus();
-    },
-    onHighlight: () => {
-      toggleMark(emdeSchema.marks.highlight)(v.state, v.dispatch);
-      v.focus();
-    },
-    onInlineCode: () => {
-      toggleMark(emdeSchema.marks.code)(v.state, v.dispatch);
-      v.focus();
-    },
-    onOpenLink:
-      existingHref && deps.onOpenLink ? () => deps.onOpenLink?.(existingHref!) : undefined,
-    onEditLink: () => {
-      deps.onOpenLinkPopover({
-        left: anchorLeft,
-        top: anchorTop,
-        from: linkFrom,
-        to: linkTo,
-        initialHref: existingHref || "",
-        hasExistingLink: Boolean(existingHref),
-      });
-    },
-    onRemoveLink: existingHref
-      ? () => {
-          v.dispatch(v.state.tr.removeMark(linkFrom, linkTo, emdeSchema.marks.link));
+    insert: {
+      onInsertImage: () => {
+        if (deps.onPickImage) {
+          deps.onPickImage();
+        } else {
+          v.dispatch(v.state.tr.insertText("![图片]()").scrollIntoView());
           v.focus();
         }
-      : undefined,
+      },
+      onInsertBlock: (kind) => {
+        insertDocumentBlock(kind, v);
+      },
+      onInsertParagraphAbove: () => {
+        insertParagraphRelative("before")(v.state, v.dispatch);
+        v.focus();
+      },
+      onInsertParagraphBelow: () => {
+        insertParagraphRelative("after")(v.state, v.dispatch);
+        v.focus();
+      },
+    },
+    onDeleteHr: onHr ? deleteCurrentTarget : undefined,
     onInspectSymbol:
       inlineRefQuery && deps.onTrackSymbol
         ? () => {
@@ -535,14 +706,38 @@ export function handleProseContextMenu(
       ? () => openBitCalc(proseBitCalcTarget.parsed, proseBitCalcTarget.range)
       : undefined,
     table:
-      target.closest("table") && isInTable(v.state)
+      proseCtx.block.kind === "table"
         ? {
-            onAddRow: () => {
+            onAddRowBefore: () => {
+              addRowBefore(v.state, v.dispatch);
+              v.focus();
+            },
+            onAddRowAfter: () => {
               addRowAfter(v.state, v.dispatch);
               v.focus();
             },
-            onAddCol: () => {
+            onAddColBefore: () => {
+              addColumnBefore(v.state, v.dispatch);
+              v.focus();
+            },
+            onAddColAfter: () => {
               addColumnAfter(v.state, v.dispatch);
+              v.focus();
+            },
+            onMoveRowUp: () => {
+              moveTableRow(-1)(v.state, v.dispatch);
+              v.focus();
+            },
+            onMoveRowDown: () => {
+              moveTableRow(1)(v.state, v.dispatch);
+              v.focus();
+            },
+            onMoveColLeft: () => {
+              moveTableColumn(-1)(v.state, v.dispatch);
+              v.focus();
+            },
+            onMoveColRight: () => {
+              moveTableColumn(1)(v.state, v.dispatch);
               v.focus();
             },
             onDeleteRow: () => {
@@ -551,6 +746,18 @@ export function handleProseContextMenu(
             },
             onDeleteCol: () => {
               deleteColumn(v.state, v.dispatch);
+              v.focus();
+            },
+            onCopyTable: () => {
+              const md = serializeCurrentTableMarkdown(v.state);
+              if (md) {
+                writeClipboardSafe(md);
+                pulseSelectionCopy(deps.host.querySelector(".emde-pm-selection-layer"));
+              }
+              v.focus();
+            },
+            onFormatTable: () => {
+              formatCurrentTable(v.state, v.dispatch);
               v.focus();
             },
             onDeleteTable: () => {

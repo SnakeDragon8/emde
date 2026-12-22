@@ -72,4 +72,30 @@ describe("Typography & Monospace Guardrails", () => {
     expect(editorCss).toMatch(/\.ProseMirror h5\s*\{/);
     expect(editorCss).toMatch(/\.ProseMirror h6\s*\{/);
   });
+
+  it("keeps dark theme neutral charcoal with crisp ClearType smoothing and borderless inline code", () => {
+    const darkCss = fs.readFileSync(path.join(ROOT, "src/themes/dark.css"), "utf8");
+    const bgHex = darkCss.match(/--emde-bg\s*:\s*(#[0-9a-fA-F]{6})\s*;/)?.[1];
+    const fgHex = darkCss.match(/--emde-fg\s*:\s*(#[0-9a-fA-F]{6})\s*;/)?.[1];
+    expect(bgHex).toBeTruthy();
+    expect(fgHex).toBeTruthy();
+
+    const rgb = (hex: string) => hex.slice(1).match(/../g)!.map((p) => parseInt(p, 16));
+    const [br, bg, bb] = rgb(bgHex!);
+    // Guard against blue-cast dark canvas ("黑蓝"): B channel stays within 4 units of R/G
+    expect(bb - Math.min(br, bg)).toBeLessThanOrEqual(4);
+
+    const relLum = (hex: string) => {
+      const [r, g, b] = rgb(hex)
+        .map((v) => v / 255)
+        .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const ratio = (relLum(fgHex!) + 0.05) / (relLum(bgHex!) + 0.05);
+    expect(ratio).toBeGreaterThanOrEqual(10.0);
+    expect(darkCss).toMatch(/--emde-inline-code-border\s*:\s*transparent\s*;/);
+
+    const baseCss = fs.readFileSync(path.join(ROOT, "src/styles/base.css"), "utf8");
+    expect(baseCss).not.toMatch(/-webkit-font-smoothing\s*:\s*antialiased/);
+  });
 });

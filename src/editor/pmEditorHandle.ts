@@ -8,25 +8,30 @@ import {
 import type { Node as PMNode } from "prosemirror-model";
 import type { EditorView } from "prosemirror-view";
 import {
+  clearCodeBlockFocusHighlights,
   focusDriftDrawerForAnchor,
   getCodeBlockViewForDom,
   syncAllDriftedCodeBlocks,
   syncSingleDriftAnchor,
+  type CodeLineScrollOptions,
 } from "@/codeblock/CodeBlockNodeView";
 import { findHeadingPosByFragment } from "@/utils/linkTarget";
 import { scrollElementWithinContainer } from "@/utils/scrollWithin";
 import { extractOutline, flashElement, pmSearchKey } from "./editorPlugins";
 import {
-  getBlockSource,
   parseMarkdownToDoc,
   type RoundtripContext,
 } from "./markdownRoundtrip";
+import { pmFocusHighlightKey, resolveDocPosForLine } from "./pmLineFocus";
 import { emdeSchema } from "./schema";
 import type { SlashMenuState } from "./SlashMenu";
 
+export type ScrollToLineOptions = CodeLineScrollOptions;
+
 export interface ProseMirrorEditorHandle {
   scrollToPos: (pos: number) => void;
-  scrollToLine: (lineNo: number, opts?: { instant?: boolean; flash?: boolean }) => void;
+  scrollToLine: (lineNo: number, opts?: ScrollToLineOptions) => void;
+  clearFocusHighlight: () => void;
   scrollToHeading: (fragment: string) => boolean;
   extractDiagramAtPos: (pos: number, markdownImageRef: string) => void;
   restoreInlineAtPos: (pos: number, htmlSource: string) => void;
@@ -43,14 +48,6 @@ export interface ProseMirrorEditorHandle {
   focusDriftAnchor: (src: string, locatorLabel: string) => boolean;
   syncSingleDriftAnchor: (src: string, locatorLabel: string) => boolean;
   syncAllDrifted: () => number;
-}
-
-function countTextLines(text: string): number {
-  let count = 1;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) count++;
-  }
-  return count;
 }
 
 export function executeSlashCommandOnView(
@@ -151,6 +148,14 @@ export function createProseMirrorEditorHandle(opts: {
   setRoundtripCtx: (nextCtx: RoundtripContext) => void;
 }): ProseMirrorEditorHandle {
   const { view, getScrollContainer, setRoundtripCtx } = opts;
+  let focusSeq = 0;
+
+  const clearProseFocus = () => {
+    if (pmFocusHighlightKey.getState(view.state)?.spec) {
+      view.dispatch(view.state.tr.setMeta(pmFocusHighlightKey, null));
+    }
+  };
+
   return {
     scrollToPos(pos: number) {
       const domInfo = view.domAtPos(Math.min(pos + 1, view.state.doc.content.size));
@@ -174,50 +179,82 @@ export function createProseMirrorEditorHandle(opts: {
       flashElement(el);
       return true;
     },
-    scrollToLine(lineNo: number, scrollOpts?: { instant?: boolean; flash?: boolean }) {
-      // Map 1-based markdown line number to corresponding top-level ProseMirror block
-      let currentLine = 1;
-      let targetPos = 0;
-      let targetBlockStart = 1;
-      let targetChild: PMNode | null = null;
-      let pos = 0;
-      for (let i = 0; i < view.state.doc.childCount; i++) {
-        const child = view.state.doc.child(i);
-        const raw = getBlockSource(child);
-        const blockLines = countTextLines(raw);
-        const endLine = currentLine + blockLines - 1;
-        targetPos = pos;
-        targetBlockStart = currentLine;
-        targetChild = child;
-        if (lineNo <= endLine) break;
-        const nextChild = i + 1 < view.state.doc.childCount ? view.state.doc.child(i + 1) : null;
-        const tight =
-          child.type === emdeSchema.nodes.html_comment &&
-          nextChild?.type === emdeSchema.nodes.code_block;
-        currentLine = endLine + (tight ? 1 : 2);
-        pos += child.nodeSize;
-      }
-      const nodeDom = view.nodeDOM(targetPos);
-      // For fenced code blocks, delegate directly to CodeMirror's native line-height model
-      // so virtualized off-screen lines scroll accurately instead of indexing `.cm-line` DOM nodes.
-      if (targetChild?.type === emdeSchema.nodes.code_block && nodeDom instanceof HTMLElement) {
-        const innerLine = Math.max(1, lineNo - targetBlockStart);
-        const cbView = getCodeBlockViewForDom(nodeDom);
-        if (cbView?.scrollToCodeLine(innerLine, getScrollContainer(), scrollOpts)) {
-          return;
+    scrollToLine(lineNo: number, scrollOpts?: ScrollToLineOptions) {
+      const target = resolveDocPosForLine(view.state.doc, lineNo);
+      if (!target) return;
+      const scrollContainer = getScrollContainer();
+      const persistent = scrollOpts?.persistent ?? false;
+
+      if (target.kind === "code_block") {
+        const nodeDom = view.nodeDOM(target.pos);
+        if (nodeDom instanceof HTMLElement) {
+          const cbView = getCodeBlockViewForDom(nodeDom);
+          if (cbView) {
+            clearProseFocus();
+            clearCodeBlockFocusHighlights(view, cbView);
+            if (cbView.scrollToCodeLine(target.innerLine, scrollContainer, scrollOpts)) {
+              return;
+            }
+          }
         }
       }
-      const el: HTMLElement | null =
+
+      clearCodeBlockFocusHighlights(view);
+
+      if (persistent) {
+        const prev = pmFocusHighlightKey.getState(view.state)?.spec ?? null;
+        const from = target.pos;
+        const to = target.pos + target.node.nodeSize;
+        const flash = scrollOpts?.flash !== false;
+        const shouldDispatch =
+          !prev ||
+          prev.from !== from ||
+          prev.to !== to ||
+          prev.symbol !== scrollOpts?.symbol ||
+          flash;
+        if (shouldDispatch) {
+          view.dispatch(
+            view.state.tr.setMeta(pmFocusHighlightKey, {
+              from,
+              to,
+              symbol: scrollOpts?.symbol,
+              flash,
+              flashSeq: ++focusSeq,
+            })
+          );
+        }
+      } else {
+        clearProseFocus();
+      }
+
+      const nodeDom = view.nodeDOM(target.pos);
+      const blockEl: HTMLElement | null =
         nodeDom instanceof HTMLElement
           ? nodeDom
-          : view.domAtPos(Math.min(targetPos + 1, view.state.doc.content.size)).node.parentElement;
-      scrollElementWithinContainer(el, getScrollContainer(), {
+          : view.domAtPos(Math.min(target.pos + 1, view.state.doc.content.size)).node.parentElement;
+
+      let scrollEl = blockEl;
+      if (blockEl && scrollContainer && scrollOpts?.symbol) {
+        const containerHeight = scrollContainer.clientHeight;
+        const blockHeight = blockEl.getBoundingClientRect().height;
+        if (containerHeight > 0 && blockHeight > containerHeight * 0.55) {
+          const symEl = blockEl.querySelector<HTMLElement>("[data-focus-symbol='true']");
+          if (symEl) scrollEl = symEl;
+        }
+      }
+
+      scrollElementWithinContainer(scrollEl, scrollContainer, {
         block: "center",
         behavior: scrollOpts?.instant ? "auto" : "smooth",
       });
-      if (scrollOpts?.flash !== false) {
-        flashElement(el);
+      scrollOpts?.onScrolled?.();
+      if (!persistent && scrollOpts?.flash !== false) {
+        flashElement(blockEl);
       }
+    },
+    clearFocusHighlight() {
+      clearProseFocus();
+      clearCodeBlockFocusHighlights(view);
     },
     extractDiagramAtPos(pos: number, markdownImageRef: string) {
       const node = view.state.doc.nodeAt(pos);

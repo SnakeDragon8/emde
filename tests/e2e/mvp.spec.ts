@@ -437,9 +437,11 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await page.mouse.click(pBox!.x + 60, pBox!.y + 14, { button: "right" });
     const ctxMenu = page.getByTestId("context-menu");
     await expect(ctxMenu).toBeVisible();
-    await expect(ctxMenu).toContainText("删除线");
-    await expect(ctxMenu).toContainText("添加链接");
-    await ctxMenu.getByRole("button", { name: /^删除线/ }).click();
+    await expect(ctxMenu.getByRole("button", { name: "添加链接" })).toBeVisible();
+    await ctxMenu.getByRole("button", { name: /^格式/ }).hover();
+    const fmtSub = page.getByTestId("context-submenu-format-more");
+    await expect(fmtSub).toBeVisible();
+    await fmtSub.getByRole("button", { name: /^删除线/ }).click();
     await expect(firstPara.locator("del")).toBeVisible();
 
     await page.mouse.click(pBox!.x + 60, pBox!.y + 14, { button: "right" });
@@ -522,7 +524,7 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await cBlock.scrollIntoViewIfNeeded();
     await cBlock.locator(".emde-tb-lang").click();
     await expect(page.getByTestId("lang-picker")).toBeVisible();
-    await page.getByTestId("lang-picker").locator(".emde-lang-option", { hasText: "C++" }).click();
+    await page.getByTestId("lang-picker").locator(".emde-lang-option", { hasText: /^cpp$/ }).click();
     await expect(page.getByTestId("lang-picker")).toHaveCount(0);
     const cppBlock = page.locator(".emde-codeblock-wrapper[data-language='cpp']").first();
     await expect(cppBlock).toBeVisible();
@@ -958,7 +960,7 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await semBlock.scrollIntoViewIfNeeded();
     await expect(semBlock.locator(".cm-line.emde-inactive-line").first()).toBeVisible();
     await expect(semBlock).toHaveCSS("background-color", "rgb(255, 255, 255)");
-    await expect(semBlock.locator(".emde-block-toolbar")).toHaveCSS("background-color", "rgb(245, 247, 251)");
+    await expect(semBlock.locator(".emde-block-toolbar")).toHaveCSS("background-color", "rgb(241, 245, 249)");
     await expect(semBlock.locator(".cm-content")).toHaveCSS("font-weight", "500");
     const paintColorOf = async (cls: string, text: string) =>
       semBlock.locator(`.cm-line .${cls}`, { hasText: new RegExp(`^${text}$`) }).first().evaluate((el) => {

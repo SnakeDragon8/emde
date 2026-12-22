@@ -410,8 +410,9 @@ test("Dark theme fixes sandbox button text inheritance and adapts light HTML & S
   const iframes = page.locator("iframe.emde-sandbox-iframe");
   await expect(iframes).toHaveCount(2);
   await expect(iframes.nth(0)).toHaveAttribute("data-dark-adapt", "native");
+  const bodyColor = await page.evaluate(() => getComputedStyle(document.body).color);
   const btnColor = await iframes.nth(0).contentFrame().locator("button.seg").evaluate((el) => getComputedStyle(el).color);
-  expect(btnColor).toBe("rgb(223, 227, 236)");
+  expect(btnColor).toBe(bodyColor);
   const firstBlock = page.locator(".emde-codeblock-wrapper").nth(0);
   await expect(firstBlock.getByTestId("sandbox-dark-adapt-btn")).toBeHidden();
 
@@ -478,4 +479,225 @@ test("Dark theme fixes sandbox button text inheritance and adapts light HTML & S
   await expect(menu).toBeVisible();
   await menu.getByRole("button", { name: "暗色适配" }).click();
   await expect(svgImg).toHaveAttribute("data-dark-adapt", "invert");
+});
+
+test("Typora-style cascading context menu handles headings, tables, hr, insert submenu, and Ctrl+Wheel zoom", async ({
+  page,
+  workspace,
+}) => {
+  await workspace.writeFile(
+    "README.md",
+    [
+      "## 寄存器总览",
+      "",
+      "| 偏移 | 名称 | 读写 |",
+      "| --- | --- | --- |",
+      "| +0x00 | GATE_MS | RW |",
+      "| +0x04 | DETECT | RO |",
+      "",
+      "---",
+      "",
+      "普通正文段落。",
+      "",
+    ].join("\n")
+  );
+  await page.goto("/");
+  await page.locator(".emde-tree-file", { hasText: "README.md" }).click();
+  await expect(page.locator(".emde-tab.active")).toContainText("README.md");
+  await expect(page.locator(".ProseMirror h2")).toContainText("寄存器总览");
+
+  // 1. Right-click H2 without prior left click -> detects 二级标题 with active checkmark and converts to H3
+  await page.locator(".ProseMirror h2").click({ button: "right" });
+  const menu = page.getByTestId("context-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.getByTestId("ctx-row-edit-strip")).toBeVisible();
+  await expect(menu.getByTestId("ctx-row-format-inline")).toBeVisible();
+  await expect(menu.getByTestId("ctx-row-format-block")).toBeVisible();
+  const h2Trigger = menu.getByRole("button", { name: "二级标题" });
+  await expect(h2Trigger).toBeVisible();
+  await h2Trigger.hover();
+  const blockSub = page.getByTestId("context-submenu-block-paragraph");
+  await expect(blockSub).toBeVisible();
+  await expect(blockSub.getByRole("button", { name: /^二级标题/ })).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
+  await blockSub.getByRole("button", { name: /^三级标题/ }).click();
+  await expect(page.locator(".ProseMirror h3")).toContainText("寄存器总览");
+
+  // 2. Right-click directly on a table data cell -> dynamic 表格 submenu moves row & column + trimmed 插入 submenu
+  await page.locator(".ProseMirror td", { hasText: "GATE_MS" }).click({ button: "right" });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("button", { name: "引用" })).toBeDisabled();
+  await menu.getByRole("button", { name: "表格" }).hover();
+  const tableSub = page.getByTestId("context-submenu-block-table");
+  await expect(tableSub).toBeVisible();
+  await expect(tableSub.getByRole("button", { name: /^上移该行/ })).toBeDisabled();
+  await tableSub.getByRole("button", { name: /^下移该行/ }).click();
+  const row1Text = await page.locator(".ProseMirror tbody tr").nth(1).textContent();
+  const row2Text = await page.locator(".ProseMirror tbody tr").nth(2).textContent();
+  expect(row1Text).toContain("DETECT");
+  expect(row2Text).toContain("GATE_MS");
+
+  // Reopen inside table -> verify trimmed 插入 submenu (3 items only: 图像, 段落上方, 段落下方)
+  await page.locator(".ProseMirror td", { hasText: "GATE_MS" }).click({ button: "right" });
+  await menu.getByRole("button", { name: "插入" }).hover();
+  const insSub = page.getByTestId("context-submenu-insert-menu");
+  await expect(insSub).toBeVisible();
+  await expect(insSub.getByRole("button")).toHaveCount(3);
+  await expect(insSub).toContainText("图像");
+  await expect(insSub).toContainText("段落（上方）");
+  await expect(insSub).toContainText("段落（下方）");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+
+  // 3. Right-click <hr> -> shows 水平分割线 submenu
+  await page.locator(".ProseMirror hr").click({ button: "right" });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("button", { name: "水平分割线" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // 4. Ctrl + Mouse Wheel zooms font size up/down cleanly and Ctrl+0 resets
+  const docEl = page.locator(".ProseMirror");
+  await docEl.hover();
+  await page.evaluate(() => {
+    const target = document.querySelector(".ProseMirror")!;
+    target.dispatchEvent(
+      new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 })
+    );
+  });
+  await expect(page.getByTestId("statusbar")).toContainText("17px");
+  await expect(page.locator("html")).toHaveCSS("--emde-doc-font-size", "17px");
+
+  await page.evaluate(() => {
+    const target = document.querySelector(".ProseMirror")!;
+    target.dispatchEvent(
+      new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 })
+    );
+  });
+  await expect(page.getByTestId("statusbar")).toContainText("18px");
+
+  await page.evaluate(() => {
+    const target = document.querySelector(".ProseMirror")!;
+    target.dispatchEvent(
+      new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: 120 })
+    );
+  });
+  await expect(page.getByTestId("statusbar")).toContainText("17px");
+
+  await page.keyboard.press("Control+0");
+  await expect(page.getByTestId("statusbar")).not.toContainText("17px");
+});
+
+test("supports Typora-grade keyboard flows: instant ``` -> lang -> C code with auto-brackets, $$ math, --- hr, |a|b| table + Tab add-row, and selection wrap", async ({
+  page,
+  workspace,
+}) => {
+  await workspace.writeFile("docs/kb_ergonomics.md", "");
+  await workspace.setSession([{ path: "docs/kb_ergonomics.md", ratio: 0 }], "docs/kb_ergonomics.md");
+  await page.goto("/");
+
+  const pm = page.locator(".ProseMirror");
+  await expect(pm).toBeVisible();
+  await pm.click();
+
+  // 1. Instant ``` -> language picker focused (minimalist: no placeholder, no right-hand tags) -> `c` + Enter
+  await page.keyboard.type("```");
+  const langPicker = page.getByTestId("lang-picker");
+  await expect(langPicker).toBeVisible();
+  await expect(langPicker.locator("input")).toBeFocused();
+  expect(await langPicker.locator("input").getAttribute("placeholder")).toBeNull();
+  await expect(langPicker.locator(".emde-lang-option-tag")).toHaveCount(0);
+  await expect(langPicker.locator(".emde-lang-option").first()).toHaveText("c");
+  await page.keyboard.type("c");
+  await page.keyboard.press("Enter");
+  await expect(langPicker).toHaveCount(0);
+
+  const cBlock = pm.locator('.emde-codeblock-wrapper[data-language="c"]');
+  await expect(cBlock).toHaveCount(1);
+  await page.keyboard.type("int main(void");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.type(" {");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("return 0;");
+  await expect(cBlock.locator(".cm-content")).toContainText("int main(void) {");
+  await expect(cBlock.locator(".cm-content")).toContainText("return 0;");
+  await expect(cBlock.locator(".cm-content")).toContainText("}");
+
+  // Exit bottom code block cleanly with ArrowDown (moves to closing `}` line then auto-creates paragraph below)
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+
+  // 2. $$ + Enter -> math block editor opens focused -> type formula -> Ctrl+Enter drops caret below
+  await page.keyboard.type("$$");
+  await page.keyboard.press("Enter");
+  const mathPopover = page.getByTestId("math-editor-popover");
+  await expect(mathPopover).toBeVisible();
+  await expect(mathPopover.locator("textarea")).toBeFocused();
+  await page.keyboard.type("E = mc^2");
+  await page.keyboard.press("Control+Enter");
+  await expect(mathPopover).toHaveCount(0);
+  await expect(pm.locator(".emde-math-block .katex")).toBeVisible();
+
+  // 3. --- + Enter -> horizontal rule + paragraph below
+  await page.keyboard.type("---");
+  await page.keyboard.press("Enter");
+  await expect(pm.locator("hr")).toHaveCount(1);
+
+  // 4. | 偏移 | 名称 | + Enter -> quick table + Tab on last cell auto-appends a new row
+  await page.keyboard.type("| 偏移 | 名称 |");
+  await page.keyboard.press("Enter");
+  const tbl = pm.locator("table");
+  await expect(tbl).toHaveCount(1);
+  await expect(tbl.locator("tr")).toHaveCount(2);
+  await page.keyboard.type("+0x00");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("CNT_GATE");
+  await page.keyboard.press("Tab");
+  await expect(tbl.locator("tr")).toHaveCount(3);
+  await page.keyboard.type("+0x04");
+  await expect(tbl.locator("tr").nth(2)).toContainText("+0x04");
+
+  // 5. Select word with Ctrl+D and wrap with backtick -> inline code mark
+  await page.keyboard.press("Control+d");
+  await page.keyboard.type("`");
+  await expect(tbl.locator("tr").nth(2).locator("code.emde-inline-code")).toContainText("0x04");
+});
+
+test("double-tap Ctrl toggles sticky Ctrl exploration mode for hover peek and click jump without holding Ctrl", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.locator(".emde-tree-file", { hasText: "code_semantics_demo.md" }).click();
+  await expect(page.locator(".ProseMirror")).toBeVisible();
+
+  const lockPill = page.getByTestId("status-ctrl-lock");
+  await expect(lockPill).toHaveCount(0);
+
+  // Double-tap Ctrl -> locks sticky Ctrl mode ON
+  await page.keyboard.press("Control");
+  await page.waitForTimeout(60);
+  await page.keyboard.press("Control");
+  await expect(lockPill).toBeVisible();
+  await expect(lockPill).toContainText("Ctrl 锁定");
+  await expect(page.locator("html")).toHaveClass(/emde-ctrl-pressed/);
+  await expect(page.locator("html")).toHaveClass(/emde-ctrl-locked/);
+
+  // Hover C symbol WITHOUT holding Ctrl -> quick peek card appears
+  const fnTok = page.locator(".cm-line span", { hasText: /^UART_ComputeBrr$/ }).first();
+  await fnTok.scrollIntoViewIfNeeded();
+  await fnTok.hover();
+  await expect(page.getByTestId("ctrl-hover-peek")).toBeVisible();
+
+  // Plain left-click WITHOUT holding Ctrl -> jumps straight into Right Inspector Context Window
+  await fnTok.click();
+  await expect(page.getByTestId("context-window")).toContainText("firmware/Core/Src/uart.c");
+  // Sticky mode remains active for subsequent exploration
+  await expect(lockPill).toBeVisible();
+
+  // Single tap Ctrl unlocks cleanly
+  await page.keyboard.press("Control");
+  await expect(lockPill).toHaveCount(0);
+  await expect(page.locator("html")).not.toHaveClass(/emde-ctrl-pressed/);
+  await expect(page.locator("html")).not.toHaveClass(/emde-ctrl-locked/);
 });
