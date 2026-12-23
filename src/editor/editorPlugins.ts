@@ -291,6 +291,8 @@ export function buildImeSafeInputRules(): Plugin {
   const boldRule = markRule(/\*\*([^*]+)\*\*$/, emdeSchema.marks.strong);
   const italicRule = markRule(/(?<!\*)\*(?!\*)([^*\s][^*]*?)(?<!\*)\*$/, emdeSchema.marks.em);
   const strikeRule = markRule(/~~([^~]+)~~$/, emdeSchema.marks.strike);
+  const supRule = markRule(/(?<!\\|\^)\^([^\s^]+)\^$/, emdeSchema.marks.sup);
+  const subRule = markRule(/(?<!\\|~)~([^\s~]+)~$/, emdeSchema.marks.sub);
   const highlightRule = markRule(
     /(?<!=)==(?![=\s])([^=\n]+?)(?<![=\s])==(?!=)$/,
     emdeSchema.marks.highlight
@@ -315,6 +317,8 @@ export function buildImeSafeInputRules(): Plugin {
       boldRule,
       italicRule,
       strikeRule,
+      supRule,
+      subRule,
       highlightRule,
       inlineCodeRule,
     ],

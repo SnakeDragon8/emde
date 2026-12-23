@@ -87,3 +87,68 @@ it.each(["0x01", "0x0001", "0x00000001"])("keeps grid and row identity for %s", 
   expect(cells.every(cell => cell.isConnected)).toBe(true);
   expect(document.querySelector(".emde-nh-val.kind-dec")).toBe(dec);
 });
+
+it("never renders an orphan dot when scopeLabel is absent and renders compact struct field previews", async () => {
+  vi.useFakeTimers();
+  syncCtrlPressedClass(true);
+
+  // 1. Missing scopeLabel with metaRight -> dot & meta move cleanly onto the hero row (no empty eyebrow!)
+  request("no-scope-struct", async () => ({
+    kind: "struct",
+    signature: "typedef struct SPD_CountSample_t",
+    scopeLabel: null,
+    metaRight: "16 B · 3 B pad",
+    metaTone: "accent",
+    structFields: [
+      { offset: "+0x00", typeName: "uint32_t", name: "pulse_cnt" },
+      { offset: "+0x0D", typeName: "pad", name: "3 B", isPadding: true },
+    ],
+    structFieldsOmitted: 2,
+  }));
+  await vi.advanceTimersByTimeAsync(300);
+
+  const card = peek()!;
+  expect(card).toBeTruthy();
+  expect(card.querySelector(".emde-ctrl-peek-eyebrow")).toBeNull();
+  expect(card.querySelector(".emde-ctrl-peek-hero .emde-ctrl-peek-dot.kind-struct")).toBeTruthy();
+  expect(card.querySelector(".emde-ctrl-peek-hero .emde-ctrl-peek-meta")?.textContent).toBe("16 B · 3 B pad");
+  const fields = card.querySelector('[data-testid="ctrl-peek-fields"]')!;
+  expect(fields).toBeTruthy();
+  expect(fields.querySelectorAll(".emde-ctrl-peek-field-row")).toHaveLength(2);
+  expect(fields.querySelector(".emde-ctrl-peek-field-row.is-pad .emde-ctrl-peek-field-name")?.textContent).toBe("3 B");
+  expect(fields.querySelector(".emde-ctrl-peek-fields-more")?.textContent).toContain("+2 字段");
+
+  // 2. Populated scopeLabel -> eyebrow shows dot + scope text on left and meta on right
+  hideCtrlHoverPeek();
+  request("scoped-struct", async () => ({
+    kind: "struct",
+    signature: "typedef struct SPD_CountSample_t",
+    scopeLabel: "当前文档",
+    metaRight: "16 B · 3 B pad",
+    metaTone: "accent",
+  }));
+  await vi.advanceTimersByTimeAsync(300);
+  const scopedCard = peek()!;
+  expect(scopedCard.querySelector(".emde-ctrl-peek-eyebrow .emde-ctrl-peek-scope-text")?.textContent).toBe("当前文档");
+  expect(scopedCard.querySelector(".emde-ctrl-peek-eyebrow .emde-ctrl-peek-meta")?.textContent).toBe("16 B · 3 B pad");
+});
+
+it("supports interactive IEEE 754 f32 bit flipping and reset for decimal floats like 10.00", () => {
+  const ten = parseNumericLiteral("10.00")!;
+  openFloatingBitCalculator({ parsed: ten, anchorBox, pointer: null });
+  const dec = document.querySelector(".emde-nh-val.kind-dec")!;
+  const f32 = document.querySelector(".emde-nh-val.kind-f32")!;
+  expect(dec.textContent).toBe("10");
+  expect(f32.textContent).toBe("41200000");
+
+  // Flip IEEE 754 Sign Bit (bit 31) -> 10.00 becomes -10 (0xC1200000)
+  const signCell = document.querySelector<HTMLButtonElement>('.emde-bit-cell[data-bit="31"]')!;
+  signCell.click();
+  expect(dec.textContent).toBe("-10");
+  expect(f32.textContent).toBe("C1200000");
+
+  // Reset restores 10 and 0x41200000
+  document.querySelector<HTMLButtonElement>(".emde-nh-reset-btn")!.click();
+  expect(dec.textContent).toBe("10");
+  expect(f32.textContent).toBe("41200000");
+});

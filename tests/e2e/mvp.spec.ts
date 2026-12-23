@@ -349,9 +349,10 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await numSpan.click({ button: "right" });
     await expect(page.locator(".emde-number-hover")).toHaveCount(0);
     await expect(page.getByTestId("context-menu")).toBeVisible();
-    await expect(page.getByTestId("context-menu")).toContainText("剪切");
-    await expect(page.getByTestId("context-menu")).toContainText("粘贴");
-    await expect(page.getByTestId("context-menu")).toContainText("全选");
+    await expect(page.getByTestId("context-menu").getByTestId("ctx-row-edit-strip")).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByRole("button", { name: "剪切" })).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByRole("button", { name: "粘贴" })).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByRole("button", { name: "全选" })).toBeVisible();
     await expect(page.getByTestId("context-menu")).toContainText("复制全部");
     await expect(page.getByTestId("context-menu")).toContainText("折叠");
     await expect(page.getByTestId("context-menu")).toContainText("位域计算");
@@ -882,8 +883,10 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await expect(page.getByTestId("source-quick-bar")).toHaveCount(0);
     await srcContent.click({ button: "right", position: { x: 60, y: 36 } });
     await expect(page.getByTestId("context-menu")).toBeVisible();
-    await expect(page.getByTestId("context-menu")).toContainText("剪切");
-    await expect(page.getByTestId("context-menu")).toContainText("复制");
+    await expect(page.getByTestId("context-menu").getByTestId("ctx-row-edit-strip")).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByRole("button", { name: "剪切" })).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByRole("button", { name: "复制" })).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByTestId("ctx-row-format-inline")).toBeVisible();
     await page.keyboard.press("Escape");
 
   });
@@ -960,7 +963,7 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await semBlock.scrollIntoViewIfNeeded();
     await expect(semBlock.locator(".cm-line.emde-inactive-line").first()).toBeVisible();
     await expect(semBlock).toHaveCSS("background-color", "rgb(255, 255, 255)");
-    await expect(semBlock.locator(".emde-block-toolbar")).toHaveCSS("background-color", "rgb(241, 245, 249)");
+    await expect(semBlock.locator(".emde-block-toolbar")).toHaveCSS("background-color", "rgb(245, 245, 247)");
     await expect(semBlock.locator(".cm-content")).toHaveCSS("font-weight", "500");
     const paintColorOf = async (cls: string, text: string) =>
       semBlock.locator(`.cm-line .${cls}`, { hasText: new RegExp(`^${text}$`) }).first().evaluate((el) => {
@@ -1339,8 +1342,9 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await enumTok.scrollIntoViewIfNeeded();
     await enumTok.click({ button: "right" });
     await expect(page.getByTestId("context-menu")).toBeVisible();
+    await expect(page.getByTestId("context-menu").getByTestId("ctx-row-edit-strip")).toBeVisible();
     await expect(page.getByTestId("context-menu")).toContainText("在侧栏查看");
-    await expect(page.getByTestId("context-menu")).toContainText("全选");
+    await expect(page.getByTestId("context-menu").getByRole("button", { name: "全选" })).toBeVisible();
     await expect(page.getByTestId("context-menu")).toContainText("复制全部");
     await expect(page.getByTestId("context-menu")).toContainText("复制路径");
     await expect(page.getByTestId("context-menu")).toContainText("清空历史");

@@ -2,7 +2,7 @@ use super::asm_ld::{eval_asm_constant_info, eval_linker_symbol_info, is_asm_path
 use super::ast_scope::is_builtin_c_type;
 use super::{
     cached_file_index, extract_declarator_ident, extract_hidden_pointer_typedefs_from_str,
-    node_text, SymbolLocation, SymbolOrigin, SymbolPeekInfo,
+    node_text, PeekFieldRow, SymbolLocation, SymbolOrigin, SymbolPeekInfo,
 };
 use crate::cache::{get_or_load_file, scan_project_files};
 use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
@@ -720,6 +720,59 @@ fn format_struct_meta(st: &StructLayout, abi: &AbiSpec) -> String {
     parts.join(" · ")
 }
 
+fn build_struct_field_preview(st: &StructLayout) -> (Option<Vec<PeekFieldRow>>, Option<usize>) {
+    const MAX_PREVIEW_ROWS: usize = 8;
+    if st.fields.is_empty() {
+        return (None, None);
+    }
+    let to_row = |f: &crate::layout::StructFieldLayout| -> PeekFieldRow {
+        let mut offset = format!("+0x{:02X}", f.offset);
+        if let (Some(bw), Some(bo)) = (f.bit_width, f.bit_offset) {
+            if bw <= 1 {
+                offset.push_str(&format!(" [{bo}]"));
+            } else {
+                offset.push_str(&format!(" [{}:{}]", bo + bw - 1, bo));
+            }
+        }
+        if f.is_padding {
+            PeekFieldRow {
+                offset,
+                type_name: "pad".to_string(),
+                name: format!("{} B", f.size),
+                is_padding: true,
+            }
+        } else {
+            let name = if let Some(len) = f.array_len {
+                format!("{}[{len}]", f.name)
+            } else if let Some(bw) = f.bit_width {
+                format!("{} : {bw}", f.name)
+            } else {
+                f.name.clone()
+            };
+            PeekFieldRow {
+                offset,
+                type_name: f.type_name.clone(),
+                name,
+                is_padding: false,
+            }
+        }
+    };
+
+    if st.fields.len() <= MAX_PREVIEW_ROWS {
+        return (Some(st.fields.iter().map(to_row).collect()), None);
+    }
+
+    let omitted_real = st.fields[MAX_PREVIEW_ROWS..]
+        .iter()
+        .filter(|f| !f.is_padding)
+        .count();
+    if omitted_real == 0 {
+        return (Some(st.fields.iter().map(to_row).collect()), None);
+    }
+    let rows = st.fields[..MAX_PREVIEW_ROWS].iter().map(to_row).collect();
+    (Some(rows), Some(omitted_real))
+}
+
 fn format_field_meta(f: &crate::layout::StructFieldLayout, abi: &AbiSpec) -> String {
     let mut head = format!("+0x{:02X}", f.offset);
     if let (Some(bw), Some(bo)) = (f.bit_width, f.bit_offset) {
@@ -864,7 +917,7 @@ pub fn build_symbol_peek_info_in_scope(
         .and_then(|(txt, ln)| {
             extract_decl_doc_comment_with_style(txt, ln, def_is_asm || def_is_sct, def_is_asm)
         });
-    let def_file_short = definition.and_then(|d| d.origin.short_filename());
+    let def_file_short = definition.and_then(|d| d.origin.peek_scope_label());
 
     // 1. Macro or C enum constant
     if let Some(me) = macro_eval {
@@ -944,6 +997,7 @@ pub fn build_symbol_peek_info_in_scope(
                 Some(raw_trimmed.to_string())
             },
             language: Some("c".to_string()),
+            ..Default::default()
         });
     }
 
@@ -983,6 +1037,7 @@ pub fn build_symbol_peek_info_in_scope(
                 } else {
                     format!("{kw} {}", st.name)
                 };
+                let (struct_fields, struct_fields_omitted) = build_struct_field_preview(&st);
                 return Some(SymbolPeekInfo {
                     kind: kw.to_string(),
                     signature: sig,
@@ -991,6 +1046,8 @@ pub fn build_symbol_peek_info_in_scope(
                     meta_tone: Some("accent".to_string()),
                     sub_type: None,
                     doc_comment,
+                    struct_fields,
+                    struct_fields_omitted,
                     ..Default::default()
                 });
             }
@@ -1232,6 +1289,7 @@ pub fn build_symbol_peek_info_in_scope(
                 numeric_value: eval_info.as_ref().and_then(|e| e.numeric_value),
                 numeric_raw: eval_info.and_then(|e| e.numeric_raw),
                 language: Some(if def_is_ld || def.kind == "region" { "ld" } else { "asm" }.to_string()),
+                ..Default::default()
             });
         }
     }
@@ -1265,6 +1323,10 @@ pub fn build_symbol_peek_info_in_scope(
                 format!("{} {}", def.kind, def.name)
             };
             let meta_right = layout.as_ref().map(|st| format_struct_meta(st, abi));
+            let (struct_fields, struct_fields_omitted) = layout
+                .as_ref()
+                .map(build_struct_field_preview)
+                .unwrap_or((None, None));
             Some(SymbolPeekInfo {
                 kind: def.kind.clone(),
                 signature: sig,
@@ -1273,6 +1335,8 @@ pub fn build_symbol_peek_info_in_scope(
                 meta_right,
                 sub_type: None,
                 doc_comment: def_doc_comment,
+                struct_fields,
+                struct_fields_omitted,
                 ..Default::default()
             })
         }

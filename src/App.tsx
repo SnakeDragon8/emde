@@ -67,6 +67,7 @@ export const App: React.FC = () => {
     fontPreset,
     setFontPreset,
     readingWidth,
+    setReadingWidth,
     fontSize,
     setFontSize,
     autoSaveEnabled,
@@ -561,7 +562,7 @@ export const App: React.FC = () => {
             onChangeViewMode: handleChangeViewMode,
             onChangeTheme: setTheme,
             onChangeFontPreset: setFontPreset,
-            onToggleReadingWidth: handleToggleReadingWidth,
+            onChangeReadingWidth: setReadingWidth,
             onZoomIn: () => handleAdjustFontSize(1),
             onZoomOut: () => handleAdjustFontSize(-1),
             onZoomReset: handleResetFontSize,
@@ -609,7 +610,7 @@ export const App: React.FC = () => {
       handlePrint,
       handleOpenFind,
       handleOpenHistory,
-      handleToggleReadingWidth,
+      setReadingWidth,
       handleAdjustFontSize,
       handleResetFontSize,
       handleOpenWorkspaceDialog,
@@ -660,8 +661,14 @@ export const App: React.FC = () => {
     [handleDeleteEntry]
   );
   const handleOpenLightbox = useCallback(
-    (src: string, alt: string, rawSrc?: string, adaptKey?: string) => {
-      setLightboxImage({ src, alt, rawSrc, adaptKey });
+    (
+      src: string,
+      alt: string,
+      rawSrc?: string,
+      adaptKey?: string,
+      asciiDiagram?: { code: string; title?: string }
+    ) => {
+      setLightboxImage({ src, alt, rawSrc, adaptKey, asciiDiagram });
     },
     []
   );
@@ -903,7 +910,7 @@ export const App: React.FC = () => {
         theme={theme}
         onChangeTheme={setTheme}
         readingWidth={readingWidth}
-        onToggleReadingWidth={handleToggleReadingWidth}
+        onChangeReadingWidth={setReadingWidth}
         fontSize={fontSize}
         onAdjustFontSize={handleAdjustFontSize}
         onResetFontSize={handleResetFontSize}
@@ -1199,6 +1206,8 @@ export const App: React.FC = () => {
         dirty={Boolean(activeTab?.dirty)}
         hasWorkspaceConfig={Boolean(workspace?.hasConfig)}
         fontSize={fontSize}
+        readingWidth={readingWidth}
+        onCycleReadingWidth={handleToggleReadingWidth}
         driftedAnchors={driftedAnchors}
         onFocusDriftAnchor={handleFocusDriftAnchor}
         onSyncDriftAnchor={handleSyncSingleDrift}

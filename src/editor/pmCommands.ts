@@ -52,6 +52,8 @@ export interface ProseContextSnapshot {
     strike: boolean;
     underline: boolean;
     highlight: boolean;
+    sup?: boolean;
+    sub?: boolean;
   };
   block: ProseBlockKind;
   inBlockquote: boolean;
@@ -192,6 +194,8 @@ export function inspectProseContext(state: EditorState): ProseContextSnapshot {
       strike: isMarkActive(state, emdeSchema.marks.strike),
       underline: isMarkActive(state, emdeSchema.marks.underline),
       highlight: isMarkActive(state, emdeSchema.marks.highlight),
+      sup: isMarkActive(state, emdeSchema.marks.sup),
+      sub: isMarkActive(state, emdeSchema.marks.sub),
     },
     block,
     inBlockquote,

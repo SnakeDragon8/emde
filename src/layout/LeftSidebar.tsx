@@ -13,11 +13,12 @@ import {
   X,
 } from "lucide-react";
 import type {
-  ContextMenuAction,
+  ContextMenuEntry,
   F8HighlightEntry,
   OutlineItem,
   TreeNode,
 } from "@/types/emde";
+import { buildFileTreeContextMenu } from "@/utils/contextMenuBuilder";
 
 interface LeftSidebarProps {
   width: number;
@@ -33,7 +34,7 @@ interface LeftSidebarProps {
   onDeleteEntry: (relPath: string, isDir: boolean) => void;
   onRevealInExplorer?: (relPath: string) => void;
   onCopyFullPath?: (relPath: string) => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onJumpOutline: (pos: number) => void;
   onCycleF8Term: (term: string) => void;
   onRemoveF8Term: (term: string) => void;
@@ -201,58 +202,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   const openNodeMenu = (e: React.MouseEvent, node: TreeNode) => {
     e.preventDefault();
     e.stopPropagation();
-    const items: ContextMenuAction[] = [];
-
-    if (node.isDir) {
-      items.push(
-        {
-          id: "tree-new-file",
-          label: "新建文档",
-          run: () => startCreate("new-file", node.relPath),
-        },
-        {
-          id: "tree-new-dir",
-          label: "新建文件夹",
-          run: () => startCreate("new-dir", node.relPath),
-        }
-      );
-    }
-
-    items.push(
-      ...(onRevealInExplorer
-        ? [
-            {
-              id: "tree-reveal-explorer",
-              label: "在资源管理器中显示",
-              dividerBefore: items.length > 0,
-              run: () => onRevealInExplorer(node.relPath),
-            },
-          ]
-        : []),
-      ...(onCopyFullPath
-        ? [
-            {
-              id: "tree-copy-full-path",
-              label: "复制完整路径",
-              dividerBefore: items.length > 0 && !onRevealInExplorer,
-              run: () => onCopyFullPath(node.relPath),
-            },
-          ]
-        : []),
-      {
-        id: "tree-rename",
-        label: "重命名",
-        dividerBefore: items.length > 0 || Boolean(onRevealInExplorer || onCopyFullPath),
-        run: () => startRename(node),
-      },
-      {
-        id: "tree-delete",
-        label: "删除",
-        danger: true,
-        run: () => onDeleteEntry(node.relPath, node.isDir),
-      }
-    );
-
+    const items = buildFileTreeContextMenu({
+      isDir: node.isDir,
+      onNewFile: node.isDir ? () => startCreate("new-file", node.relPath) : undefined,
+      onNewDir: node.isDir ? () => startCreate("new-dir", node.relPath) : undefined,
+      onRevealInExplorer: onRevealInExplorer ? () => onRevealInExplorer(node.relPath) : undefined,
+      onCopyFullPath: onCopyFullPath ? () => onCopyFullPath(node.relPath) : undefined,
+      onRename: () => startRename(node),
+      onDelete: () => onDeleteEntry(node.relPath, node.isDir),
+    });
     onOpenContextMenu(e.clientX, e.clientY, items);
   };
 

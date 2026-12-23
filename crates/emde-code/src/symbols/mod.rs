@@ -106,6 +106,23 @@ impl SymbolOrigin {
         }
     }
 
+    /// Quiet source badge for hover peek eyebrows: prefers short filename for real files
+    /// and falls back to truthful document/snippet origin so peek cards never render an orphan dot.
+    pub fn peek_scope_label(&self) -> Option<String> {
+        if let Some(short) = self.short_filename() {
+            return Some(short);
+        }
+        match self {
+            Self::CurrentDocument => Some("当前文档".to_string()),
+            Self::CurrentSnippet => Some("当前代码块".to_string()),
+            Self::CliDefine => Some("编译参数 (-D)".to_string()),
+            Self::WorkspaceFile { .. }
+            | Self::Sysinc { .. }
+            | Self::Toolchain { .. }
+            | Self::MacroVirtual => None,
+        }
+    }
+
     pub fn display_rel_path(&self) -> String {
         match self {
             Self::WorkspaceFile { rel_path } => rel_path.clone(),
@@ -158,6 +175,20 @@ pub struct SymbolSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PeekFieldRow {
+    /// Formatted byte/bitfield offset (e.g. `+0x00`, `+0x04 [2:0]`, `+0x0D`)
+    pub offset: String,
+    /// C type name (e.g. `uint32_t`, `bool`, or `pad` for alignment padding)
+    pub type_name: String,
+    /// Field declarator name (e.g. `pulse_cnt`, `buf[16]`, or `3 B` for padding)
+    pub name: String,
+    /// True when this row represents compiler alignment padding
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_padding: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SymbolPeekInfo {
     /// Micro-dot semantic kind: "param" | "local" | "global" | "field" | "struct" | "union" | "enum" | "fn" | "macro" | "typedef" | "number"
     pub kind: String,
@@ -182,6 +213,12 @@ pub struct SymbolPeekInfo {
     /// Optional explicit syntax language for signature highlighting ("c" | "asm" | "ld")
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Optional compact struct/union field layout preview rows (ONLY populated for struct/union type hovers)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub struct_fields: Option<Vec<PeekFieldRow>>,
+    /// Number of omitted real fields when a large struct/union exceeds the compact hover preview cap
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub struct_fields_omitted: Option<usize>,
 }
 
 /// Compute exact inclusive 1-based `(start_line, end_line)` for a Tree-sitter node.

@@ -81,6 +81,14 @@ export const ICON_MOON_13 = svgIcon(
   13,
   '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>'
 );
+export const ICON_FIT_13 = svgIcon(
+  13,
+  '<polyline points="7 8 3 12 7 16"/><polyline points="17 8 21 12 17 16"/><line x1="3" x2="21" y1="12" y2="12"/>'
+);
+export const ICON_EXPAND_13 = svgIcon(
+  13,
+  '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>'
+);
 
 const activeCopyTimers = new WeakMap<HTMLElement, number>();
 

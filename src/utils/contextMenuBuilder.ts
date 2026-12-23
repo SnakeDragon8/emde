@@ -1,4 +1,4 @@
-import type { ContextMenuAction, ContextMenuEntry } from "@/types/emde";
+import type { ContextMenuAction, ContextMenuEntry, ContextMenuIconButton } from "@/types/emde";
 import {
   HEADING_LABELS,
   type HeadingLevel,
@@ -14,33 +14,75 @@ export interface TextEditCoreHandlers {
   onSelectAll: () => void;
 }
 
-export function buildTextEditCore(h: TextEditCoreHandlers): ContextMenuAction[] {
+export function buildTextEditCore(h: TextEditCoreHandlers): ContextMenuEntry[] {
   return [
     {
-      id: "edit-cut",
-      label: "剪切",
-      shortcut: "Ctrl+X",
-      disabled: !h.hasSelection,
-      run: h.onCut,
+      kind: "icon-row",
+      id: "edit-strip",
+      columns: 4,
+      buttons: [
+        {
+          id: "edit-cut",
+          label: "剪切",
+          shortcut: "Ctrl+X",
+          icon: "cut",
+          disabled: !h.hasSelection,
+          run: h.onCut,
+        },
+        {
+          id: "edit-copy",
+          label: "复制",
+          shortcut: "Ctrl+C",
+          icon: "copy",
+          disabled: !h.hasSelection,
+          run: h.onCopy,
+        },
+        {
+          id: "edit-paste",
+          label: "粘贴",
+          shortcut: "Ctrl+V",
+          icon: "paste",
+          run: h.onPaste,
+        },
+        {
+          id: "edit-select-all",
+          label: "全选",
+          shortcut: "Ctrl+A",
+          icon: "select-all",
+          run: h.onSelectAll,
+        },
+      ],
     },
+  ];
+}
+
+export function buildReadOnlyEditCore(opts: {
+  hasSelection: boolean;
+  onCopy: () => void;
+  onSelectAll: () => void;
+}): ContextMenuEntry[] {
+  return [
     {
-      id: "edit-copy",
-      label: "复制",
-      shortcut: "Ctrl+C",
-      disabled: !h.hasSelection,
-      run: h.onCopy,
-    },
-    {
-      id: "edit-paste",
-      label: "粘贴",
-      shortcut: "Ctrl+V",
-      run: h.onPaste,
-    },
-    {
-      id: "edit-select-all",
-      label: "全选",
-      shortcut: "Ctrl+A",
-      run: h.onSelectAll,
+      kind: "icon-row",
+      id: "edit-strip",
+      columns: 2,
+      buttons: [
+        {
+          id: "edit-copy",
+          label: "复制",
+          shortcut: "Ctrl+C",
+          icon: "copy",
+          disabled: !opts.hasSelection,
+          run: opts.onCopy,
+        },
+        {
+          id: "edit-select-all",
+          label: "全选",
+          shortcut: "Ctrl+A",
+          icon: "select-all",
+          run: opts.onSelectAll,
+        },
+      ],
     },
   ];
 }
@@ -88,6 +130,8 @@ export interface ProseContextMenuOptions {
     onStrike: () => void;
     onUnderline: () => void;
     onHighlight: () => void;
+    onSup?: () => void;
+    onSub?: () => void;
     onClearFormat: () => void;
     onToggleQuote: () => void;
     onToggleOrderedList: () => void;
@@ -491,6 +535,28 @@ export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMen
           checked: ctx.activeMarks.highlight,
           run: opts.format.onHighlight,
         },
+        ...(opts.format.onSup
+          ? [
+              {
+                id: "fmt-sup",
+                label: "上标",
+                shortcut: "Ctrl+.",
+                checked: Boolean(ctx.activeMarks.sup),
+                run: opts.format.onSup,
+              } as ContextMenuEntry,
+            ]
+          : []),
+        ...(opts.format.onSub
+          ? [
+              {
+                id: "fmt-sub",
+                label: "下标",
+                shortcut: "Ctrl+,",
+                checked: Boolean(ctx.activeMarks.sub),
+                run: opts.format.onSub,
+              } as ContextMenuEntry,
+            ]
+          : []),
         {
           id: "fmt-clear",
           label: "清除格式",
@@ -616,19 +682,36 @@ export interface ChipContextMenuOptions {
   extras?: ContextMenuAction[];
 }
 
-export function buildChipContextMenu(opts: ChipContextMenuOptions): ContextMenuAction[] {
-  const items: ContextMenuAction[] = [
+export function buildChipContextMenu(opts: ChipContextMenuOptions): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = [
     {
-      id: "chip-copy",
-      label: opts.copyLabel || "复制",
-      shortcut: "Ctrl+C",
-      run: opts.onCopy,
-    },
-    {
-      id: "chip-cut",
-      label: "剪切",
-      shortcut: "Ctrl+X",
-      run: opts.onCut,
+      kind: "icon-row",
+      id: "edit-strip",
+      columns: 3,
+      buttons: [
+        {
+          id: "chip-cut",
+          label: "剪切",
+          shortcut: "Ctrl+X",
+          icon: "cut",
+          run: opts.onCut,
+        },
+        {
+          id: "chip-copy",
+          label: opts.copyLabel || "复制",
+          shortcut: "Ctrl+C",
+          icon: "copy",
+          run: opts.onCopy,
+        },
+        {
+          id: "chip-delete",
+          label: "删除",
+          shortcut: "Delete",
+          icon: "delete",
+          danger: true,
+          run: opts.onDelete,
+        },
+      ],
     },
   ];
 
@@ -651,14 +734,6 @@ export function buildChipContextMenu(opts: ChipContextMenuOptions): ContextMenuA
     });
   }
 
-  items.push({
-    id: "chip-delete",
-    label: "删除",
-    danger: true,
-    dividerBefore: true,
-    run: opts.onDelete,
-  });
-
   return items;
 }
 
@@ -677,6 +752,10 @@ export interface CodeBlockContextMenuOptions {
   onToggleCollapse?: () => void;
   wrapped?: boolean;
   onToggleWrap?: () => void;
+  isAsciiDiagram?: boolean;
+  diagramFit?: boolean;
+  onToggleDiagramFit?: () => void;
+  onExpandDiagram?: () => void;
   onTogglePreview?: () => void;
   onExtractDiagram?: () => void;
   darkAdaptLabel?: string;
@@ -692,25 +771,15 @@ export interface CodeBlockContextMenuOptions {
   onClearHistory?: () => void;
 }
 
-export function buildCodeBlockContextMenu(opts: CodeBlockContextMenuOptions): ContextMenuAction[] {
-  const items: ContextMenuAction[] = opts.showingPreview
+export function buildCodeBlockContextMenu(opts: CodeBlockContextMenuOptions): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = opts.showingPreview
     ? []
     : opts.readOnly
-    ? [
-        {
-          id: "edit-copy",
-          label: "复制",
-          shortcut: "Ctrl+C",
-          disabled: !opts.core.hasSelection,
-          run: opts.core.onCopy,
-        },
-        {
-          id: "edit-select-all",
-          label: "全选",
-          shortcut: "Ctrl+A",
-          run: opts.core.onSelectAll,
-        },
-      ]
+    ? buildReadOnlyEditCore({
+        hasSelection: opts.core.hasSelection,
+        onCopy: opts.core.onCopy,
+        onSelectAll: opts.core.onSelectAll,
+      })
     : buildTextEditCore(opts.core);
 
   items.push({
@@ -728,11 +797,30 @@ export function buildCodeBlockContextMenu(opts: CodeBlockContextMenuOptions): Co
     });
   }
 
-  if (opts.onToggleCollapse) items.push({
-    id: "toggle-collapse",
-    label: opts.collapsed ? "展开" : "折叠",
-    run: opts.onToggleCollapse,
-  });
+  if (opts.onToggleCollapse) {
+    items.push({
+      id: "toggle-collapse",
+      label: opts.collapsed ? "展开" : "折叠",
+      run: opts.onToggleCollapse,
+    });
+  }
+
+  if (opts.isAsciiDiagram && opts.onToggleDiagramFit) {
+    items.push({
+      id: "toggle-diagram-fit",
+      label: "适应宽度",
+      checked: opts.diagramFit ? true : undefined,
+      run: opts.onToggleDiagramFit,
+    });
+  }
+
+  if (opts.isAsciiDiagram && opts.onExpandDiagram) {
+    items.push({
+      id: "expand-diagram",
+      label: "全屏预览",
+      run: opts.onExpandDiagram,
+    });
+  }
 
   if (opts.isPreviewable && opts.onTogglePreview) {
     items.push({
@@ -821,7 +909,8 @@ export function buildCodeBlockContextMenu(opts: CodeBlockContextMenuOptions): Co
   if (opts.onToggleWrap) {
     items.push({
       id: "toggle-wrap",
-      label: opts.wrapped ? "取消自动折行" : "自动折行",
+      label: "自动折行",
+      checked: opts.wrapped ? true : undefined,
       dividerBefore: !opts.f8Term,
       run: opts.onToggleWrap,
     });
@@ -831,7 +920,7 @@ export function buildCodeBlockContextMenu(opts: CodeBlockContextMenuOptions): Co
     items.push({
       id: "f8-clear",
       label: "清除全部高亮",
-      dividerBefore: !opts.f8Term,
+      dividerBefore: !opts.f8Term && !opts.onToggleWrap,
       run: opts.onClearAllF8,
     });
   }
@@ -855,43 +944,195 @@ export interface SourceContextMenuOptions {
   onWrapSyntax: (prefix: string, suffix: string) => void;
 }
 
-export function buildSourceContextMenu(opts: SourceContextMenuOptions): ContextMenuAction[] {
-  const items = buildTextEditCore(opts.core);
-  if (opts.hasSelection) {
-    items.push(
-      {
-        id: "src-bold",
-        label: "加粗",
-        shortcut: "Ctrl+B",
-        dividerBefore: true,
-        run: () => opts.onWrapSyntax("**", "**"),
-      },
-      {
-        id: "src-italic",
-        label: "斜体",
-        shortcut: "Ctrl+I",
-        run: () => opts.onWrapSyntax("*", "*"),
-      },
-      {
-        id: "src-strike",
-        label: "删除线",
-        shortcut: "Alt+Shift+5",
-        run: () => opts.onWrapSyntax("~~", "~~"),
-      },
-      {
-        id: "src-code",
-        label: "行内代码",
-        shortcut: "Ctrl+`",
-        run: () => opts.onWrapSyntax("`", "`"),
-      },
-      {
-        id: "src-link",
-        label: "包裹链接",
-        dividerBefore: true,
-        run: () => opts.onWrapSyntax("[", "](https://)"),
-      }
-    );
+export function buildSourceContextMenu(opts: SourceContextMenuOptions): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = buildTextEditCore(opts.core);
+  items.push(
+    {
+      kind: "icon-row",
+      id: "format-inline",
+      columns: 4,
+      dividerBefore: true,
+      buttons: [
+        {
+          id: "src-bold",
+          label: "加粗",
+          shortcut: "Ctrl+B",
+          icon: "bold",
+          disabled: !opts.hasSelection,
+          run: () => opts.onWrapSyntax("**", "**"),
+        },
+        {
+          id: "src-italic",
+          label: "斜体",
+          shortcut: "Ctrl+I",
+          icon: "italic",
+          disabled: !opts.hasSelection,
+          run: () => opts.onWrapSyntax("*", "*"),
+        },
+        {
+          id: "src-code",
+          label: "行内代码",
+          shortcut: "Ctrl+`",
+          icon: "code",
+          disabled: !opts.hasSelection,
+          run: () => opts.onWrapSyntax("`", "`"),
+        },
+        {
+          id: "src-link",
+          label: "包裹链接",
+          shortcut: "Ctrl+L",
+          icon: "link",
+          disabled: !opts.hasSelection,
+          run: () => opts.onWrapSyntax("[", "](https://)"),
+        },
+      ],
+    },
+    {
+      id: "src-strike",
+      label: "删除线",
+      shortcut: "Alt+Shift+5",
+      disabled: !opts.hasSelection,
+      run: () => opts.onWrapSyntax("~~", "~~"),
+    }
+  );
+  return items;
+}
+
+export interface ReadOnlyProseContextMenuOptions {
+  hasSelection: boolean;
+  onCopy: () => void;
+  onSelectAll: () => void;
+  trackSymbolLabel?: string;
+  onTrackSymbol?: () => void;
+  onFindReferences?: () => void;
+  onOpenBitCalculator?: () => void;
+  onOpenLink?: () => void;
+}
+
+export function buildReadOnlyProseContextMenu(
+  opts: ReadOnlyProseContextMenuOptions
+): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = buildReadOnlyEditCore({
+    hasSelection: opts.hasSelection,
+    onCopy: opts.onCopy,
+    onSelectAll: opts.onSelectAll,
+  });
+
+  const extras: ContextMenuAction[] = [];
+  if (opts.trackSymbolLabel && opts.onTrackSymbol) {
+    extras.push({
+      id: "inspect-symbol",
+      label: opts.trackSymbolLabel,
+      run: opts.onTrackSymbol,
+    });
   }
+  if (opts.onFindReferences) {
+    extras.push({
+      id: "find-refs",
+      label: "查找引用",
+      shortcut: "Shift+F12",
+      run: opts.onFindReferences,
+    });
+  }
+  if (opts.onOpenBitCalculator) {
+    extras.push({
+      id: "bit-calc",
+      label: "位计算器",
+      run: opts.onOpenBitCalculator,
+    });
+  }
+  if (opts.onOpenLink) {
+    extras.push({
+      id: "open-link",
+      label: "打开链接",
+      run: opts.onOpenLink,
+    });
+  }
+  extras.forEach((act, idx) => {
+    items.push({ ...act, dividerBefore: idx === 0 });
+  });
+  return items;
+}
+
+export interface FileTreeContextMenuOptions {
+  isDir: boolean;
+  onNewFile?: () => void;
+  onNewDir?: () => void;
+  onRevealInExplorer?: () => void;
+  onCopyFullPath?: () => void;
+  onRename: () => void;
+  onDelete: () => void;
+}
+
+export function buildFileTreeContextMenu(opts: FileTreeContextMenuOptions): ContextMenuEntry[] {
+  const stripButtons: ContextMenuIconButton[] = [];
+  if (opts.isDir && opts.onNewFile) {
+    stripButtons.push({
+      id: "tree-new-file",
+      label: "新建文档",
+      icon: "file-plus",
+      run: opts.onNewFile,
+    });
+  }
+  if (opts.isDir && opts.onNewDir) {
+    stripButtons.push({
+      id: "tree-new-dir",
+      label: "新建文件夹",
+      icon: "folder-plus",
+      run: opts.onNewDir,
+    });
+  }
+  if (!opts.isDir && opts.onCopyFullPath) {
+    stripButtons.push({
+      id: "tree-copy-full-path",
+      label: "复制完整路径",
+      icon: "copy",
+      run: opts.onCopyFullPath,
+    });
+  }
+  stripButtons.push(
+    {
+      id: "tree-rename",
+      label: "重命名",
+      icon: "edit",
+      run: opts.onRename,
+    },
+    {
+      id: "tree-delete",
+      label: "删除",
+      icon: "delete",
+      danger: true,
+      run: opts.onDelete,
+    }
+  );
+
+  const items: ContextMenuEntry[] = [
+    {
+      kind: "icon-row",
+      id: "tree-strip",
+      columns: stripButtons.length,
+      buttons: stripButtons,
+    },
+  ];
+
+  const locationActions: ContextMenuAction[] = [];
+  if (opts.onRevealInExplorer) {
+    locationActions.push({
+      id: "tree-reveal-explorer",
+      label: "在资源管理器中显示",
+      run: opts.onRevealInExplorer,
+    });
+  }
+  if (opts.isDir && opts.onCopyFullPath) {
+    locationActions.push({
+      id: "tree-copy-full-path",
+      label: "复制完整路径",
+      run: opts.onCopyFullPath,
+    });
+  }
+  locationActions.forEach((act, idx) => {
+    items.push({ ...act, dividerBefore: idx === 0 });
+  });
   return items;
 }
 
@@ -905,8 +1146,8 @@ export interface StructFieldMenuOptions {
   onEnterNested?: () => void;
 }
 
-export function buildStructFieldMenu(opts: StructFieldMenuOptions): ContextMenuAction[] {
-  const items: ContextMenuAction[] = [
+export function buildStructFieldMenu(opts: StructFieldMenuOptions): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = [
     {
       id: "struct-copy-info",
       label: "复制",
@@ -947,21 +1188,68 @@ export interface TabContextMenuOptions {
   onPrint?: () => void;
 }
 
-export function buildTabContextMenu(opts: TabContextMenuOptions): ContextMenuAction[] {
-  const items: ContextMenuAction[] = [
-    {
+export function buildTabContextMenu(opts: TabContextMenuOptions): ContextMenuEntry[] {
+  const stripButtons: ContextMenuIconButton[] = [];
+  if (opts.onRevealInExplorer) {
+    stripButtons.push({
+      id: "tab-reveal-explorer",
+      label: "在资源管理器中显示",
+      icon: "folder-open",
+      run: opts.onRevealInExplorer,
+    });
+  }
+  if (opts.onSaveAs) {
+    stripButtons.push({
+      id: "tab-save-as",
+      label: "另存为…",
+      shortcut: "Ctrl+Shift+S",
+      icon: "save",
+      run: opts.onSaveAs,
+    });
+  }
+  if (opts.onPrint) {
+    stripButtons.push({
+      id: "tab-print",
+      label: "打印 / 导出 PDF",
+      shortcut: "Ctrl+P",
+      icon: "printer",
+      run: opts.onPrint,
+    });
+  }
+  stripButtons.push({
+    id: "tab-close",
+    label: "关闭",
+    shortcut: "Ctrl+W",
+    icon: "close",
+    danger: true,
+    run: opts.onCloseTab,
+  });
+
+  const items: ContextMenuEntry[] = [];
+  if (stripButtons.length >= 2) {
+    items.push({
+      kind: "icon-row",
+      id: "tab-strip",
+      columns: stripButtons.length,
+      buttons: stripButtons,
+    });
+  } else {
+    items.push({
       id: "tab-close",
       label: "关闭",
       shortcut: "Ctrl+W",
       run: opts.onCloseTab,
-    },
-    {
-      id: "tab-close-others",
-      label: "关闭其他",
-      disabled: !opts.canCloseOthers,
-      run: opts.onCloseOthers,
-    },
-  ];
+    });
+  }
+
+  items.push({
+    id: "tab-close-others",
+    label: "关闭其他",
+    disabled: !opts.canCloseOthers,
+    dividerBefore: stripButtons.length >= 2,
+    run: opts.onCloseOthers,
+  });
+
   if (opts.onSwitchToFileFolder) {
     items.push({
       id: "tab-switch-folder",
@@ -970,20 +1258,14 @@ export function buildTabContextMenu(opts: TabContextMenuOptions): ContextMenuAct
       run: opts.onSwitchToFileFolder,
     });
   }
-  if (opts.onRevealInExplorer) {
-    items.push({
-      id: "tab-reveal-explorer",
-      label: "在资源管理器中显示",
-      dividerBefore: !opts.onSwitchToFileFolder,
-      run: opts.onRevealInExplorer,
-    });
-  }
+
   items.push({
     id: "tab-copy-path",
     label: "复制路径",
-    dividerBefore: !opts.onSwitchToFileFolder && !opts.onRevealInExplorer,
+    dividerBefore: !opts.onSwitchToFileFolder,
     run: opts.onCopyPath,
   });
+
   if (opts.onCopyFullPath) {
     items.push({
       id: "tab-copy-full-path",
@@ -991,23 +1273,6 @@ export function buildTabContextMenu(opts: TabContextMenuOptions): ContextMenuAct
       run: opts.onCopyFullPath,
     });
   }
-  if (opts.onSaveAs) {
-    items.push({
-      id: "tab-save-as",
-      label: "另存为…",
-      shortcut: "Ctrl+Shift+S",
-      dividerBefore: true,
-      run: opts.onSaveAs,
-    });
-  }
-  if (opts.onPrint) {
-    items.push({
-      id: "tab-print",
-      label: "打印 / 导出 PDF",
-      shortcut: "Ctrl+P",
-      dividerBefore: !opts.onSaveAs,
-      run: opts.onPrint,
-    });
-  }
+
   return items;
 }

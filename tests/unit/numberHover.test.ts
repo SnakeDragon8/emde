@@ -81,6 +81,64 @@ describe("Number Hover & Sandbox Security Utils", () => {
     expect(hit!.parsed.hex).toBe("0x0000200C");
   });
 
+  it("parses comma-grouped integers, decimals (IEEE 754 f32/f64), and scientific notation cleanly", () => {
+    // 1. Comma-grouped integers (`10,000`, `1,000,000`) with strict 3-digit grouping
+    const tenK = parseNumericLiteral("10,000")!;
+    expect(tenK).not.toBeNull();
+    expect(tenK.isFloat).toBeFalsy();
+    expect(tenK.value).toBe(10000n);
+    expect(tenK.hex).toBe("0x2710");
+    expect(tenK.decUnsigned).toBe("10000");
+    expect(tenK.scientific).toContain("10 k");
+    expect(parseNumericLiteral("1,00")).toBeNull();
+    expect(parseNumericLiteral("1,2345")).toBeNull();
+
+    // 2. Decimals (`10.00`, `10,000.50`, `3.14159f`) -> IEEE 754 binary32 & binary64
+    const tenFloat = parseNumericLiteral("10.00")!;
+    expect(tenFloat.isFloat).toBe(true);
+    expect(tenFloat.decFormatted).toBe("10");
+    expect(tenFloat.ieee754?.f32Hex).toBe("0x41200000");
+    expect(tenFloat.ieee754?.f64Hex).toBe("0x4024000000000000");
+    expect(tenFloat.exactIntHex).toBe("0x0A");
+    const tenPeek = buildNumericLiteralPeek(tenFloat);
+    expect(tenPeek.scopeLabel).toBe("f32 · IEEE 754");
+    expect(tenPeek.metaRight).toBe("S=0 · 2³");
+    expect(resolvePeekRadices(tenPeek)?.ieee754?.f32Hex).toBe("0x41200000");
+
+    const groupedFloat = parseNumericLiteral("10,000.50")!;
+    expect(groupedFloat.isFloat).toBe(true);
+    expect(groupedFloat.decFormatted).toBe("10000.5");
+    expect(groupedFloat.ieee754?.f32Hex).toBe("0x461C4200");
+
+    // 3. Scientific notation (`1e6`, `1.5e-3`, `2.5×10^-3`, `10⁶`, `1.5 × 10⁻⁶`)
+    const oneMeg = parseNumericLiteral("1e6")!;
+    expect(oneMeg.isFloat).toBeFalsy();
+    expect(oneMeg.value).toBe(1000000n);
+    expect(oneMeg.hex).toBe("0x000F4240");
+    expect(oneMeg.scientific).toContain("1 M");
+
+    const milli = parseNumericLiteral("1.5e-3")!;
+    expect(milli.isFloat).toBe(true);
+    expect(milli.decFormatted).toBe("0.0015");
+    expect(milli.ieee754?.f32Hex).toBe("0x3AC49BA6");
+    expect(milli.scientific).toContain("1.5 m");
+
+    const supPow = parseNumericLiteral("2.5×10⁻⁶")!;
+    expect(supPow.isFloat).toBe(true);
+    expect(supPow.decFormatted).toBe("0.0000025");
+    expect(supPow.scientific).toContain("2.5 μ");
+
+    const caretInt = parseNumericLiteral("10^6")!;
+    expect(caretInt.isFloat).toBeFalsy();
+    expect(caretInt.value).toBe(1000000n);
+
+    // 4. Rejects version strings & IP addresses in token discovery
+    expect(findNumberAtOffset("release v0.3.2 ready", 10)).toBeNull();
+    expect(findNumberAtOffset("ip = 192.168.1.1", 8)).toBeNull();
+    expect(findNumberAtOffset("gain = 10.00f;", 9)?.parsed.ieee754?.f32Hex).toBe("0x41200000");
+    expect(findNumberAtOffset("dt = 1.5e-3;", 7)?.parsed.decFormatted).toBe("0.0015");
+  });
+
   it("injects strict CSP and blocks external CDN script/link tags offline", () => {
     const raw = `<html><head><script src="https://cdn.example.com/lib.js"></script><link rel="stylesheet" href="https://cdn.example.com/a.css"></head><body><div>OK</div></body></html>`;
     const built = buildSandboxedSrcdoc(raw, "html", "dark");
@@ -90,10 +148,10 @@ describe("Number Hover & Sandbox Security Utils", () => {
     ]);
     expect(built.srcdoc).toContain("Content-Security-Policy");
     expect(built.srcdoc).toContain("connect-src 'none'");
-    expect(built.srcdoc).toContain("--emde-bg:#0f0f10");
+    expect(built.srcdoc).toContain("--emde-bg:#1d1d1f");
     expect(built.srcdoc).not.toContain('<script src="https://cdn.example.com/lib.js">');
 
     const sepia = buildSandboxedSrcdoc("<div>Hi</div>", "html", "sepia");
-    expect(sepia.srcdoc).toContain("--emde-bg:#f8f4ec");
+    expect(sepia.srcdoc).toContain("--emde-bg:#fffcf0");
   });
 });

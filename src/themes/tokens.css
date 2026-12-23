@@ -1,3 +1,36 @@
+/* Calibrated strict 2:1 CJK:ASCII monospace stack exclusively for ASCII / Unicode character diagrams:
+   - Offline-bundled Maple Mono (0.60em advance, 74 KB SIL OFL) natively renders ASCII + Box-Drawing +
+     rounded corners + dashed borders + blocks + diagonals + arrows (▶◀▲▼) at exact 0.600em.
+   - Pairing modern CJK ideographs (Noto Sans SC / HarmonyOS Sans SC) and strict 2-column fullwidth
+     punctuation (DengXian / Microsoft YaHei) at size-adjust: 120% yields exact 1.20em === 2 × 0.60em
+     (<0.2px drift across 80+ columns), without touching regular C/C++/Rust JetBrains Mono code blocks. */
+@font-face {
+  font-family: "EMDE Diagram Box";
+  src: local("Cascadia Mono"), local("Consolas");
+  size-adjust: 102.40%;
+  unicode-range: U+2500-25FF;
+}
+
+@font-face {
+  font-family: "EMDE Diagram CJK";
+  src: local("Noto Sans SC"), local("HarmonyOS Sans SC"), local("PingFang SC"), local("DengXian"), local("Microsoft YaHei");
+  size-adjust: 120%;
+  ascent-override: 84%;
+  descent-override: 18%;
+  line-gap-override: 0%;
+  unicode-range: U+2E80-2EFF, U+2F00-2FDF, U+3040-30FF, U+3100-312F, U+3200-32FF, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF;
+}
+
+@font-face {
+  font-family: "EMDE Diagram Punct";
+  src: local("DengXian"), local("Microsoft YaHei"), local("SimSun");
+  size-adjust: 120%;
+  ascent-override: 84%;
+  descent-override: 18%;
+  line-gap-override: 0%;
+  unicode-range: U+3000-303F, U+FE30-FE4F, U+FF00-FFEF;
+}
+
 :root {
   /* Layer 1: UI Chrome font (crisp, compact, system-harmonized) */
   --emde-font-ui: "Segoe UI Variable Text", "HarmonyOS Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
@@ -11,9 +44,12 @@
   /* Layer 3: Code font — JetBrains Mono for Latin + distinct clean CJK fallback (different from body HarmonyOS Sans SC) */
   --emde-font-mono: "JetBrains Mono", "JetBrainsMono NF", "JetBrainsMonoNL NF", "Cascadia Code", "FiraCode Nerd Font", Consolas, "Noto Sans SC", "Microsoft YaHei UI", monospace;
 
+  /* Layer 3b: Strict 2:1 Character Diagram font (Maple Mono + calibrated modern CJK & fullwidth punctuation) */
+  --emde-font-diagram: "Maple Mono", "EMDE Diagram Box", "EMDE Diagram CJK", "EMDE Diagram Punct", "Cascadia Mono", Consolas, monospace;
+
   /* Layer 4: Dedicated Math font — IBM Plex Sans (uniform stroke weight, true single-storey 'a' via ss01,
      authentic curved italic 'f' with lower descender hook, 100% offline bundled) */
-  --emde-font-math: "IBM Plex Sans", KaTeX_Main, sans-serif;
+  --emde-font-math: "IBM Plex Sans", KaTeX_Main, var(--emde-font-reading);
 
   /* Backwards-compatible alias for sandbox iframes */
   --emde-font-sans: var(--emde-font-reading);
@@ -23,6 +59,7 @@
   --emde-doc-line-height: 1.78;
   --emde-doc-max-width: 800px;
   --emde-code-font-size: 14.5px;
+  --emde-diagram-font-size: max(11.5px, calc(var(--emde-code-font-size) - 1px));
   --emde-code-line-height: 1.65;
   --emde-code-font-weight: 400;
   --emde-code-kw-weight: 500;
@@ -32,6 +69,8 @@
   --emde-weight-h1: 650;
   --emde-weight-inline-code: 400;
   --emde-weight-inline-code-strong: 600;
+  --emde-weight-math: var(--emde-weight-body, 400);
+  --emde-weight-math-strong: var(--emde-weight-strong, 600);
 
   /* Layout & unified motion tokens */
   --emde-topbar-h: 42px;
@@ -77,12 +116,21 @@
   --emde-font-reading: var(--emde-font-reading-mono);
 }
 
+/* Font-scaled elastic reading widths:
+   - standard: keeps ~44 CJK chars/line even when zoomed to 24px (780px at <=16px, ~1152px at 24px)
+   - wide: spacious technical spec / register table column (1020px at <=16px, ~1488px at 24px)
+   - full: horizontal full-bleed with calm breathing padding */
+:root,
 :root[data-reading-width="standard"] {
-  --emde-doc-max-width: 780px;
+  --emde-doc-max-width: max(780px, calc(var(--emde-doc-font-size) * 48));
 }
 
 :root[data-reading-width="wide"] {
-  --emde-doc-max-width: 960px;
+  --emde-doc-max-width: max(1020px, calc(var(--emde-doc-font-size) * 62));
+}
+
+:root[data-reading-width="full"] {
+  --emde-doc-max-width: 100%;
 }
 
 /* Tri-state Input Method Caret Colors (Light & Sepia) */

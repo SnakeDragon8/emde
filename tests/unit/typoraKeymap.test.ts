@@ -221,4 +221,45 @@ describe("typoraKeymap & keyboard ergonomics", () => {
     codeEndView.destroy();
     view.destroy();
   });
+
+  it("parses and live-converts ^superscript^ and ~subscript~ without disrupting ~~strike~~ or spaced ranges", () => {
+    const { doc } = parseMarkdownToDoc("10^6^ 与 H~2~O、~~删除~~、0x6000 ~ 0x7FFF、a ^ b ^ c");
+    const para = doc.child(0);
+    const marked = (name: string) => {
+      const chunks: string[] = [];
+      para.forEach((child) => {
+        if (child.isText && child.marks.some((m) => m.type.name === name)) {
+          chunks.push(child.text || "");
+        }
+      });
+      return chunks;
+    };
+    expect(marked("sup")).toEqual(["6"]);
+    expect(marked("sub")).toEqual(["2"]);
+    expect(marked("strike")).toEqual(["删除"]);
+    expect(para.textContent).toContain("0x6000 ~ 0x7FFF");
+    expect(para.textContent).toContain("a ^ b ^ c");
+
+    // Live inputRule: typing `10^6^` and `H~2~` applies sup/sub cleanly, `~~del~~` still applies strike
+    const view = createRawParagraphView("10^6");
+    setCaretAtEndOfFirstBlock(view);
+    expect(dispatchTextInput(view, 5, 5, "^")).toBe(true);
+    expect(view.state.doc.rangeHasMark(3, 4, emdeSchema.marks.sup)).toBe(true);
+    expect(serializeDocToMarkdown(view.state.doc)).toBe("10<sup>6</sup>");
+    view.destroy();
+
+    const subView = createRawParagraphView("H~2");
+    setCaretAtEndOfFirstBlock(subView);
+    expect(dispatchTextInput(subView, 4, 4, "~")).toBe(true);
+    expect(subView.state.doc.rangeHasMark(2, 3, emdeSchema.marks.sub)).toBe(true);
+    expect(serializeDocToMarkdown(subView.state.doc)).toBe("H<sub>2</sub>");
+    subView.destroy();
+
+    const strikeView = createRawParagraphView("~~old~");
+    setCaretAtEndOfFirstBlock(strikeView);
+    expect(dispatchTextInput(strikeView, 7, 7, "~")).toBe(true);
+    expect(strikeView.state.doc.rangeHasMark(1, 4, emdeSchema.marks.strike)).toBe(true);
+    expect(strikeView.state.doc.rangeHasMark(1, 4, emdeSchema.marks.sub)).toBe(false);
+    strikeView.destroy();
+  });
 });

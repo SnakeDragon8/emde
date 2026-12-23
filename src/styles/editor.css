@@ -11,7 +11,7 @@
   border-left: 1px solid var(--emde-border);
   border-right: 1px solid var(--emde-border);
   border-radius: 10px 10px 0 0;
-  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--emde-shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.05));
   overflow: hidden;
   contain: layout paint;
   isolation: isolate;
@@ -31,8 +31,14 @@
   animation: emdeViewEnter var(--emde-motion-duration) var(--emde-motion-ease);
 }
 
+:root[data-reading-width="full"] .emde-document-scroll {
+  padding-left: clamp(24px, 3vw, 44px);
+  padding-right: clamp(24px, 3vw, 44px);
+}
+
 .emde-pm-surface {
   position: relative;
+  width: 100%;
   max-width: var(--emde-doc-max-width);
   margin: 0 auto;
   min-height: 100%;
@@ -270,10 +276,10 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 
 .emde-pm-surface .ProseMirror blockquote {
   margin: 1.15em 0;
-  padding: 9px 16px;
-  border-left: 3px solid var(--emde-border-strong);
-  background: var(--emde-quote-bg, rgba(100, 116, 139, 0.055));
-  border-radius: 0 7px 7px 0;
+  padding: 2px 0 2px 15px;
+  border-left: 3px solid var(--emde-quote-bar, var(--emde-border-strong));
+  background: var(--emde-quote-bg, transparent);
+  border-radius: 0;
   color: var(--emde-fg-secondary);
 }
 
@@ -438,7 +444,7 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
   width: 100%;
   margin: 1.35em 0;
   font-size: 0.91em;
-  line-height: 1.78;
+  line-height: 1.72;
   font-variant-numeric: tabular-nums;
   border: 1px solid var(--emde-border);
   border-radius: 8px;
@@ -447,11 +453,12 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 
 .emde-pm-surface .ProseMirror th,
 .emde-pm-surface .ProseMirror td {
-  border-bottom: 1px solid var(--emde-border);
-  border-right: 1px solid var(--emde-table-col-border, color-mix(in srgb, var(--emde-border) 58%, transparent));
-  padding: 8px 13px;
+  border-bottom: 1px solid var(--emde-table-row-border, var(--emde-border));
+  border-right: 1px solid var(--emde-table-col-border, var(--emde-border));
+  padding: 9px 13px;
   text-align: left;
   vertical-align: middle;
+  transition: background-color 110ms ease;
 }
 
 .emde-pm-surface .ProseMirror th:last-child,
@@ -465,10 +472,10 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 
 .emde-pm-surface .ProseMirror th {
   font-weight: var(--emde-weight-heading, 600);
-  color: var(--emde-fg-secondary);
+  color: var(--emde-fg-heading, var(--emde-fg));
   background: var(--emde-table-head-bg, var(--emde-bg-subtle));
   font-size: 0.92em;
-  border-bottom: 1.5px solid var(--emde-border-strong);
+  border-bottom: 1px solid var(--emde-border);
 }
 
 /* Row 1 is the header row (`th`), so odd rows >= 3 are every second data row */
@@ -476,7 +483,11 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
   background: var(--emde-table-stripe-bg, transparent);
 }
 
-.emde-pm-surface .ProseMirror tbody tr:hover td {
+.emde-pm-surface .ProseMirror tr:hover th {
+  background: var(--emde-table-head-hover-bg, var(--emde-table-head-bg, var(--emde-bg-subtle)));
+}
+
+.emde-pm-surface .ProseMirror tr:hover td {
   background: var(--emde-table-hover-bg, transparent);
 }
 

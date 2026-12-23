@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ContextMenuAction, ContextMenuIconRow } from "@/types/emde";
 import type { ProseContextSnapshot } from "@/editor/pmCommands";
-import { buildProseContextMenu } from "@/utils/contextMenuBuilder";
+import {
+  buildChipContextMenu,
+  buildCodeBlockContextMenu,
+  buildFileTreeContextMenu,
+  buildProseContextMenu,
+  buildReadOnlyProseContextMenu,
+  buildSourceContextMenu,
+  buildTabContextMenu,
+} from "@/utils/contextMenuBuilder";
 
 function makeBaseContext(overrides?: Partial<ProseContextSnapshot>): ProseContextSnapshot {
   return {
@@ -160,6 +168,98 @@ describe("contextMenuBuilder — Typora 5-zone hierarchical menu model", () => {
       "ins-image",
       "ins-para-above",
       "ins-para-below",
+    ]);
+  });
+
+  it("unifies code block, chip, source, read-only prose, file tree, and tab menus onto top icon strips", () => {
+    const noop = vi.fn();
+    const core = { hasSelection: false, onCut: noop, onCopy: noop, onPaste: noop, onSelectAll: noop };
+
+    const codeMenu = buildCodeBlockContextMenu({
+      showingPreview: false,
+      core,
+      collapsed: false,
+      isPreviewable: false,
+      isHtmlOrSvg: false,
+      f8Term: "pulse_cnt",
+      hasF8Highlights: false,
+      wrapped: true,
+      onCopyAll: noop,
+      onToggleWrap: noop,
+      onToggleF8Term: noop,
+      onClearAllF8: noop,
+    });
+    expect((codeMenu[0] as ContextMenuIconRow).kind).toBe("icon-row");
+    expect((codeMenu[0] as ContextMenuIconRow).buttons.map((b) => b.icon)).toEqual([
+      "cut",
+      "copy",
+      "paste",
+      "select-all",
+    ]);
+    const wrapItem = codeMenu.find((e) => e.id === "toggle-wrap") as ContextMenuAction;
+    expect(wrapItem.label).toBe("自动折行");
+    expect(wrapItem.checked).toBe(true);
+
+    const chipMenu = buildChipContextMenu({
+      onCopy: noop,
+      onCut: noop,
+      onDelete: noop,
+      onEdit: noop,
+    });
+    expect((chipMenu[0] as ContextMenuIconRow).kind).toBe("icon-row");
+    expect((chipMenu[0] as ContextMenuIconRow).buttons.map((b) => b.icon)).toEqual([
+      "cut",
+      "copy",
+      "delete",
+    ]);
+    expect((chipMenu[1] as ContextMenuAction).id).toBe("chip-edit");
+
+    const sourceMenu = buildSourceContextMenu({ core, hasSelection: true, onWrapSyntax: noop });
+    expect((sourceMenu[0] as ContextMenuIconRow).id).toBe("edit-strip");
+    expect((sourceMenu[1] as ContextMenuIconRow).id).toBe("format-inline");
+
+    const roMenu = buildReadOnlyProseContextMenu({
+      hasSelection: true,
+      onCopy: noop,
+      onSelectAll: noop,
+      onFindReferences: noop,
+    });
+    expect((roMenu[0] as ContextMenuIconRow).buttons.map((b) => b.icon)).toEqual([
+      "copy",
+      "select-all",
+    ]);
+
+    const treeMenu = buildFileTreeContextMenu({
+      isDir: true,
+      onNewFile: noop,
+      onNewDir: noop,
+      onRevealInExplorer: noop,
+      onCopyFullPath: noop,
+      onRename: noop,
+      onDelete: noop,
+    });
+    expect((treeMenu[0] as ContextMenuIconRow).buttons.map((b) => b.icon)).toEqual([
+      "file-plus",
+      "folder-plus",
+      "edit",
+      "delete",
+    ]);
+
+    const tabMenu = buildTabContextMenu({
+      tabName: "uart.md",
+      canCloseOthers: true,
+      onCloseTab: noop,
+      onCloseOthers: noop,
+      onCopyPath: noop,
+      onRevealInExplorer: noop,
+      onSaveAs: noop,
+      onPrint: noop,
+    });
+    expect((tabMenu[0] as ContextMenuIconRow).buttons.map((b) => b.icon)).toEqual([
+      "folder-open",
+      "save",
+      "printer",
+      "close",
     ]);
   });
 });

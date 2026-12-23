@@ -1,6 +1,6 @@
 import type { Node as PMNode } from "prosemirror-model";
 import type { EditorView, NodeView } from "prosemirror-view";
-import type { ContextMenuAction, InspectorSelection, ThemeMode } from "@/types/emde";
+import type { ContextMenuEntry, InspectorSelection, ThemeMode } from "@/types/emde";
 import { bridge } from "@/services/bridge";
 import { buildSandboxedSrcdoc } from "./htmlSandboxUtils";
 import { isolateAtomNodeView } from "@/editor/nodeViewGuards";
@@ -30,7 +30,7 @@ export interface DiagramEmbedContext {
   getTheme: () => ThemeMode;
   onSelectInspector: (sel: InspectorSelection) => void;
   onRestoreInline: (pos: number, htmlSource: string) => void;
-  onOpenContextMenu?: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuEntry[]) => void;
 }
 
 const diagramsByEditor = new WeakMap<EditorView, Set<DiagramEmbedNodeView>>();

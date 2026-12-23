@@ -19,7 +19,11 @@ import {
 } from "@/codeblock/engineeringDashboard";
 import { bridge } from "@/services/bridge";
 import { isSourceAnchorComment, parseSourceAnchorMeta } from "@/utils/anchorComment";
-import { buildChipContextMenu, buildProseContextMenu } from "@/utils/contextMenuBuilder";
+import {
+  buildChipContextMenu,
+  buildProseContextMenu,
+  buildReadOnlyProseContextMenu,
+} from "@/utils/contextMenuBuilder";
 import {
   pulseSelectionCopy,
   readClipboardSafe,
@@ -469,60 +473,31 @@ export function handleProseContextMenu(
     });
 
   if (deps.readOnly) {
-    const roItems: ContextMenuAction[] = [];
-    if (hasRangeSel) {
-      roItems.push({
-        id: "copy",
-        label: "复制",
-        shortcut: "Ctrl+C",
-        run: () => {
-          writeClipboardSafe(selectedText);
-          pulseSelectionCopy(deps.host.querySelector(".emde-pm-selection-layer"));
-        },
-      });
-    }
-    if (inlineRefQuery && deps.onTrackSymbol) {
-      roItems.push({
-        id: "inspect-symbol",
-        label: `追踪符号 “${inlineRefQuery.symbol}”`,
-        run: () => {
-          deps.onTrackSymbol?.(inlineRefQuery.symbol, collectDocCodeSnippets(v));
-        },
-      });
-    }
-    if (inlineRefQuery) {
-      roItems.push({
-        id: "find-refs",
-        label: "查找引用",
-        shortcut: "Shift+F12",
-        run: () => deps.onFindReferences(inlineRefQuery),
-      });
-    }
-    if (proseBitCalcTarget) {
-      roItems.push({
-        id: "bit-calc",
-        label: "位计算器",
-        run: () => openBitCalc(proseBitCalcTarget.parsed, proseBitCalcTarget.range),
-      });
-    }
-    if (existingHref && deps.onOpenLink) {
-      roItems.push({
-        id: "open-link",
-        label: "打开链接",
-        run: () => deps.onOpenLink?.(existingHref!),
-      });
-    }
-    roItems.push({
-      id: "select-all",
-      label: "全选",
-      shortcut: "Ctrl+A",
-      run: () => {
+    const roItems = buildReadOnlyProseContextMenu({
+      hasSelection: hasRangeSel,
+      onCopy: () => {
+        if (!hasRangeSel) return;
+        writeClipboardSafe(selectedText);
+        pulseSelectionCopy(deps.host.querySelector(".emde-pm-selection-layer"));
+      },
+      onSelectAll: () => {
         v.dispatch(
           v.state.tr.setSelection(
             TextSelection.create(v.state.doc, 1, Math.max(1, v.state.doc.content.size - 1))
           )
         );
       },
+      trackSymbolLabel:
+        inlineRefQuery && deps.onTrackSymbol ? `追踪符号 “${inlineRefQuery.symbol}”` : undefined,
+      onTrackSymbol:
+        inlineRefQuery && deps.onTrackSymbol
+          ? () => deps.onTrackSymbol?.(inlineRefQuery.symbol, collectDocCodeSnippets(v))
+          : undefined,
+      onFindReferences: inlineRefQuery ? () => deps.onFindReferences(inlineRefQuery) : undefined,
+      onOpenBitCalculator: proseBitCalcTarget
+        ? () => openBitCalc(proseBitCalcTarget.parsed, proseBitCalcTarget.range)
+        : undefined,
+      onOpenLink: existingHref && deps.onOpenLink ? () => deps.onOpenLink?.(existingHref!) : undefined,
     });
     deps.onOpenContextMenu(event.clientX, event.clientY, roItems);
     return true;
@@ -642,6 +617,14 @@ export function handleProseContextMenu(
       },
       onHighlight: () => {
         toggleMark(emdeSchema.marks.highlight)(v.state, v.dispatch);
+        v.focus();
+      },
+      onSup: () => {
+        toggleMark(emdeSchema.marks.sup)(v.state, v.dispatch);
+        v.focus();
+      },
+      onSub: () => {
+        toggleMark(emdeSchema.marks.sub)(v.state, v.dispatch);
         v.focus();
       },
       onClearFormat: () => {

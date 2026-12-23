@@ -249,6 +249,9 @@
 .emde-nh-key.kind-bin { color: var(--emde-violet); }
 .emde-nh-key.kind-i32 { color: var(--emde-amber); }
 .emde-nh-key.kind-ascii { color: var(--emde-rose); }
+.emde-nh-key.kind-sci { color: var(--emde-cyan); }
+.emde-nh-key.kind-f32 { color: var(--emde-blue); }
+.emde-nh-key.kind-f64 { color: var(--emde-violet); }
 
 .emde-nh-key {
   background: color-mix(in srgb, currentColor 10%, var(--emde-bg-elevated));
@@ -1451,6 +1454,34 @@
 .emde-lightbox-stage.is-dragging img {
   transition: filter 0.14s ease;
   cursor: grabbing;
+}
+
+.emde-lightbox-ascii {
+  margin: 0;
+  padding: 22px 26px;
+  border-radius: 10px;
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-code);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-diagram);
+  font-size: var(--emde-diagram-font-size, 13.5px);
+  font-weight: var(--emde-code-font-weight, 400);
+  line-height: 1.18;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "chws" 0, "halt" 0, "palt" 0, "kern" 0;
+  white-space: pre;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+  transition: transform 0.12s ease-out;
+  transform-origin: center center;
+  cursor: grab;
+  user-select: text;
+}
+
+.emde-lightbox-stage.is-dragging .emde-lightbox-ascii {
+  transition: none;
+  cursor: grabbing;
+  user-select: none;
 }
 
 :root[data-theme="dark"] .emde-lightbox-stage img[data-dark-adapt="invert"] {

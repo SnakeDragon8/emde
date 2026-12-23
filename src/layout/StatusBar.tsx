@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen, RefreshCw, X } from "lucide-react";
-import type { AnchorCheckResult, EngineLogEntry } from "@/types/emde";
+import type { AnchorCheckResult, EngineLogEntry, ReadingWidth } from "@/types/emde";
 import { isCtrlLocked, setCtrlLocked, subscribeCtrlLock } from "@/codeblock/ctrlHoverPeek";
 import { inputCaretController, type CaretSnapshot } from "@/utils/inputCaretController";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
@@ -11,6 +11,8 @@ interface StatusBarProps {
   dirty: boolean;
   hasWorkspaceConfig: boolean;
   fontSize: number;
+  readingWidth?: ReadingWidth;
+  onCycleReadingWidth?: () => void;
   engineLabel?: string;
   engineTitle?: string;
   driftedAnchors?: AnchorCheckResult[];
@@ -29,6 +31,8 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
     dirty,
     hasWorkspaceConfig,
     fontSize,
+    readingWidth = "standard",
+    onCycleReadingWidth,
     engineLabel,
     engineTitle,
     driftedAnchors = [],
@@ -222,6 +226,17 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
               >
                 <span className="emde-status-ctrl-dot" />
                 <span>Ctrl 锁定</span>
+              </button>
+            )}
+            {readingWidth !== "standard" && onCycleReadingWidth && (
+              <button
+                type="button"
+                className="emde-status-zoom"
+                data-testid="status-reading-width"
+                onClick={onCycleReadingWidth}
+                title="点击切换栏宽（标准 / 宽幅 / 铺满）"
+              >
+                {readingWidth === "full" ? "铺满" : "宽幅"}
               </button>
             )}
             {fontSize !== 16 && (

@@ -465,6 +465,9 @@ export function createSelectionWrapPlugin(): Plugin {
         if (text === "~") {
           return applySelectionMarkWrap(view, from, to, emdeSchema.marks.strike);
         }
+        if (text === "^") {
+          return applySelectionMarkWrap(view, from, to, emdeSchema.marks.sup);
+        }
         if (text === "=") {
           return applySelectionMarkWrap(view, from, to, emdeSchema.marks.highlight);
         }

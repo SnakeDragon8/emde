@@ -291,6 +291,72 @@ md.inline.ruler2.before("emphasis", "emde_mark", (state) => {
   return true;
 });
 
+/**
+ * First-class `markdown-it` inline rules for Typora / Pandoc superscript (`^text^`) and
+ * subscript (`~text~`). Rejects unescaped internal whitespace so prose ranges (`0x6000 ~ 0x7FFF`)
+ * and bitwise XOR expressions (`a ^ b ^ c`) remain untouched, and strictly rejects `~~` so GFM
+ * strikethrough (`~~strike~~`) is never disrupted.
+ */
+function registerPairedScriptRule(
+  ruleName: string,
+  markerCode: number,
+  openType: "sup_open" | "sub_open",
+  closeType: "sup_close" | "sub_close",
+  tag: "sup" | "sub"
+) {
+  md.inline.ruler.after("emphasis", ruleName, (state, silent) => {
+    const src = state.src;
+    const start = state.pos;
+    const max = state.posMax;
+    if (src.charCodeAt(start) !== markerCode) return false;
+    if (isEscapedAt(src, start)) return false;
+    // Reject doubled markers (`^^` or `~~` strikethrough)
+    if (start > 0 && src.charCodeAt(start - 1) === markerCode) return false;
+    if (start + 1 >= max || src.charCodeAt(start + 1) === markerCode) return false;
+
+    let pos = start + 1;
+    let found = -1;
+    while (pos < max) {
+      const ch = src.charCodeAt(pos);
+      if (ch === 0x5c /* \ */) {
+        pos += 2;
+        continue;
+      }
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+        return false;
+      }
+      if (ch === markerCode) {
+        // Reject closing into a doubled marker (`~~` or `^^`)
+        if (pos + 1 < max && src.charCodeAt(pos + 1) === markerCode) {
+          return false;
+        }
+        found = pos;
+        break;
+      }
+      pos++;
+    }
+    if (found <= start + 1) return false;
+
+    const rawInner = src.slice(start + 1, found);
+    const unescaped = rawInner.replace(/\\([\\^~ ])/g, "$1");
+    if (!unescaped) return false;
+
+    if (!silent) {
+      const openTok = state.push(openType, tag, 1);
+      openTok.markup = String.fromCharCode(markerCode);
+      const textTok = state.push("text", "", 0);
+      textTok.content = unescaped;
+      const closeTok = state.push(closeType, tag, -1);
+      closeTok.markup = String.fromCharCode(markerCode);
+    }
+    state.pos = found + 1;
+    return true;
+  });
+}
+
+registerPairedScriptRule("emde_sup", 0x5e /* ^ */, "sup_open", "sup_close", "sup");
+registerPairedScriptRule("emde_sub", 0x7e /* ~ */, "sub_open", "sub_close", "sub");
+
 export interface RoundtripContext {
   eol: "\r\n" | "\n";
   trailingNewline: boolean;
@@ -997,6 +1063,18 @@ function parseInlineTokens(children: Token[]): PMNode[] {
         break;
       case "mark_close":
         popMark(activeMarks, "highlight");
+        break;
+      case "sup_open":
+        activeMarks.push(emdeSchema.marks.sup.create());
+        break;
+      case "sup_close":
+        popMark(activeMarks, "sup");
+        break;
+      case "sub_open":
+        activeMarks.push(emdeSchema.marks.sub.create());
+        break;
+      case "sub_close":
+        popMark(activeMarks, "sub");
         break;
       case "link_open":
         activeMarks.push(

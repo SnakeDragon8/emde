@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import type {
-  ContextMenuAction,
+  ContextMenuEntry,
   EditorMode,
   OpenTab,
   ReadingWidth,
@@ -60,7 +60,7 @@ interface TopBarProps {
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onCloseOtherTabs?: (id: string) => void;
-  onOpenContextMenu?: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuEntry[]) => void;
   viewMode: ViewMode;
   onChangeViewMode: (mode: ViewMode) => void;
   editorMode: EditorMode;
@@ -69,7 +69,7 @@ interface TopBarProps {
   theme: ThemeMode;
   onChangeTheme: (theme: ThemeMode) => void;
   readingWidth: ReadingWidth;
-  onToggleReadingWidth: () => void;
+  onChangeReadingWidth: (width: ReadingWidth) => void;
   fontSize: number;
   onAdjustFontSize: (delta: number) => void;
   onResetFontSize: () => void;
@@ -123,7 +123,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     theme,
     onChangeTheme,
     readingWidth,
-    onToggleReadingWidth,
+    onChangeReadingWidth,
     fontSize,
     onAdjustFontSize,
     onResetFontSize,
@@ -651,8 +651,30 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   </div>
                 </div>
 
+                <div className="emde-more-control-row">
+                  <div className="emde-more-seg" role="group" aria-label="栏宽切换">
+                    {(
+                      [
+                        { id: "standard", label: "标准" },
+                        { id: "wide", label: "宽幅" },
+                        { id: "full", label: "铺满" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`reading-width-${opt.id}`}
+                        className={`emde-more-seg-btn ${readingWidth === opt.id ? "active" : ""}`}
+                        onClick={() => onChangeReadingWidth(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="emde-more-control-row is-compact">
-                  <div className="emde-more-stepper" role="group" aria-label="字号调整">
+                  <div className="emde-more-stepper is-full" role="group" aria-label="字号调整">
                     <button
                       type="button"
                       className="emde-more-step-btn"
@@ -682,13 +704,6 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <Plus size={12} />
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    className={`emde-more-chip-btn ${readingWidth === "wide" ? "active" : ""}`}
-                    onClick={onToggleReadingWidth}
-                  >
-                    {readingWidth === "wide" ? "宽幅" : "标准"}
-                  </button>
                 </div>
 
                 <div className="emde-more-divider" />

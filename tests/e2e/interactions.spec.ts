@@ -701,3 +701,287 @@ test("double-tap Ctrl toggles sticky Ctrl exploration mode for hover peek and cl
   await expect(page.locator("html")).not.toHaveClass(/emde-ctrl-pressed/);
   await expect(page.locator("html")).not.toHaveClass(/emde-ctrl-locked/);
 });
+
+test("scales reading width elastically with font size, supports 3-tier standard/wide/full modes, and renders ClearType 400-weight KaTeX math matching body prose", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await page.goto("/");
+  await expect(page.locator(".ProseMirror")).toBeVisible();
+
+  // Switch to Focus Write so full 1600px canvas is unobstructed
+  await page.getByTestId("mode-write").click();
+  const surface = page.locator(".emde-document-scroll .emde-pm-surface");
+
+  const getWidth = () => surface.evaluate((el) => Math.round(el.getBoundingClientRect().width));
+
+  // 1. Standard width at default 16px stays ~780px
+  await expect(page.locator("html")).toHaveAttribute("data-reading-width", "standard");
+  const std16 = await getWidth();
+  expect(std16).toBeGreaterThanOrEqual(770);
+  expect(std16).toBeLessThanOrEqual(790);
+
+  // 2. Zooming font to 24px elastically widens standard column (~1152px) instead of squeezing text
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press("Control+=");
+  }
+  await expect(page.getByTestId("statusbar")).toContainText("24px");
+  const std24 = await getWidth();
+  expect(std24).toBeGreaterThanOrEqual(1120);
+  expect(std24).toBeLessThanOrEqual(1180);
+
+  // Reset to 16px
+  await page.keyboard.press("Control+0");
+
+  // 3. TopBar `...` menu -> 宽幅 & 铺满 segmented switcher + persistence + StatusBar cycle pill
+  await page.getByTestId("topbar-more-btn").click();
+  await page.getByTestId("reading-width-wide").click();
+  await expect(page.locator("html")).toHaveAttribute("data-reading-width", "wide");
+  await expect(page.getByTestId("status-reading-width")).toHaveText("宽幅");
+  const wide16 = await getWidth();
+  expect(wide16).toBeGreaterThanOrEqual(1000);
+  expect(wide16).toBeLessThanOrEqual(1040);
+
+  await page.getByTestId("reading-width-full").click();
+  await expect(page.locator("html")).toHaveAttribute("data-reading-width", "full");
+  await expect(page.getByTestId("status-reading-width")).toHaveText("铺满");
+  const full16 = await getWidth();
+  expect(full16).toBeGreaterThanOrEqual(1460);
+
+  // Reload preserves `full` reading width via index.html cold-start script + localStorage
+  await page.reload();
+  await expect(page.locator(".ProseMirror")).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-reading-width", "full");
+
+  // Clicking StatusBar `铺满` pill cycles back cleanly to `standard`
+  await page.getByTestId("status-reading-width").click();
+  await expect(page.locator("html")).toHaveAttribute("data-reading-width", "standard");
+  await expect(page.getByTestId("status-reading-width")).toHaveCount(0);
+
+  // 4. Verify rendered KaTeX math matches body prose weight (400) & ink color with native ClearType
+  const katexEl = page.locator(".emde-math-block .katex").first();
+  await katexEl.scrollIntoViewIfNeeded();
+  await expect(katexEl).toBeVisible();
+  const mathStyle = await katexEl.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const p = el.closest(".ProseMirror")?.querySelector("p");
+    const pCs = p ? getComputedStyle(p) : null;
+    return {
+      weight: cs.fontWeight,
+      bodyWeight: pCs?.fontWeight ?? "400",
+      color: cs.color,
+      bodyColor: pCs?.color ?? cs.color,
+      smoothing: cs.getPropertyValue("-webkit-font-smoothing").trim(),
+    };
+  });
+  expect(mathStyle.weight).toBe(mathStyle.bodyWeight);
+  expect(mathStyle.weight).toBe("400");
+  expect(mathStyle.color).toBe(mathStyle.bodyColor);
+  expect(mathStyle.smoothing).not.toBe("antialiased");
+});
+
+test("auto-activates Character Diagram Mode on ASCII/Unicode diagrams with 2:1 monospace, Fit-to-Width, and Fullscreen Lightbox zoom", async ({
+  page,
+  workspace,
+}) => {
+  await workspace.writeFile(
+    "ascii_diagram.md",
+    [
+      "# 字符图测试",
+      "",
+      "```text",
+      "╔══════════════════════════════════════════════════════════════════════════════╗",
+      "║  Pure ASCII:  CNT_GATE_MS = 1000ms (0x0000_03E8)  clk = 100.00 MHz  [ALIGN]  ║",
+      "║  纯中文行：系统上电后自动启动周期计数并锁存影子寄存器供主控读取无需额外停机  ║",
+      "║  中英混排：• Ch0 (ADC1) ───▶ MCU 侧通过 AHB-Lite 访问 0x6001_0000 ◀─── FPGA  ║",
+      "╚══════════════════════════════════════════════════════════════════════════════╝",
+      "+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+",
+      "| 31 | 30 | 29 | 28 | 27 | 26 | 25 | 24 | 23 | 22 | 21 | 20 | 19 | 18 | 17 | 16 | 15 | 14 | 13 | 12 | 11 | 10 |  9 |  8 |  7 |  6 |  5 |  4 |  3 |  2 |  1 |  0 |",
+      "+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+",
+      "│ 中文标签对齐校验                                                                                                                                              │",
+      "└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
+      "```",
+      "",
+      "```c",
+      "uint32_t reg = 0x1234U;",
+      "```",
+      "",
+    ].join("\n")
+  );
+  await page.goto("/");
+  await page.locator(".emde-tree-file", { hasText: "ascii_diagram.md" }).click();
+  await expect(page.locator(".emde-tab.active")).toContainText("ascii_diagram.md");
+
+  const diagramBlock = page.locator(".emde-codeblock-wrapper").first();
+  const cBlock = page.locator(".emde-codeblock-wrapper").nth(1);
+
+  // 1. Diagram block automatically enables Character Diagram Mode; C block stays untouched
+  await expect(diagramBlock).toHaveClass(/is-ascii-diagram/);
+  await expect(cBlock).not.toHaveClass(/is-ascii-diagram/);
+  await expect(diagramBlock.locator(".cm-gutters")).toBeHidden();
+  await expect(cBlock.locator(".cm-gutters")).toBeVisible();
+
+  // Verify `.cm-line` ITSELF (not just `.cm-editor`) inherits `--emde-font-diagram`, tight 1.18 line-height,
+  // disabled ligatures, AND sub-pixel right-wall alignment across pure ASCII, pure CJK, and mixed CJK+arrow rows.
+  const diagramMetrics = await diagramBlock.evaluate((wrapper) => {
+    const lines = Array.from(wrapper.querySelectorAll(".cm-line"));
+    const firstLine = lines[0];
+    const cs = getComputedStyle(firstLine);
+    const fontSize = parseFloat(cs.fontSize);
+    const lineHeight = parseFloat(cs.lineHeight);
+    const wallXs: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const lineEl = lines[i];
+      const textNode = lineEl?.firstChild;
+      if (!textNode || textNode.nodeType !== Node.TEXT_NODE) continue;
+      const text = textNode.textContent ?? "";
+      const lastIdx = text.length - 1;
+      const range = document.createRange();
+      range.setStart(textNode, lastIdx);
+      range.setEnd(textNode, lastIdx + 1);
+      wallXs.push(range.getBoundingClientRect().left);
+    }
+    const maxWallDrift = wallXs.length >= 5 ? Math.max(...wallXs) - Math.min(...wallXs) : 999;
+    return {
+      fontFamily: cs.fontFamily,
+      ligatures: cs.fontVariantLigatures,
+      letterSpacing: cs.letterSpacing,
+      fontSize,
+      lineHeightRatio: lineHeight / fontSize,
+      wallCount: wallXs.length,
+      maxWallDrift,
+    };
+  });
+  expect(diagramMetrics.fontFamily).toContain("Maple Mono");
+  expect(diagramMetrics.fontFamily).toContain("EMDE Diagram CJK");
+  expect(diagramMetrics.ligatures).toBe("none");
+  expect(["normal", "0px"]).toContain(diagramMetrics.letterSpacing);
+  expect(diagramMetrics.lineHeightRatio).toBeLessThan(1.25);
+  expect(diagramMetrics.wallCount).toBe(5);
+  expect(diagramMetrics.maxWallDrift).toBeLessThan(0.5);
+
+  // 2. Fit-to-Width toggles cleanly and shrinks `.cm-line` font-size to fit wide 160-col diagram
+  await diagramBlock.hover();
+  const fitBtn = diagramBlock.getByTestId("codeblock-fit-btn");
+  await expect(fitBtn).toBeVisible();
+  await expect(diagramBlock.getByTestId("codeblock-wrap-btn")).toBeHidden();
+  await fitBtn.click();
+  await expect(diagramBlock).toHaveClass(/is-diagram-fit/);
+  const fittedFontSize = await diagramBlock.locator(".cm-line").first().evaluate((el) =>
+    parseFloat(getComputedStyle(el).fontSize)
+  );
+  expect(fittedFontSize).toBeLessThan(diagramMetrics.fontSize);
+
+  // Toggle Fit-to-Width off restores original font size
+  await fitBtn.click();
+  await expect(diagramBlock).not.toHaveClass(/is-diagram-fit/);
+
+  // 3. Fullscreen Lightbox opens native pan/zoom ASCII diagram viewer and closes cleanly on Escape
+  const expandBtn = diagramBlock.getByTestId("codeblock-expand-btn");
+  await expect(expandBtn).toBeVisible();
+  await expandBtn.click();
+  const lightbox = page.getByTestId("image-lightbox");
+  await expect(lightbox).toBeVisible();
+  const asciiPre = lightbox.getByTestId("lightbox-ascii-diagram");
+  await expect(asciiPre).toBeVisible();
+  await expect(asciiPre).toContainText("中文标签对齐校验");
+  await expect(lightbox.getByTestId("lightbox-copy-ascii-btn")).toBeVisible();
+  await lightbox.getByLabel("放大").click();
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
+});
+
+test("places smooth caret on next line after Shift+Enter and supports comma, float, scientific Ctrl+Hover & ^sup^/~sub~", async ({
+  page,
+  workspace,
+}) => {
+  await workspace.writeFile(
+    "sci_and_caret.md",
+    [
+      "LineOneText",
+      "",
+      "频率 10,000 Hz，基准电压 10.00 V，时间常数 1.5e-3 s，载波 2.5×10^6^ Hz，水分子 H~2~O。",
+      "",
+    ].join("\n")
+  );
+  await page.goto("/");
+  await page.locator(".emde-tree-file", { hasText: "sci_and_caret.md" }).click();
+  await expect(page.locator(".emde-tab.active")).toContainText("sci_and_caret.md");
+
+  // 1. Superscript & subscript Markdown rendered as real <sup> / <sub>
+  await expect(page.locator(".ProseMirror sup", { hasText: "6" })).toBeVisible();
+  await expect(page.locator(".ProseMirror sub", { hasText: "2" })).toBeVisible();
+
+  // 2. Shift+Enter moves smooth caret immediately onto Line 2 (NOT top-left of Line 1!)
+  const firstPara = page.locator(".ProseMirror p").first();
+  const pBox = (await firstPara.boundingBox())!;
+  await page.mouse.click(pBox.x + pBox.width - 8, pBox.y + pBox.height / 2);
+  await page.keyboard.press("End");
+  await page.waitForTimeout(80);
+  const caret = page.getByTestId("smooth-caret");
+  await expect(caret).toHaveClass(/is-visible/);
+  const caretBefore = (await caret.boundingBox())!;
+
+  await page.keyboard.press("Shift+Enter");
+  await page.waitForTimeout(120);
+  const caretAfterShiftEnter = (await caret.boundingBox())!;
+  expect(caretAfterShiftEnter.y).toBeGreaterThan(caretBefore.y + 14);
+  expect(caretAfterShiftEnter.x).toBeLessThan(caretBefore.x - 20);
+
+  await page.keyboard.type("NextLine");
+  await page.waitForTimeout(80);
+  const caretAfterType = (await caret.boundingBox())!;
+  expect(Math.abs(caretAfterType.y - caretAfterShiftEnter.y)).toBeLessThan(4);
+
+  // 3. Ctrl+Hover on comma integer `10,000`, decimal `10.00`, E-notation `1.5e-3`, and `2.5×10<sup>6</sup>`
+  const hoverProseToken = async (needle: string) => {
+    const pt = await page.evaluate((target) => {
+      const p = document.querySelectorAll(".ProseMirror p")[1];
+      const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = node.textContent || "";
+        const idx = text.indexOf(target);
+        if (idx >= 0) {
+          const r = document.createRange();
+          r.setStart(node, idx);
+          r.setEnd(node, idx + target.length);
+          const rect = r.getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        }
+      }
+      return null;
+    }, needle);
+    expect(pt, `locate ${needle}`).not.toBeNull();
+    await page.keyboard.down("Control");
+    await page.mouse.move(pt!.x, pt!.y);
+    const peek = page.getByTestId("ctrl-hover-peek");
+    await expect(peek).toBeVisible();
+    return peek;
+  };
+
+  const peek10k = await hoverProseToken("10,000");
+  await expect(peek10k).toContainText("2710");
+  await expect(peek10k).toContainText("10 k");
+  await page.keyboard.up("Control");
+
+  const peekFloat = await hoverProseToken("10.00");
+  await expect(peekFloat).toContainText("f32 · IEEE 754");
+  await expect(peekFloat).toContainText("41200000");
+  await page.keyboard.up("Control");
+
+  const peekSci = await hoverProseToken("1.5e-3");
+  await expect(peekSci).toContainText("0.0015");
+  await expect(peekSci).toContainText("1.5 m");
+  await page.keyboard.up("Control");
+
+  // Hover directly on `<sup>6</sup>` inside `2.5×10<sup>6</sup>` -> resolves 2,500,000 (`2.5 M`)!
+  const supBox = (await page.locator(".ProseMirror sup", { hasText: "6" }).boundingBox())!;
+  await page.keyboard.down("Control");
+  await page.mouse.move(supBox.x + supBox.width / 2, supBox.y + supBox.height / 2);
+  const peekSupSci = page.getByTestId("ctrl-hover-peek");
+  await expect(peekSupSci).toBeVisible();
+  await expect(peekSupSci).toContainText("2500000");
+  await expect(peekSupSci).toContainText("2.5 M");
+  await page.keyboard.up("Control");
+});

@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { Check } from "lucide-react";
 import type {
   AbiSpec,
-  ContextMenuAction,
+  ContextMenuEntry,
   StructFieldLayout,
   StructLayout,
 } from "@/types/emde";
@@ -80,7 +80,7 @@ interface StructLayoutPaneProps {
   onClearFocusField: () => void;
   onChangeAbi: (abi: AbiSpec) => void;
   onCopyInline: (key: string, val: string) => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
 }
 
 export const StructLayoutPane: React.FC<StructLayoutPaneProps> = React.memo(

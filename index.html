@@ -14,13 +14,13 @@
           var fp = localStorage.getItem("emde:fontPreset");
           if (fp === "sans" || fp === "serif" || fp === "mono") r.setAttribute("data-font-preset", fp);
           var rw = localStorage.getItem("emde:readingWidth");
-          if (rw === "standard" || rw === "wide") r.setAttribute("data-reading-width", rw);
+          if (rw === "standard" || rw === "wide" || rw === "full") r.setAttribute("data-reading-width", rw);
           var fs = Number(localStorage.getItem("emde:fontSize"));
           if (Number.isFinite(fs) && fs >= 12 && fs <= 24) {
             r.style.setProperty("--emde-doc-font-size", fs + "px");
             r.style.setProperty("--emde-code-font-size", Math.max(12, fs - 1.5) + "px");
           }
-          var bg = t === "dark" ? "#0b0b0c" : t === "sepia" ? "#ede6d9" : "#f1f4f9";
+          var bg = t === "dark" ? "#161618" : t === "sepia" ? "#edeae0" : "#f5f5f7";
           r.style.backgroundColor = bg;
         } catch (e) {}
       })();

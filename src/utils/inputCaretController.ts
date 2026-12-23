@@ -771,6 +771,90 @@ class InputCaretController {
       }
     }
 
+    // Chromium returns an empty DOMRectList when a collapsed selection sits directly inside an
+    // Element container (e.g. `<p>hello<br>|<br class="ProseMirror-trailingBreak"></p>` right after
+    // `Shift+Enter`, or an empty paragraph `<p>|<br></p>`). Measure the adjacent child boundary so
+    // the smooth caret lands on the true target line instead of snapping to the paragraph top-left.
+    if (sel.anchorNode.nodeType === Node.ELEMENT_NODE) {
+      const container = sel.anchorNode as Element;
+      const offset = sel.anchorOffset;
+      const prevChild = offset > 0 ? container.childNodes[offset - 1] : null;
+      const nextChild = container.childNodes[offset] ?? null;
+      const isEmptyRect = !r || (r.width === 0 && r.height === 0);
+      const afterHardBreak = prevChild?.nodeType === Node.ELEMENT_NODE && (prevChild as Element).tagName === "BR";
+
+      const measureNextBoundary = (): DOMRect | null => {
+        if (!nextChild) return null;
+        if (nextChild.nodeType === Node.TEXT_NODE) {
+          const txt = nextChild.textContent || "";
+          if (txt.length > 0) {
+            const nr = document.createRange();
+            nr.setStart(nextChild, 0);
+            nr.setEnd(nextChild, 1);
+            const list = nr.getClientRects();
+            const nrRect = list.length > 0 ? list[0] : nr.getBoundingClientRect();
+            if (nrRect && nrRect.height > 0) {
+              return new DOMRect(nrRect.left, nrRect.top, 0, nrRect.height);
+            }
+          }
+          return null;
+        }
+        if (nextChild.nodeType === Node.ELEMENT_NODE) {
+          const el = nextChild as Element;
+          const list = el.getClientRects();
+          const elBox = list.length > 0 ? list[0] : el.getBoundingClientRect();
+          if (elBox && elBox.height > 0) {
+            return new DOMRect(elBox.left, elBox.top, 0, elBox.height);
+          }
+        }
+        return null;
+      };
+
+      const nextBoundary = isEmptyRect || afterHardBreak ? measureNextBoundary() : null;
+      if (nextBoundary && (isEmptyRect || nextBoundary.top > r.top + 4)) {
+        r = nextBoundary;
+        glyphTop = nextBoundary.top;
+        glyphHeight = nextBoundary.height;
+      } else if (isEmptyRect && prevChild) {
+        if (afterHardBreak) {
+          const prevBox = (prevChild as Element).getBoundingClientRect();
+          const containerBox = container.getBoundingClientRect();
+          const containerCs = getComputedStyle(container);
+          const padL = Number.parseFloat(containerCs.paddingLeft) || 0;
+          const fs = Number.parseFloat(containerCs.fontSize) || 16;
+          const rawLh = Number.parseFloat(containerCs.lineHeight);
+          const lineStep = Number.isFinite(rawLh) && rawLh > 0 ? rawLh : fs * 1.4;
+          if (prevBox.height > 0) {
+            r = new DOMRect(containerBox.left + padL, prevBox.top + lineStep, 0, prevBox.height);
+            glyphTop = r.top;
+            glyphHeight = r.height;
+          }
+        } else if (prevChild.nodeType === Node.TEXT_NODE) {
+          const txt = prevChild.textContent || "";
+          if (txt.length > 0) {
+            const pr = document.createRange();
+            pr.setStart(prevChild, txt.length - 1);
+            pr.setEnd(prevChild, txt.length);
+            const list = pr.getClientRects();
+            const prRect = list.length > 0 ? list[list.length - 1] : pr.getBoundingClientRect();
+            if (prRect && prRect.height > 0) {
+              r = new DOMRect(prRect.right, prRect.top, 0, prRect.height);
+              glyphTop = prRect.top;
+              glyphHeight = prRect.height;
+            }
+          }
+        } else if (prevChild.nodeType === Node.ELEMENT_NODE) {
+          const list = (prevChild as Element).getClientRects();
+          const prRect = list.length > 0 ? list[list.length - 1] : (prevChild as Element).getBoundingClientRect();
+          if (prRect && prRect.height > 0) {
+            r = new DOMRect(prRect.right, prRect.top, 0, prRect.height);
+            glyphTop = prRect.top;
+            glyphHeight = prRect.height;
+          }
+        }
+      }
+    }
+
     if ((!r || (r.width === 0 && r.height === 0)) && anchorEl) {
       const elRect = anchorEl.getBoundingClientRect();
       const cs = getComputedStyle(anchorEl);

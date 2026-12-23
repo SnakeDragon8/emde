@@ -388,6 +388,15 @@
   overflow: hidden;
 }
 
+.emde-more-stepper.is-full {
+  flex: 1;
+  justify-content: space-between;
+}
+
+.emde-more-stepper.is-full .emde-more-step-val {
+  flex: 1;
+}
+
 .emde-more-step-btn,
 .emde-more-step-val {
   border: none;

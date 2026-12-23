@@ -3,7 +3,7 @@ import type { Node as PMNode } from "prosemirror-model";
 import type { NodeViewConstructor } from "prosemirror-view";
 import type { FindReferences } from "@/services/references";
 import type {
-  ContextMenuAction,
+  ContextMenuEntry,
   F8HighlightEntry,
   InspectorSelection,
   MacroEvalResult,
@@ -41,7 +41,8 @@ export interface EmdeNodeViewDeps {
     code: string,
     pngBase64: string | null
   ) => Promise<void>;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
+  onOpenAsciiDiagram?: (code: string, title?: string) => void;
   onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
   onOpenStructLayout?: (sel: InspectorSelection) => void;
   onAnchorSynced?: (label: string) => void;
@@ -65,6 +66,7 @@ export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, Node
         onSelectInspector: (sel) => deps.onSelectInspector(sel),
         onExtractDiagram: (pos, lang, code, png) => deps.onExtractDiagram(pos, lang, code, png),
         onOpenContextMenu: (x, y, items) => deps.onOpenContextMenu(x, y, items),
+        onOpenAsciiDiagram: deps.onOpenAsciiDiagram,
         onOpenSymbolContext: (loc, macro) => deps.onOpenSymbolContext?.(loc, macro),
         onOpenStructLayout: (sel) => deps.onOpenStructLayout?.(sel),
         onAnchorSynced: (label) => deps.onAnchorSynced?.(label),

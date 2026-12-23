@@ -29,6 +29,17 @@ import {
 import { renderHighlightedCodeInto } from "@/utils/syntaxHighlight";
 import { F8_PALETTE_SIZE } from "./f8Highlight";
 
+export interface Ieee754Info {
+  f32Bits: number;
+  f32Hex: string;
+  f32Sign: 0 | 1;
+  f32Exp: number;
+  f32UnbiasedExp: number;
+  f32MantissaHex: string;
+  f32Exact: number;
+  f64Hex: string;
+}
+
 export interface FormattedRadices {
   bitWidth: number;
   hex: string;
@@ -36,11 +47,17 @@ export interface FormattedRadices {
   decSigned32: string | null;
   binGrouped: string;
   ascii: string | null;
+  isFloat?: boolean;
+  floatValue?: number;
+  decFormatted?: string;
+  scientific?: string | null;
+  ieee754?: Ieee754Info | null;
+  exactIntHex?: string | null;
 }
 
 export interface ParsedNumber extends FormattedRadices {
   raw: string;
-  inputBase: "HEX" | "BIN" | "OCT" | "DEC";
+  inputBase: "HEX" | "BIN" | "OCT" | "DEC" | "FLT" | "SCI";
   value: bigint;
   preferredBitWidth?: number;
   preferredHexDigits?: number;
@@ -60,12 +77,159 @@ export interface AnchorBox {
   bottom: number;
 }
 
+const SUP_TO_ASCII: Record<string, string> = {
+  "⁰": "0",
+  "¹": "1",
+  "²": "2",
+  "³": "3",
+  "⁴": "4",
+  "⁵": "5",
+  "⁶": "6",
+  "⁷": "7",
+  "⁸": "8",
+  "⁹": "9",
+  "⁺": "+",
+  "⁻": "-",
+  "−": "-",
+};
+
+const ASCII_TO_SUP: Record<string, string> = {
+  "0": "⁰",
+  "1": "¹",
+  "2": "²",
+  "3": "³",
+  "4": "⁴",
+  "5": "⁵",
+  "6": "⁶",
+  "7": "⁷",
+  "8": "⁸",
+  "9": "⁹",
+  "-": "⁻",
+};
+
+const SI_PREFIXES: Array<[number, string]> = [
+  [1e12, "T"],
+  [1e9, "G"],
+  [1e6, "M"],
+  [1e3, "k"],
+  [1e-3, "m"],
+  [1e-6, "μ"],
+  [1e-9, "n"],
+  [1e-12, "p"],
+];
+
+export function encodeSuperscriptInt(n: number): string {
+  return String(n).replace(/[-0-9]/g, (ch) => ASCII_TO_SUP[ch] ?? ch);
+}
+
+function decodeSuperscriptStr(raw: string): string {
+  return raw.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻−]/g, (ch) => SUP_TO_ASCII[ch] ?? ch);
+}
+
+export function formatSiPrefix(val: number): string | null {
+  if (!Number.isFinite(val) || val === 0) return null;
+  const abs = Math.abs(val);
+  if (abs >= 1 && abs < 1e3) return null;
+  for (const [scale, sym] of SI_PREFIXES) {
+    if (abs >= scale && abs < scale * 1000) {
+      const scaled = val / scale;
+      const clean = Number.parseFloat(scaled.toPrecision(6)).toString();
+      return `${clean} ${sym}`;
+    }
+  }
+  return null;
+}
+
+export function formatScientificReadout(val: number, alwaysShow: boolean): string | null {
+  if (!Number.isFinite(val) || val === 0) return null;
+  const abs = Math.abs(val);
+  if (!alwaysShow && abs >= 1 && abs < 1000) return null;
+  const expStr = val.toExponential();
+  const [mantRaw, expRaw] = expStr.split("e");
+  const mant = mantRaw.includes(".") ? mantRaw.replace(/\.?0+$/, "") : mantRaw;
+  const exp = Number.parseInt(expRaw, 10);
+  const sci = `${mant} × 10${encodeSuperscriptInt(exp)}`;
+  const si = formatSiPrefix(val);
+  return si ? `${sci} · ${si}` : sci;
+}
+
+export function formatCleanFloatDecimal(val: number): string {
+  if (!Number.isFinite(val)) return String(val);
+  if (val === 0) return Object.is(val, -0) ? "-0" : "0";
+  const abs = Math.abs(val);
+  if (abs >= 1e-9 && abs < 1e15) {
+    const exp = Math.floor(Math.log10(abs));
+    const decimals = Math.max(0, Math.min(14, 12 - exp));
+    const rounded = Number.parseFloat(val.toPrecision(12));
+    const fixed = rounded.toFixed(decimals);
+    return fixed.includes(".") ? fixed.replace(/\.?0+$/, "") : fixed;
+  }
+  return val.toString();
+}
+
+export function computeIeee754(val: number): Ieee754Info {
+  const buf = new ArrayBuffer(8);
+  const dv = new DataView(buf);
+  dv.setFloat32(0, val, false);
+  const f32Bits = dv.getUint32(0, false);
+  const f32Exact = dv.getFloat32(0, false);
+  const f32Sign = ((f32Bits >>> 31) & 1) as 0 | 1;
+  const f32Exp = (f32Bits >>> 23) & 0xff;
+  const f32UnbiasedExp = f32Exp === 0 ? -126 : f32Exp - 127;
+  const f32MantissaHex = `0x${(f32Bits & 0x7fffff).toString(16).toUpperCase().padStart(6, "0")}`;
+  const f32Hex = `0x${f32Bits.toString(16).toUpperCase().padStart(8, "0")}`;
+
+  dv.setFloat64(0, val, false);
+  const hi = dv.getUint32(0, false).toString(16).toUpperCase().padStart(8, "0");
+  const lo = dv.getUint32(4, false).toString(16).toUpperCase().padStart(8, "0");
+  return {
+    f32Bits,
+    f32Hex,
+    f32Sign,
+    f32Exp,
+    f32UnbiasedExp,
+    f32MantissaHex,
+    f32Exact,
+    f64Hex: `0x${hi}${lo}`,
+  };
+}
+
+export function decodeIeee754F32Bits(bits32: number): number {
+  const buf = new ArrayBuffer(4);
+  const dv = new DataView(buf);
+  dv.setUint32(0, bits32 >>> 0, false);
+  return dv.getFloat32(0, false);
+}
+
+function evalExactDecimalSciToBigInt(
+  signNeg: boolean,
+  intPart: string,
+  fracPart: string,
+  exp: number
+): bigint | null {
+  const cleanInt = intPart.replace(/^0+/, "");
+  const cleanFrac = fracPart.replace(/0+$/, "");
+  if (!cleanInt && !cleanFrac) return 0n;
+  const shift = exp - cleanFrac.length;
+  if (shift < 0 || shift > 20) return null;
+  const digits = `${cleanInt}${cleanFrac}${"0".repeat(shift)}`.replace(/^0+/, "") || "0";
+  if (digits.length > 20) return null;
+  try {
+    const abs = BigInt(digits);
+    if (abs > 0xffffffffffffffffn) return null;
+    if (signNeg && abs > 0x8000000000000000n) return null;
+    return signNeg ? -abs : abs;
+  } catch {
+    return null;
+  }
+}
+
 const NUMBER_TOKEN_RE =
-  /(?<![A-Za-z0-9_])([+-]?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|0[0-7]+|[0-9][0-9_]*)[uUlL]*)(?![A-Za-z0-9_])/g;
+  /(?<![A-Za-z0-9_.])([+-]?(?:0[xX][0-9a-fA-F_']+|0[bB][01_']+|0[oO][0-7_']+|(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*[×xX*·]\s*)?10(?:\^[+-−]?\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)|(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[eE][+-]?\d+[fFlL]?|(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+[fFlL]?|\d{1,3}(?:,\d{3})+(?!\d)|0[0-7_']+|[0-9][0-9_']*)[uUlL]*)(?![A-Za-z0-9_]|\.\d)/g;
 
 const ICON_HIGHLIGHTER_13 = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>`;
 
-export type RadixKind = "hex" | "dec" | "bin" | "i32" | "ascii";
+export type RadixKind = "hex" | "dec" | "bin" | "i32" | "ascii" | "sci" | "f32" | "f64";
 
 export function inferNumericFormatOptions(raw?: string | null): FormatRadixOptions | undefined {
   if (!raw) return undefined;
@@ -103,6 +267,29 @@ export function formatBitMaskHint(value: bigint, isBitmaskContext: boolean): str
 }
 
 export function buildNumericLiteralPeek(parsed: ParsedNumber): SymbolPeekInfo {
+  if (parsed.isFloat && parsed.ieee754) {
+    const info754 = parsed.ieee754;
+    const val = parsed.floatValue ?? 0;
+    const metaRight =
+      val === 0
+        ? `S=${info754.f32Sign} · ±0`
+        : info754.f32Exp === 0xff
+        ? Number.isNaN(val)
+          ? "NaN"
+          : `${info754.f32Sign ? "-" : "+"}Inf`
+        : `S=${info754.f32Sign} · 2${encodeSuperscriptInt(info754.f32UnbiasedExp)}`;
+    return {
+      kind: "number",
+      signature: "",
+      scopeLabel: "f32 · IEEE 754",
+      metaRight,
+      metaTone: "accent",
+      subType: null,
+      docComment: null,
+      numericValue: Number.isFinite(val) ? val : null,
+      numericRaw: parsed.raw,
+    };
+  }
   const isMaskLiteral = parsed.inputBase === "HEX" || parsed.inputBase === "BIN";
   const bitHint = formatBitMaskHint(parsed.value, isMaskLiteral);
   return {
@@ -129,13 +316,17 @@ export function resolvePeekRadices(info: SymbolPeekInfo): FormattedRadices | nul
       cleaned = cleaned.slice(1, -1).trim();
     }
     const parsedRaw = parseNumericLiteral(cleaned);
-    if (
-      parsedRaw &&
-      (info.numericValue === null ||
+    if (parsedRaw) {
+      if (parsedRaw.isFloat) {
+        return parsedRaw;
+      }
+      if (
+        info.numericValue === null ||
         info.numericValue === undefined ||
-        parsedRaw.value === BigInt(Math.trunc(info.numericValue)))
-    ) {
-      return parsedRaw;
+        parsedRaw.value === BigInt(Math.trunc(info.numericValue))
+      ) {
+        return parsedRaw;
+      }
     }
   }
   if (
@@ -206,10 +397,128 @@ export function formatNumberRadices(
   };
 }
 
+function buildFloatParsedNumber(
+  raw: string,
+  val: number,
+  inputBase: "FLT" | "SCI"
+): ParsedNumber {
+  const ieee754 = computeIeee754(val);
+  const f32Radices = formatNumberRadices(BigInt(ieee754.f32Bits), {
+    preferredBitWidth: 32,
+    preferredHexDigits: 8,
+    preferredBinBits: 32,
+  });
+  let exactIntHex: string | null = null;
+  if (Number.isSafeInteger(val)) {
+    exactIntHex = formatNumberRadices(BigInt(val)).hex;
+  }
+  return {
+    raw,
+    inputBase,
+    value: BigInt(ieee754.f32Bits),
+    preferredBitWidth: 32,
+    preferredHexDigits: 8,
+    preferredBinBits: 32,
+    ...f32Radices,
+    isFloat: true,
+    floatValue: val,
+    decFormatted: formatCleanFloatDecimal(val),
+    scientific: formatScientificReadout(val, true),
+    ieee754,
+    exactIntHex,
+  };
+}
+
 export function parseNumericLiteral(token: string): ParsedNumber | null {
   const raw = token.trim();
   if (!raw) return null;
 
+  // 1. Scientific power-of-10 notation (`10^6`, `10^-3`, `2.5×10^-3`, `2.5 × 10⁶`, `10⁻³`)
+  const pow10Match = raw.match(
+    /^([+-−])?(?:((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*[×xX*·]\s*)?10(?:\^([+-−]?\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))$/
+  );
+  if (pow10Match) {
+    const signNeg = pow10Match[1] === "-" || pow10Match[1] === "−";
+    const mantissaRaw = (pow10Match[2] || "1").replace(/,/g, "");
+    const expStr = decodeSuperscriptStr(pow10Match[3] || pow10Match[4] || "");
+    const exp = Number.parseInt(expStr, 10);
+    if (!Number.isFinite(exp) || Math.abs(exp) > 308) return null;
+
+    const [intPart, fracPart = ""] = mantissaRaw.split(".");
+    const exactInt = evalExactDecimalSciToBigInt(signNeg, intPart, fracPart, exp);
+    const numVal = Number(`${signNeg ? "-" : ""}${mantissaRaw}e${exp}`);
+    if (exactInt !== null) {
+      const radices = formatNumberRadices(exactInt);
+      return {
+        raw,
+        inputBase: "SCI",
+        value: exactInt,
+        ...radices,
+        scientific: formatScientificReadout(Number(exactInt), true),
+      };
+    }
+    if (!Number.isFinite(numVal)) return null;
+    return buildFloatParsedNumber(raw, numVal, "SCI");
+  }
+
+  // 2. Standard E-notation scientific (`1e6`, `1.5e-3`, `2.5E+9f`, `10,000e-2`)
+  const eSciMatch = raw.match(
+    /^([+-])?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[eE]([+-]?\d+)[fFlL]?$/
+  );
+  if (eSciMatch) {
+    const signNeg = eSciMatch[1] === "-";
+    const mantissaRaw = eSciMatch[2].replace(/,/g, "");
+    const exp = Number.parseInt(eSciMatch[3], 10);
+    if (!Number.isFinite(exp) || Math.abs(exp) > 308) return null;
+
+    const [intPart, fracPart = ""] = mantissaRaw.split(".");
+    const exactInt = evalExactDecimalSciToBigInt(signNeg, intPart, fracPart, exp);
+    const numVal = Number(`${signNeg ? "-" : ""}${mantissaRaw}e${exp}`);
+    if (exactInt !== null) {
+      const radices = formatNumberRadices(exactInt);
+      return {
+        raw,
+        inputBase: "SCI",
+        value: exactInt,
+        ...radices,
+        scientific: formatScientificReadout(Number(exactInt), true),
+      };
+    }
+    if (!Number.isFinite(numVal)) return null;
+    return buildFloatParsedNumber(raw, numVal, "SCI");
+  }
+
+  // 3. Decimal / floating-point literals (`10.00`, `3.14159`, `0.001`, `-12.5f`, `10,000.50`)
+  const floatMatch = raw.match(/^([+-])?((?:\d{1,3}(?:,\d{3})+|\d+)\.\d+)[fFlL]?$/);
+  if (floatMatch) {
+    const cleaned = `${floatMatch[1] ?? ""}${floatMatch[2].replace(/,/g, "")}`;
+    const numVal = Number(cleaned);
+    if (!Number.isFinite(numVal)) return null;
+    return buildFloatParsedNumber(raw, numVal, "FLT");
+  }
+
+  // 4. Comma-grouped thousands integer (`10,000`, `1,000,000`, `-250,000`)
+  const commaIntMatch = raw.match(/^([+-])?(\d{1,3}(?:,\d{3})+)$/);
+  if (commaIntMatch) {
+    const signNeg = commaIntMatch[1] === "-";
+    const digits = commaIntMatch[2].replace(/,/g, "");
+    try {
+      const absVal = BigInt(digits);
+      const value = signNeg ? -absVal : absVal;
+      const radices = formatNumberRadices(value);
+      return {
+        raw,
+        inputBase: "DEC",
+        value,
+        ...radices,
+        scientific: formatScientificReadout(Number(value), false),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // 5. Classic integer radices (HEX / BIN / OCT / plain DEC with C suffixes & separators)
   const neg = raw.startsWith("-");
   const hasSign = neg || raw.startsWith("+");
   const stripped = (hasSign ? raw.slice(1) : raw).replace(/[uUlL]+$/g, "").replace(/[_']/g, "");
@@ -258,6 +567,9 @@ export function parseNumericLiteral(token: string): ParsedNumber | null {
     preferredBinBits,
   });
 
+  const absNum = Number(absVal);
+  const showSci = inputBase === "DEC" && Number.isFinite(absNum) && absNum >= 1000;
+
   return {
     raw,
     inputBase,
@@ -266,6 +578,7 @@ export function parseNumericLiteral(token: string): ParsedNumber | null {
     preferredHexDigits,
     preferredBinBits,
     ...radices,
+    scientific: showSci ? formatScientificReadout(Number(value), false) : null,
   };
 }
 
@@ -288,7 +601,7 @@ export function findNumberAtOffset(
 
 export function populateFormattedValue(vEl: HTMLElement, kind: RadixKind, val: string) {
   vEl.textContent = "";
-  if (kind === "hex") {
+  if (kind === "hex" || kind === "f32" || kind === "f64") {
     const digs = document.createElement("span");
     digs.className = "emde-nh-digits";
     digs.textContent = val.startsWith("0x") ? val.slice(2) : val;
@@ -517,6 +830,9 @@ export function mountEngineeringDashboardCard(
   if (isMacro) {
     meta.className = "emde-number-hover-meta kind-macro";
     meta.textContent = "MACRO";
+  } else if (parsed?.isFloat) {
+    meta.className = "emde-number-hover-meta";
+    meta.textContent = "f32 · IEEE 754";
   } else if (parsed) {
     meta.className = "emde-number-hover-meta";
     meta.textContent = `${parsed.bitWidth}-bit`;
@@ -696,10 +1012,164 @@ export function mountEngineeringDashboardCard(
     };
   };
 
+  const mountInteractiveFloat = (initialFloat: ParsedNumber) => {
+    const initialBits = BigInt(initialFloat.ieee754!.f32Bits);
+    let currentBits = initialBits;
+    let hoveredBit: number | null = null;
+
+    const list = document.createElement("div");
+    list.className = "emde-number-hover-list";
+    dom.appendChild(list);
+
+    const bitWrap = document.createElement("div");
+    bitWrap.className = "emde-bit-inspector";
+    bitWrap.setAttribute("data-testid", "bit-inspector");
+
+    const bitRowsHost = document.createElement("div");
+    bitRowsHost.className = "emde-bit-rows";
+    bitWrap.appendChild(bitRowsHost);
+
+    const readout = document.createElement("div");
+    readout.className = "emde-bit-readout";
+    readout.setAttribute("data-testid", "bit-readout");
+    bitWrap.appendChild(readout);
+    dom.appendChild(bitWrap);
+
+    const dec = buildRadixRow("DEC", "dec");
+    const sci = buildRadixRow("SCI", "sci");
+    const f32 = buildRadixRow("f32", "f32");
+    const f64 = buildRadixRow("f64", "f64");
+    const intHex = buildRadixRow("HEX", "hex");
+    list.append(dec.btn, f32.btn, f64.btn);
+
+    const cells: HTMLButtonElement[] = [];
+
+    const activeFloatValue = () =>
+      currentBits === initialBits
+        ? initialFloat.floatValue ?? 0
+        : decodeIeee754F32Bits(Number(currentBits));
+
+    const syncFloatReadout = () => {
+      const bits32 = Number(currentBits) >>> 0;
+      const s = (bits32 >>> 31) & 1;
+      const e = (bits32 >>> 23) & 0xff;
+      const m = bits32 & 0x7fffff;
+      if (hoveredBit !== null) {
+        if (hoveredBit === 31) {
+          readout.textContent = `Bit 31 · Sign (S=${s})`;
+        } else if (hoveredBit >= 23) {
+          readout.textContent = `Bit ${hoveredBit} · Exp[${hoveredBit - 23}]`;
+        } else {
+          readout.textContent = `Bit ${hoveredBit} · Mantissa[${hoveredBit}]`;
+        }
+      } else {
+        const expLabel =
+          e === 0 ? "sub/0" : e === 0xff ? "Inf/NaN" : `2${encodeSuperscriptInt(e - 127)}`;
+        const mHex = `0x${m.toString(16).toUpperCase().padStart(6, "0")}`;
+        readout.textContent = `S=${s} · E=${e} (${expLabel}) · M=${mHex}`;
+      }
+    };
+
+    const renderState = () => {
+      const val = activeFloatValue();
+      const info754 = computeIeee754(val);
+      const decStr = formatCleanFloatDecimal(val);
+      const sciStr = formatScientificReadout(val, true);
+      dec.update(decStr);
+      if (sciStr) {
+        sci.update(sciStr);
+        if (!sci.btn.parentNode) dec.btn.after(sci.btn);
+      } else {
+        sci.btn.remove();
+      }
+      f32.update(info754.f32Hex);
+      f64.update(info754.f64Hex);
+      if (Number.isSafeInteger(val)) {
+        intHex.update(formatNumberRadices(BigInt(val)).hex);
+        if (!intHex.btn.parentNode) list.append(intHex.btn);
+      } else {
+        intHex.btn.remove();
+      }
+
+      const modified = currentBits !== initialBits;
+      resetBtn.style.visibility = modified ? "visible" : "hidden";
+      activeCopyText = modified ? decStr : initialFloat.raw;
+
+      cells.forEach((cell, bit) => {
+        const one = (currentBits & (1n << BigInt(bit))) !== 0n;
+        const digit = one ? "1" : "0";
+        if (cell.textContent === digit) return;
+        cell.textContent = digit;
+        cell.classList.toggle("is-one", one);
+        cell.setAttribute("aria-pressed", String(one));
+      });
+      syncFloatReadout();
+    };
+
+    dom.dataset.bits = "32";
+    bitRowsHost.addEventListener("mouseleave", () => {
+      hoveredBit = null;
+      syncFloatReadout();
+    });
+    for (const [rowHi, rowLo] of [
+      [31, 16],
+      [15, 0],
+    ] as Array<[number, number]>) {
+      const rowEl = document.createElement("div");
+      rowEl.className = "emde-bit-row";
+      for (let nibHi = rowHi; nibHi >= rowLo; nibHi -= 4) {
+        const nibLo = Math.max(rowLo, nibHi - 3);
+        const nibEl = document.createElement("div");
+        nibEl.className = "emde-bit-nibble";
+
+        const rangeLbl = document.createElement("div");
+        rangeLbl.className = "emde-bit-nibble-range";
+        rangeLbl.textContent = `[${nibHi}:${nibLo}]`;
+        nibEl.appendChild(rangeLbl);
+
+        const cellsEl = document.createElement("div");
+        cellsEl.className = "emde-bit-cells";
+        for (let b = nibHi; b >= nibLo; b--) {
+          const cell = document.createElement("button");
+          cell.type = "button";
+          cell.className = "emde-bit-cell";
+          cells[b] = cell;
+          cell.setAttribute("aria-label", "Bit " + b);
+          cell.setAttribute("data-bit", String(b));
+          cell.addEventListener("mouseenter", () => {
+            hoveredBit = b;
+            syncFloatReadout();
+          });
+          cell.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            currentBits = currentBits ^ (1n << BigInt(b));
+            renderState();
+          });
+          cellsEl.appendChild(cell);
+        }
+        nibEl.appendChild(cellsEl);
+        rowEl.appendChild(nibEl);
+      }
+      bitRowsHost.appendChild(rowEl);
+    }
+
+    resetBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      currentBits = initialBits;
+      hoveredBit = null;
+      renderState();
+    };
+
+    renderState();
+  };
+
   const mountInteractiveNumeric = (
     initialValue: bigint,
     originalRawCopy: string,
-    fmtOpts?: FormatRadixOptions
+    fmtOpts?: FormatRadixOptions,
+    showSciRow = false
   ) => {
     const origUnsigned = initialValue >= 0n ? initialValue : BigInt.asUintN(32, initialValue);
     const initRadices = formatNumberRadices(initialValue, fmtOpts);
@@ -756,6 +1226,7 @@ export function mountEngineeringDashboardCard(
 
     const hex = buildRadixRow("HEX", "hex");
     const dec = buildRadixRow("DEC", "dec");
+    const sci = buildRadixRow("SCI", "sci");
     const signed = buildRadixRow("i32", "i32");
     const bin = buildRadixRow("BIN", "bin");
     const ascii = buildRadixRow("ASCII", "ascii");
@@ -767,6 +1238,11 @@ export function mountEngineeringDashboardCard(
       hex.update(radices.hex);
       dec.update(radices.decUnsigned);
       bin.update(radices.binGrouped);
+      const sciStr = showSciRow ? formatScientificReadout(Number(currentValue), false) : null;
+      if (sciStr) {
+        sci.update(sciStr);
+        if (!sci.btn.parentNode) dec.btn.after(sci.btn);
+      } else sci.btn.remove();
       if (radices.decSigned32) {
         signed.update(radices.decSigned32);
         if (!signed.btn.parentNode) bin.btn.before(signed.btn);
@@ -860,12 +1336,19 @@ export function mountEngineeringDashboardCard(
     renderState();
   };
 
-  if (parsed) {
-    mountInteractiveNumeric(parsed.value, parsed.raw, {
-      preferredBitWidth: parsed.preferredBitWidth,
-      preferredHexDigits: parsed.preferredHexDigits,
-      preferredBinBits: parsed.preferredBinBits,
-    });
+  if (parsed?.isFloat && parsed.ieee754) {
+    mountInteractiveFloat(parsed);
+  } else if (parsed) {
+    mountInteractiveNumeric(
+      parsed.value,
+      parsed.raw,
+      {
+        preferredBitWidth: parsed.preferredBitWidth,
+        preferredHexDigits: parsed.preferredHexDigits,
+        preferredBinBits: parsed.preferredBinBits,
+      },
+      Boolean(parsed.scientific)
+    );
   } else if (macroEval && macroEval.numericValue !== null && Number.isFinite(macroEval.numericValue)) {
     mountInteractiveNumeric(
       BigInt(Math.trunc(macroEval.numericValue)),

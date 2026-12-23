@@ -40,11 +40,18 @@ import { collectCLikePeerCode } from "./peerCode";
 import {
   ICON_CHEVRON_UP_13,
   ICON_COPY_13,
+  ICON_EXPAND_13,
   ICON_EXTRACT_12,
+  ICON_FIT_13,
   ICON_STRUCT_12,
   ICON_WRAP_13,
   copyWithInlineFeedback,
 } from "@/utils/icons";
+import {
+  computeAsciiDiagramFitFontSize,
+  isAsciiDiagramBlock,
+  measureAsciiDiagramColumns,
+} from "@/utils/asciiDiagram";
 import { isSourceAnchorComment } from "@/utils/anchorComment";
 import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
 import { openCodeBlockLangPicker } from "./langPicker";
@@ -96,6 +103,7 @@ export interface CodeBlockViewContext extends CodeInteractionContext {
     code: string,
     pngBase64: string | null
   ) => Promise<void>;
+  onOpenAsciiDiagram?: (code: string, title?: string) => void;
   onOpenStructLayout?: (sel: InspectorSelection) => void;
   onAnchorSynced?: (label: string) => void;
 }
@@ -145,6 +153,8 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   private extractBtn: HTMLButtonElement | null = null;
   private darkAdaptBtn: HTMLButtonElement | null = null;
   private escBtn: HTMLButtonElement | null = null;
+  private fitBtn: HTMLButtonElement;
+  private expandBtn: HTMLButtonElement;
   private wrapBtn: HTMLButtonElement;
   private collapseBtn: HTMLButtonElement;
   private collapsedBar: HTMLDivElement;
@@ -156,6 +166,9 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   private updating = false;
   private collapsed = false;
   private wrapped = false;
+  private isAsciiDiagram = false;
+  private diagramFit = false;
+  private diagramResizeObs: ResizeObserver | null = null;
   private inactiveLines = new Set<number>();
   private interactions: CodeInteractions;
   private drift: CodeBlockDriftController;
@@ -315,6 +328,37 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       actions.appendChild(this.darkAdaptBtn);
     }
 
+    this.fitBtn = document.createElement("button");
+    this.fitBtn.type = "button";
+    this.fitBtn.className = "emde-tb-icon-btn emde-fit-btn";
+    this.fitBtn.setAttribute("data-testid", "codeblock-fit-btn");
+    this.fitBtn.innerHTML = ICON_FIT_13;
+    this.fitBtn.title = "适应宽度";
+    this.fitBtn.setAttribute("aria-label", "字符图适应宽度");
+    this.fitBtn.setAttribute("aria-pressed", "false");
+    this.fitBtn.style.display = "none";
+    this.fitBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.setDiagramFit(!this.diagramFit);
+    });
+    actions.appendChild(this.fitBtn);
+
+    this.expandBtn = document.createElement("button");
+    this.expandBtn.type = "button";
+    this.expandBtn.className = "emde-tb-icon-btn emde-expand-btn";
+    this.expandBtn.setAttribute("data-testid", "codeblock-expand-btn");
+    this.expandBtn.innerHTML = ICON_EXPAND_13;
+    this.expandBtn.title = "全屏预览";
+    this.expandBtn.setAttribute("aria-label", "全屏预览字符图");
+    this.expandBtn.style.display = "none";
+    this.expandBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openDiagramLightbox();
+    });
+    actions.appendChild(this.expandBtn);
+
     this.wrapBtn = document.createElement("button");
     this.wrapBtn.type = "button";
     this.wrapBtn.className = "emde-tb-icon-btn emde-wrap-btn";
@@ -464,7 +508,14 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
           copyWithInlineFeedback(this.node.textContent, this.copyBtn, this.copyBtn, 13);
         },
         wrapped: this.wrapped,
-        onToggleWrap: () => this.setWrapped(!this.wrapped),
+        onToggleWrap: this.isAsciiDiagram ? undefined : () => this.setWrapped(!this.wrapped),
+        isAsciiDiagram: this.isAsciiDiagram,
+        diagramFit: this.diagramFit,
+        onToggleDiagramFit: this.isAsciiDiagram ? () => this.setDiagramFit(!this.diagramFit) : undefined,
+        onExpandDiagram:
+          this.isAsciiDiagram && this.ctx.onOpenAsciiDiagram
+            ? () => this.openDiagramLightbox()
+            : undefined,
         onToggleCollapse: () => this.setCollapsed(!this.collapsed),
         onTogglePreview: () => this.preview.setPreviewMode(!this.preview.isShowing),
         onExtractDiagram: this.isReadOnly ? undefined : () => void this.preview.triggerExtract(),
@@ -611,6 +662,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       ((this.preview.isHtmlOrSvg() && Boolean(this.node.attrs.live)) || this.lang() === "mermaid");
     this.preview.setupIntersectionObserver();
     this.preview.setPreviewMode(autoPreview, false);
+    this.refreshAsciiDiagramMode();
 
     const cachedAnchorChecks = getLatestEditorAnchorChecks(this.pmView);
     if (!this.isReadOnly && cachedAnchorChecks && cachedAnchorChecks.length > 0) {
@@ -742,6 +794,8 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   public startAnalysis(): void {
     if (this.started) return;
     this.started = true;
+    this.diagramResizeObs?.disconnect();
+    this.diagramResizeObs = null;
     this.proximityObs?.unobserve(this.dom);
     this.proximityObs = null;
     this.scheduleSyntax(true);
@@ -820,7 +874,72 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   }
 
   private refreshWrapBtnVisibility(): void {
-    this.wrapBtn.style.display = this.preview.isShowing || this.collapsed ? "none" : "";
+    const hidden = this.preview.isShowing || this.collapsed;
+    this.wrapBtn.style.display = hidden || this.isAsciiDiagram ? "none" : "";
+    this.fitBtn.style.display = !hidden && this.isAsciiDiagram ? "" : "none";
+    this.expandBtn.style.display =
+      !hidden && this.isAsciiDiagram && Boolean(this.ctx.onOpenAsciiDiagram) ? "" : "none";
+  }
+
+  private refreshAsciiDiagramMode(): void {
+    const next = !this.preview.isShowing && isAsciiDiagramBlock(this.lang(), this.node.textContent);
+    const changed = next !== this.isAsciiDiagram;
+    this.isAsciiDiagram = next;
+    this.dom.classList.toggle("is-ascii-diagram", next);
+    if (next && this.wrapped) {
+      this.setWrapped(false);
+    }
+    if (!next && this.diagramFit) {
+      this.setDiagramFit(false);
+    } else if (next && this.diagramFit) {
+      this.updateDiagramFitSize();
+    } else if (changed) {
+      this.cm.requestMeasure();
+    }
+    this.refreshWrapBtnVisibility();
+  }
+
+  private updateDiagramFitSize(): void {
+    if (!this.diagramFit || !this.isAsciiDiagram || this.destroyed) return;
+    const availW = Math.max(200, this.bodyEl.clientWidth - 28);
+    const rootStyle = getComputedStyle(document.documentElement);
+    const codePx = parseFloat(rootStyle.getPropertyValue("--emde-code-font-size")) || 14.5;
+    const basePx = Math.max(11.5, codePx - 1);
+    const { maxCols } = measureAsciiDiagramColumns(this.node.textContent);
+    const fitPx = computeAsciiDiagramFitFontSize(basePx, availW, maxCols);
+    this.dom.style.setProperty("--emde-diagram-fit-size", `${fitPx}px`);
+    this.cm.requestMeasure();
+  }
+
+  private setDiagramFit(next: boolean): void {
+    if (this.diagramFit === next) return;
+    this.diagramFit = next;
+    this.dom.classList.toggle("is-diagram-fit", next);
+    this.fitBtn.classList.toggle("active", next);
+    this.fitBtn.setAttribute("aria-pressed", next ? "true" : "false");
+    this.fitBtn.title = next ? "恢复原始尺寸" : "适应宽度";
+    if (next) {
+      this.updateDiagramFitSize();
+      if (typeof ResizeObserver !== "undefined" && !this.diagramResizeObs) {
+        this.diagramResizeObs = new ResizeObserver(() => {
+          this.updateDiagramFitSize();
+        });
+        this.diagramResizeObs.observe(this.bodyEl);
+      }
+    } else {
+      this.diagramResizeObs?.disconnect();
+      this.diagramResizeObs = null;
+      this.dom.style.removeProperty("--emde-diagram-fit-size");
+      this.cm.requestMeasure();
+    }
+  }
+
+  private openDiagramLightbox(): void {
+    const { maxCols, lineCount } = measureAsciiDiagramColumns(this.node.textContent);
+    this.ctx.onOpenAsciiDiagram?.(
+      this.node.textContent,
+      `字符图预览 · ${maxCols} 列 × ${lineCount} 行`
+    );
   }
 
   private setWrapped(next: boolean): void {
@@ -1096,6 +1215,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
     if (newText !== prevText || this.lang() !== prevLang) {
       this.refreshStructBtnVisibility();
       this.preview.onContentChanged();
+      this.refreshAsciiDiagramMode();
       if (!this.started) this.startAnalysis();
       else {
         this.scheduleSyntax(this.lang() !== prevLang);
@@ -1254,6 +1374,8 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       cancelAnimationFrame(this.anchorInitRaf);
       this.anchorInitRaf = 0;
     }
+    this.diagramResizeObs?.disconnect();
+    this.diagramResizeObs = null;
     this.proximityObs?.unobserve(this.dom);
     this.proximityObs = null;
     this.unregisterSurface?.();

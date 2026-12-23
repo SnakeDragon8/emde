@@ -6,12 +6,20 @@ import {
   Clipboard,
   Code2,
   Copy,
+  FilePlus,
+  FolderOpen,
+  FolderPlus,
   Link2,
   List,
   ListOrdered,
+  Pencil,
+  Printer,
   Quote,
+  Save,
   Scissors,
+  TextSelect,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
   ContextMenuAction,
@@ -38,6 +46,22 @@ function renderMenuIcon(icon: ContextMenuIconId): React.ReactNode {
       return <Clipboard size={15} strokeWidth={1.75} />;
     case "delete":
       return <Trash2 size={15} strokeWidth={1.75} />;
+    case "select-all":
+      return <TextSelect size={15} strokeWidth={1.75} />;
+    case "edit":
+      return <Pencil size={14.5} strokeWidth={1.75} />;
+    case "file-plus":
+      return <FilePlus size={15} strokeWidth={1.75} />;
+    case "folder-plus":
+      return <FolderPlus size={15} strokeWidth={1.75} />;
+    case "folder-open":
+      return <FolderOpen size={15} strokeWidth={1.75} />;
+    case "close":
+      return <X size={15} strokeWidth={1.85} />;
+    case "printer":
+      return <Printer size={15} strokeWidth={1.75} />;
+    case "save":
+      return <Save size={15} strokeWidth={1.75} />;
     case "bold":
       return <span className="emde-ctx-glyph emde-ctx-glyph-bold">B</span>;
     case "italic":

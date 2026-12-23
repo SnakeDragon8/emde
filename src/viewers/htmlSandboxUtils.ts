@@ -101,10 +101,10 @@ export function buildSandboxedSrcdoc(
 
   const themeVars =
     effectivePalette === "dark"
-      ? `--emde-bg:#0f0f10;--emde-surface:#0a0a0b;--emde-fg:#d8d8d9;--emde-muted:#7e7e88;--emde-border:#242428;--emde-accent:#58a6ff;`
+      ? `--emde-bg:#1d1d1f;--emde-surface:#151517;--emde-fg:#f5f5f7;--emde-muted:#86868b;--emde-border:#38383d;--emde-accent:#2997ff;`
       : effectivePalette === "sepia"
-      ? `--emde-bg:#f8f4ec;--emde-surface:#f0e9dc;--emde-fg:#2c261f;--emde-muted:#7a6f60;--emde-border:#e2d9c8;--emde-accent:#2c5d8f;`
-      : `--emde-bg:#f8fafc;--emde-surface:#f1f5f9;--emde-fg:#080a0f;--emde-muted:#525c6e;--emde-border:#dae2ec;--emde-accent:#2563eb;`;
+      ? `--emde-bg:#fffcf0;--emde-surface:#f2f0e5;--emde-fg:#100f0f;--emde-muted:#6f6e69;--emde-border:#e6e4d9;--emde-accent:#24837b;`
+      : `--emde-bg:#ffffff;--emde-surface:#f5f5f7;--emde-fg:#1d1d1f;--emde-muted:#6e6e73;--emde-border:#d2d2d7;--emde-accent:#0066cc;`;
 
   const colorScheme = effectivePalette === "dark" ? "dark" : "light";
   const baseBg = darkAdapt === "invert" ? "#ffffff" : "var(--emde-bg)";

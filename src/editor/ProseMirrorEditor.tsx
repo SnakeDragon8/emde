@@ -121,7 +121,13 @@ interface ProseMirrorEditorProps {
     code: string,
     pngBase64: string | null
   ) => Promise<void>;
-  onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
+  onOpenLightbox?: (
+    src: string,
+    alt: string,
+    rawSrc?: string,
+    adaptKey?: string,
+    asciiDiagram?: { code: string; title?: string }
+  ) => void;
   onOpenLink?: (href: string) => void;
   onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
   onFindReferences: FindReferences;
@@ -406,6 +412,8 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                 "Mod-u": toggleMark(emdeSchema.marks.underline),
                 "Mod-`": toggleMark(emdeSchema.marks.code),
                 "Alt-Shift-5": toggleMark(emdeSchema.marks.strike),
+                "Mod-.": toggleMark(emdeSchema.marks.sup),
+                "Mod-,": toggleMark(emdeSchema.marks.sub),
                 "Mod-1": setHeadingLevel(1),
                 "Mod-2": setHeadingLevel(2),
                 "Mod-3": setHeadingLevel(3),
@@ -537,6 +545,11 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
         onExtractDiagram: (pos, lang, code, png) =>
           callbacksRef.current.onExtractDiagram(pos, lang, code, png),
         onOpenContextMenu: (x, y, items) => callbacksRef.current.onOpenContextMenu(x, y, items),
+        onOpenAsciiDiagram: (code, title) =>
+          callbacksRef.current.onOpenLightbox?.("", title || "字符图预览", undefined, undefined, {
+            code,
+            title,
+          }),
         onOpenSymbolContext: (loc, macro) => callbacksRef.current.onOpenSymbolContext?.(loc, macro),
         onOpenStructLayout: (sel) => callbacksRef.current.onOpenStructLayout?.(sel),
         onAnchorSynced: (label) => callbacksRef.current.onAnchorSynced?.(label),

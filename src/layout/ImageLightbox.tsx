@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Moon, RotateCcw, Sun, X, ZoomIn, ZoomOut } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Check, Copy, Moon, RotateCcw, Sun, X, ZoomIn, ZoomOut } from "lucide-react";
 import type { ThemeMode } from "@/types/emde";
+import { writeClipboardSafe } from "@/utils/copyFeedback";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
 import {
   getMediaDarkOverride,
@@ -16,6 +17,10 @@ export interface LightboxImage {
   alt?: string;
   rawSrc?: string;
   adaptKey?: string;
+  asciiDiagram?: {
+    code: string;
+    title?: string;
+  };
 }
 
 interface ImageLightboxProps {
@@ -37,12 +42,15 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   const [dragging, setDragging] = useState(false);
   const [vectorFitWidth, setVectorFitWidth] = useState<number | null>(null);
   const [localOverride, setLocalOverride] = useState<MediaDarkOverride | undefined>(undefined);
+  const [copiedAscii, setCopiedAscii] = useState(false);
   const [, setSyncTick] = useState(0);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const contentRef = useRef<HTMLElement | null>(null);
+  const initialScaleRef = useRef(1);
   const scaleRef = useRef(1);
   const offsetRef = useRef({ x: 0, y: 0 });
+  const copyTimerRef = useRef<number>(0);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -58,7 +66,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   offsetRef.current = offset;
 
   const resetView = useCallback(() => {
-    setScale(1);
+    setScale(initialScaleRef.current);
     setOffset({ x: 0, y: 0 });
   }, []);
 
@@ -78,7 +86,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
         x: px - (px - prev.x) * ratio,
         y: py - (py - prev.y) * ratio,
       });
-    } else if (nextScale <= 1) {
+    } else if (nextScale <= initialScaleRef.current) {
       setOffset({ x: 0, y: 0 });
     }
     setScale(nextScale);
@@ -86,11 +94,13 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
 
   useEffect(() => {
     if (!image) return;
+    initialScaleRef.current = 1;
     setScale(1);
     setOffset({ x: 0, y: 0 });
     setDragging(false);
     setVectorFitWidth(null);
     setLocalOverride(undefined);
+    setCopiedAscii(false);
     dragRef.current = null;
 
     const release = registerBlockingOverlay("image-lightbox", { onEscape: onClose });
@@ -126,16 +136,37 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
       unsub?.();
       release();
       window.removeEventListener("keydown", onKey);
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = 0;
+      }
     };
   }, [image, onClose, resetView, zoomAtPoint]);
 
+  useLayoutEffect(() => {
+    if (!image?.asciiDiagram) return;
+    const el = contentRef.current;
+    if (!el) return;
+    const natW = el.scrollWidth;
+    const natH = el.scrollHeight;
+    if (natW > 0 && natH > 0) {
+      const maxW = window.innerWidth * 0.88;
+      const maxH = window.innerHeight * 0.8;
+      const fit = clampScale(Math.min(1.15, maxW / natW, maxH / natH));
+      initialScaleRef.current = fit;
+      setScale(fit);
+      setOffset({ x: 0, y: 0 });
+    }
+  }, [image]);
+
   if (!image) return null;
 
+  const isAscii = Boolean(image.asciiDiagram);
   const rawOrSrc = image.rawSrc || image.src;
-  const isSvg = isSvgAssetUrl(rawOrSrc, image.src);
+  const isSvg = !isAscii && isSvgAssetUrl(rawOrSrc, image.src);
   const currentOverride = image.adaptKey ? getMediaDarkOverride(image.adaptKey) : localOverride;
   const effectiveMode = resolveImageDarkMode(rawOrSrc, image.src, currentOverride);
-  const isInverted = theme === "dark" && effectiveMode === "invert";
+  const isInverted = !isAscii && theme === "dark" && effectiveMode === "invert";
 
   const toggleDarkAdapt = () => {
     const next: MediaDarkOverride = effectiveMode === "invert" ? "original" : "invert";
@@ -146,9 +177,20 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
     }
   };
 
+  const handleCopyAscii = () => {
+    if (!image.asciiDiagram) return;
+    writeClipboardSafe(image.asciiDiagram.code);
+    setCopiedAscii(true);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = 0;
+      setCopiedAscii(false);
+    }, 1000);
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    const imgRect = imgRef.current?.getBoundingClientRect();
+    const imgRect = contentRef.current?.getBoundingClientRect();
     const onImage = Boolean(
       imgRect &&
         e.clientX >= imgRect.left &&
@@ -156,8 +198,8 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
         e.clientY >= imgRect.top &&
         e.clientY <= imgRect.bottom
     );
-    // Allow dragging anywhere when zoomed in, or directly on the image at any scale
-    if (!onImage && scaleRef.current <= 1.01) return;
+    // Allow dragging anywhere when zoomed in, or directly on the content at any scale
+    if (!onImage && scaleRef.current <= initialScaleRef.current + 0.01) return;
 
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -204,7 +246,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
 
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (suppressBackdropClickRef.current) return;
-    const imgRect = imgRef.current?.getBoundingClientRect();
+    const imgRect = contentRef.current?.getBoundingClientRect();
     const onImage = Boolean(
       imgRect &&
         e.clientX >= imgRect.left &&
@@ -218,12 +260,14 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    if (scaleRef.current > 1.05) {
+    if (scaleRef.current > initialScaleRef.current * 1.05) {
       resetView();
     } else {
-      zoomAtPoint(2.2, e.clientX, e.clientY);
+      zoomAtPoint(Math.max(1.35, initialScaleRef.current * 2.2), e.clientX, e.clientY);
     }
   };
+
+  const caption = image.asciiDiagram?.title || image.alt;
 
   return (
     <div
@@ -249,7 +293,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
           type="button"
           className="emde-lightbox-btn"
           onClick={resetView}
-          title="重置 100% (0)"
+          title="复原适配视图 (0)"
           aria-label="重置缩放"
         >
           {Math.round(scale * 100)}%
@@ -272,7 +316,19 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
         >
           <RotateCcw size={13} />
         </button>
-        {theme === "dark" && (
+        {isAscii && (
+          <button
+            type="button"
+            className="emde-lightbox-btn"
+            data-testid="lightbox-copy-ascii-btn"
+            onClick={handleCopyAscii}
+            title="复制字符图源码"
+            aria-label="复制字符图"
+          >
+            {copiedAscii ? <Check size={14} /> : <Copy size={14} />}
+          </button>
+        )}
+        {!isAscii && theme === "dark" && (
           <button
             type="button"
             className="emde-lightbox-btn"
@@ -297,7 +353,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
 
       <div
         ref={stageRef}
-        className={`emde-lightbox-stage${dragging ? " is-dragging" : ""}${scale > 1.01 ? " is-zoomed" : ""}`}
+        className={`emde-lightbox-stage${dragging ? " is-dragging" : ""}${scale > initialScaleRef.current + 0.01 ? " is-zoomed" : ""}`}
         data-testid="lightbox-stage"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -306,36 +362,56 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
         onClick={handleStageClick}
         onDoubleClick={handleStageDoubleClick}
       >
-        <img
-          ref={imgRef}
-          src={image.src}
-          alt={image.alt || ""}
-          draggable={false}
-          data-dark-adapt={isInverted ? "invert" : "original"}
-          data-scale={String(scale)}
-          data-offset-x={String(Math.round(offset.x))}
-          data-offset-y={String(Math.round(offset.y))}
-          onLoad={(e) => {
-            if (!isSvg) return;
-            const el = e.currentTarget;
-            const natW = el.naturalWidth;
-            const natH = el.naturalHeight;
-            if (natW > 0 && natH > 0) {
-              const maxW = Math.min(window.innerWidth * 0.86, 1320);
-              const maxH = window.innerHeight * 0.82;
-              const fitW = Math.min(maxW, maxH * (natW / natH));
-              const cappedW = Math.max(natW, Math.min(fitW, natW * 3));
-              setVectorFitWidth(Math.round(cappedW));
-            }
-          }}
-          style={{
-            width: vectorFitWidth ? `${vectorFitWidth}px` : undefined,
-            transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
-          }}
-        />
+        {image.asciiDiagram ? (
+          <pre
+            ref={(el) => {
+              contentRef.current = el;
+            }}
+            className="emde-lightbox-ascii"
+            data-testid="lightbox-ascii-diagram"
+            data-scale={String(scale)}
+            data-offset-x={String(Math.round(offset.x))}
+            data-offset-y={String(Math.round(offset.y))}
+            style={{
+              transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+            }}
+          >
+            {image.asciiDiagram.code}
+          </pre>
+        ) : (
+          <img
+            ref={(el) => {
+              contentRef.current = el;
+            }}
+            src={image.src}
+            alt={image.alt || ""}
+            draggable={false}
+            data-dark-adapt={isInverted ? "invert" : "original"}
+            data-scale={String(scale)}
+            data-offset-x={String(Math.round(offset.x))}
+            data-offset-y={String(Math.round(offset.y))}
+            onLoad={(e) => {
+              if (!isSvg) return;
+              const el = e.currentTarget;
+              const natW = el.naturalWidth;
+              const natH = el.naturalHeight;
+              if (natW > 0 && natH > 0) {
+                const maxW = Math.min(window.innerWidth * 0.86, 1320);
+                const maxH = window.innerHeight * 0.82;
+                const fitW = Math.min(maxW, maxH * (natW / natH));
+                const cappedW = Math.max(natW, Math.min(fitW, natW * 3));
+                setVectorFitWidth(Math.round(cappedW));
+              }
+            }}
+            style={{
+              width: vectorFitWidth ? `${vectorFitWidth}px` : undefined,
+              transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+            }}
+          />
+        )}
       </div>
 
-      {image.alt && <div className="emde-lightbox-caption">{image.alt}</div>}
+      {caption && <div className="emde-lightbox-caption">{caption}</div>}
     </div>
   );
 };

@@ -1,7 +1,7 @@
 import { StateEffect, StateField, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView as CMView } from "@codemirror/view";
 import { bridge } from "@/services/bridge";
-import type { ContextMenuAction, F8HighlightEntry, MacroEvalResult, SymbolLocation, SymbolLookupResult, ViewMode } from "@/types/emde";
+import type { ContextMenuEntry, F8HighlightEntry, MacroEvalResult, SymbolLocation, SymbolLookupResult, ViewMode } from "@/types/emde";
 import { claimInteractionFocus } from "@/editor/interactionBus";
 import { extractTermAtSelection } from "./f8Highlight";
 import {
@@ -240,7 +240,7 @@ export interface CodeInteractionContext {
   getF8Highlights: () => F8HighlightEntry[];
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
 }
 

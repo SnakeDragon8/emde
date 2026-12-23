@@ -609,10 +609,12 @@ function positionCard(el: HTMLDivElement, rect: CtrlPeekAnchorRect): void {
 
 function deduplicateEyebrowMeta(rawMeta: string, hasRadices: boolean): string {
   if (!rawMeta || !hasRadices) return rawMeta;
-  // When full HEX/DEC/BIN radices are rendered below, keep ONLY non-redundant bitmask range badges
-  // (`bit[15]`, `bits[13:0]`), stripping duplicate numeric echoes (`· 0x8000`, `= 2`, `24000 · 0x5DC0`).
+  // When full radices are rendered below, keep non-redundant bitmask range badges (`bit[15]`,
+  // `bits[13:0]`) and IEEE 754 exponent tags (`S=0 · 2³`, `NaN`, `+Inf`), stripping duplicate numeric echoes.
   const bitMatch = rawMeta.match(/^bits?\[\d+(?::\d+)?\]/);
-  return bitMatch ? bitMatch[0] : "";
+  if (bitMatch) return bitMatch[0];
+  if (/^(?:S=[01]\s*·|NaN|[+-]Inf)/.test(rawMeta)) return rawMeta;
+  return "";
 }
 
 function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
@@ -624,14 +626,22 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
     document.body.appendChild(cardEl);
   }
 
-  cardEl.innerHTML = "";
+  cardEl.replaceChildren();
   const dotKind = normalizeDotKind(info.kind);
   const radices = resolvePeekRadices(info);
   const scopeText = info.scopeLabel?.trim() || "";
   const metaText = deduplicateEyebrowMeta(info.metaRight?.trim() || "", Boolean(radices));
+  const docText = info.docComment?.trim() || "";
+  const hasSubType = Boolean(info.subType && info.subType.trim());
+  const structFields = info.structFields && info.structFields.length > 0 ? info.structFields : null;
+  const formattedSig = formatPeekSignature(info.signature, dotKind);
+  const hasHeroSig = formattedSig.length > 0;
+  const isMultilineSig = formattedSig.includes("\n");
 
-  // Top Eyebrow: 6px micro-dot + quiet C-native scope on left, non-obvious embedded meta on right
-  if (scopeText || metaText) {
+  // Top Eyebrow: NEVER render an orphan dot with empty scope text on the left.
+  // When `scopeText` is absent and a hero signature exists, place the micro-dot (and any meta badge) on the hero row.
+  const hasEyebrow = Boolean(scopeText) || (Boolean(metaText) && !hasHeroSig);
+  if (hasEyebrow) {
     const eyebrow = document.createElement("div");
     eyebrow.className = "emde-ctrl-peek-eyebrow";
 
@@ -645,10 +655,16 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
       scopeSpan.className = "emde-ctrl-peek-scope-text";
       scopeSpan.textContent = scopeText;
       leftWrap.appendChild(scopeSpan);
+    } else if (metaText) {
+      const metaSpan = document.createElement("span");
+      const tone = info.metaTone || "muted";
+      metaSpan.className = `emde-ctrl-peek-meta tone-${tone}`;
+      metaSpan.textContent = metaText;
+      leftWrap.appendChild(metaSpan);
     }
     eyebrow.appendChild(leftWrap);
 
-    if (metaText) {
+    if (scopeText && metaText) {
       const metaSpan = document.createElement("span");
       const tone = info.metaTone || "muted";
       metaSpan.className = `emde-ctrl-peek-meta tone-${tone}`;
@@ -657,24 +673,16 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
     }
 
     cardEl.appendChild(eyebrow);
-  } else {
-    // Minimal inline micro-dot beside hero line if neither scope nor right-meta exists
-    cardEl.classList.add("is-single-line");
-  }
-
-  if (scopeText || metaText) {
     cardEl.classList.remove("is-single-line");
+  } else {
+    cardEl.classList.toggle("is-single-line", !docText && !hasSubType && !radices && !structFields);
   }
 
-  const docText = info.docComment?.trim() || "";
-  const hasSubType = Boolean(info.subType && info.subType.trim());
-  const formattedSig = formatPeekSignature(info.signature, dotKind);
-  const hasHeroSig = formattedSig.length > 0;
-  const isMultilineSig = formattedSig.includes("\n");
   const placeDocInline =
     hasHeroSig &&
     Boolean(docText) &&
     !hasSubType &&
+    !structFields &&
     !isMultilineSig &&
     formattedSig.length + docText.length <= 54;
 
@@ -690,7 +698,7 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
   if (hasHeroSig) {
     const heroRow = document.createElement("div");
     heroRow.className = "emde-ctrl-peek-hero";
-    if (!scopeText && !metaText) {
+    if (!hasEyebrow) {
       const dot = document.createElement("span");
       dot.className = `emde-ctrl-peek-dot kind-${dotKind}`;
       heroRow.appendChild(dot);
@@ -735,6 +743,13 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
       sigEl.appendChild(inlineDoc);
     }
     heroRow.appendChild(sigEl);
+    if (!hasEyebrow && metaText) {
+      const metaSpan = document.createElement("span");
+      const tone = info.metaTone || "muted";
+      metaSpan.className = `emde-ctrl-peek-meta emde-ctrl-peek-hero-meta tone-${tone}`;
+      metaSpan.textContent = metaText;
+      heroRow.appendChild(metaSpan);
+    }
     cardEl.appendChild(heroRow);
   }
 
@@ -753,6 +768,50 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
     cardEl.appendChild(subRow);
   }
 
+  // Compact struct/union field layout preview (byte offsets + syntax-highlighted types + padding)
+  if (structFields) {
+    const fieldsHost = document.createElement("div");
+    fieldsHost.className = "emde-ctrl-peek-fields";
+    fieldsHost.setAttribute("data-testid", "ctrl-peek-fields");
+
+    for (const row of structFields) {
+      const rowEl = document.createElement("div");
+      rowEl.className = row.isPadding
+        ? "emde-ctrl-peek-field-row is-pad"
+        : "emde-ctrl-peek-field-row";
+
+      const offEl = document.createElement("span");
+      offEl.className = "emde-ctrl-peek-field-off";
+      offEl.textContent = row.offset;
+
+      const typeEl = document.createElement("code");
+      typeEl.className = "emde-ctrl-peek-field-type";
+      if (row.isPadding) {
+        typeEl.textContent = row.typeName;
+      } else {
+        renderPeekCodeInto(typeEl, row.typeName, true);
+      }
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "emde-ctrl-peek-field-name";
+      nameEl.textContent = row.name;
+
+      rowEl.appendChild(offEl);
+      rowEl.appendChild(typeEl);
+      rowEl.appendChild(nameEl);
+      fieldsHost.appendChild(rowEl);
+    }
+
+    if (info.structFieldsOmitted && info.structFieldsOmitted > 0) {
+      const moreEl = document.createElement("div");
+      moreEl.className = "emde-ctrl-peek-fields-more";
+      moreEl.textContent = `… +${info.structFieldsOmitted} 字段（Ctrl+点击查看完整布局）`;
+      fieldsHost.appendChild(moreEl);
+    }
+
+    cardEl.appendChild(fieldsHost);
+  }
+
   // Unified compact HEX / DEC / BIN radix readout for pure numeric literals, numeric macros & enum constants
   if (radices) {
     const radHost = document.createElement("div");
@@ -762,17 +821,33 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
         : "emde-ctrl-peek-radices";
     radHost.setAttribute("data-testid", "ctrl-peek-radices");
 
-    const rows: Array<[string, RadixKind, string]> = [
-      ["HEX", "hex", radices.hex],
-      ["DEC", "dec", radices.decUnsigned],
-      ...(radices.decSigned32
-        ? ([["i32", "i32", radices.decSigned32]] as [string, RadixKind, string][])
-        : []),
-      ["BIN", "bin", radices.binGrouped],
-      ...(radices.ascii
-        ? ([["ASCII", "ascii", radices.ascii]] as [string, RadixKind, string][])
-        : []),
-    ];
+    const rows: Array<[string, RadixKind, string]> =
+      radices.isFloat && radices.ieee754
+        ? [
+            ["DEC", "dec", radices.decFormatted ?? String(radices.floatValue ?? 0)],
+            ...(radices.scientific
+              ? ([["SCI", "sci", radices.scientific]] as [string, RadixKind, string][])
+              : []),
+            ["f32", "f32", radices.ieee754.f32Hex],
+            ["f64", "f64", radices.ieee754.f64Hex],
+            ...(radices.exactIntHex
+              ? ([["HEX", "hex", radices.exactIntHex]] as [string, RadixKind, string][])
+              : []),
+          ]
+        : [
+            ["HEX", "hex", radices.hex],
+            ["DEC", "dec", radices.decUnsigned],
+            ...(radices.scientific
+              ? ([["SCI", "sci", radices.scientific]] as [string, RadixKind, string][])
+              : []),
+            ...(radices.decSigned32
+              ? ([["i32", "i32", radices.decSigned32]] as [string, RadixKind, string][])
+              : []),
+            ["BIN", "bin", radices.binGrouped],
+            ...(radices.ascii
+              ? ([["ASCII", "ascii", radices.ascii]] as [string, RadixKind, string][])
+              : []),
+          ];
 
     for (const [label, kind, val] of rows) {
       const row = document.createElement("div");

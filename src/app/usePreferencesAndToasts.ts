@@ -72,7 +72,7 @@ export function usePreferencesAndToasts() {
     readPref("emde:fontPreset", "sans", ["sans", "serif", "mono"])
   );
   const [readingWidth, setReadingWidth] = useState<ReadingWidth>(() =>
-    readPref("emde:readingWidth", "standard", ["standard", "wide"])
+    readPref("emde:readingWidth", "standard", ["standard", "wide", "full"])
   );
   const [fontSize, setFontSize] = useState<number>(() =>
     readNumPref("emde:fontSize", FONT_SIZE_DEFAULT, FONT_SIZE_MIN, FONT_SIZE_MAX)
@@ -293,7 +293,7 @@ export function usePreferencesAndToasts() {
   const handleResetFontSize = useCallback(() => setFontSize(FONT_SIZE_DEFAULT), []);
 
   const handleToggleReadingWidth = useCallback(() => {
-    setReadingWidth((w) => (w === "standard" ? "wide" : "standard"));
+    setReadingWidth((w) => (w === "standard" ? "wide" : w === "wide" ? "full" : "standard"));
   }, []);
 
   const handleLoadCustomCss = useCallback(
@@ -334,6 +334,7 @@ export function usePreferencesAndToasts() {
     fontPreset,
     setFontPreset,
     readingWidth,
+    setReadingWidth,
     fontSize,
     setFontSize,
     autoSaveEnabled,

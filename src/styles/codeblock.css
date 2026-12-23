@@ -182,6 +182,7 @@
   font-family: var(--emde-font-mono);
   font-size: var(--emde-code-font-size);
   line-height: var(--emde-code-line-height);
+  letter-spacing: 0;
   tab-size: 4;
   font-variant-ligatures: contextual;
   font-variant-numeric: tabular-nums;
@@ -206,6 +207,47 @@
 .emde-codeblock-wrapper.is-wrapped .cm-line {
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+/* Dedicated Character Diagram Mode (auto-activated on plain-text ASCII / Unicode box-drawing diagrams):
+   - Rebinds --emde-font-mono / --emde-code-line-height / --emde-code-font-size on .emde-cm-host so
+     CodeMirror 6's EditorView.theme (.cm-editor / .cm-scroller / .cm-content / .cm-line) inherits the
+     strict 2:1 CJK:ASCII stack and tight 1.18 line-height with zero selector wars or !important
+   - Disables ligatures and proportional CJK punctuation compression so box walls align to <0.15px
+   - Hides line-number gutter for +40px breathing room and clean technical schematic presentation */
+.emde-codeblock-wrapper.is-ascii-diagram .emde-cm-host {
+  --emde-font-mono: var(--emde-font-diagram);
+  --emde-code-line-height: 1.18;
+  --emde-code-font-size: var(--emde-diagram-font-size);
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram.is-diagram-fit .emde-cm-host {
+  --emde-code-font-size: var(--emde-diagram-fit-size);
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram .cm-editor,
+.emde-codeblock-wrapper.is-ascii-diagram .cm-scroller,
+.emde-codeblock-wrapper.is-ascii-diagram .cm-content,
+.emde-codeblock-wrapper.is-ascii-diagram .cm-line {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "chws" 0, "halt" 0, "palt" 0, "kern" 0;
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram .cm-gutters {
+  display: none;
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram .cm-scroller {
+  padding: 14px 12px;
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram .emde-tb-actions {
+  opacity: 0.72;
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram:hover .emde-tb-actions,
+.emde-codeblock-wrapper.is-ascii-diagram:focus-within .emde-tb-actions {
+  opacity: 1;
 }
 
 .emde-cm-host .cm-gutters {

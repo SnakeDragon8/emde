@@ -1,7 +1,7 @@
 {
   "name": "emde",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Embedded Markdown Editor — local Markdown editor with C/C++ semantics, live source anchors, bit/struct inspectors, and offline interactive diagrams.",
   "license": "MIT",
   "keywords": [
@@ -41,6 +41,7 @@
     "@codemirror/view": "^6.36.4",
     "@fontsource/ibm-plex-sans": "^5.3.1",
     "@fontsource/jetbrains-mono": "^5.3.1",
+    "@fontsource/maple-mono": "^5.3.1",
     "@lezer/highlight": "^1.2.5",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",

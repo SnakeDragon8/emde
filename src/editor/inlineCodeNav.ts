@@ -33,7 +33,17 @@ export type ResolvedInlineNav =
   | { kind: "symbol"; symbol: string; peek: SymbolPeekInfo | null }
   | { kind: "number"; parsed: ParsedNumber; peek: SymbolPeekInfo };
 
-const PREFIXED_PROSE_NUM_RE = /(?<![A-Za-z0-9_])([+-]?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+))[uUlL]*(?![A-Za-z0-9_])/g;
+// Plain prose numeric tokens:
+// - Hex (`0x...`) & Binary (`0b...`)
+// - Scientific notation (`1e6`, `1.5e-3`, `2.5E+9`, `10^6`, `2.5×10^-3`, `10⁶`, `2.5×10⁻⁶`)
+// - Comma-grouped thousands numbers (`10,000`, `1,000,000`, `10,000.50`)
+// - Decimals (`10.00`, `3.14159`, `0.001`, `-12.5`) — strictly excluding version strings (`v0.3.2`, `1.2.3`) & IPs
+const PROSE_NUMERIC_RE =
+  /(?<![A-Za-z0-9_.])([+-]?(?:0[xX][0-9a-fA-F_']+[uUlL]*|0[bB][01_']+[uUlL]*|(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*[×xX*·]\s*)?10(?:\^[+-−]?\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)|(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[eE][+-]?\d+[fFlL]?|\d{1,3}(?:,\d{3})+(?:\.\d+)?[fFlL]?(?!\d)|\d+\.\d+[fFlL]?))(?![A-Za-z0-9_]|\.\d)/g;
+
+const SUP_EXPONENT_RE = /^\s*([+-−]?\d{1,3})\s*$/;
+const SUP_SCI_PREFIX_RE =
+  /(?<![A-Za-z0-9_.])([+-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*[×xX*·]\s*)?10)$/;
 
 export function findProseNumericAtCoords(
   v: EditorView,
@@ -45,17 +55,58 @@ export function findProseNumericAtCoords(
     const $pos = v.state.doc.resolve(hit.pos);
     const parent = $pos.parent;
     if (!parent.isTextblock) return null;
-    const text = parent.textContent;
     const blockStart = $pos.start();
+
+    // Pass 1: ProseMirror rich `<sup>` scientific notation (e.g. `10<sup>6</sup>`, `2.5×10<sup>-3</sup>`)
+    let childOffset = 0;
+    let prevTextChild: { text: string; offset: number; hasCodeOrSup: boolean } | null = null;
+    for (let i = 0; i < parent.childCount; i++) {
+      const child = parent.child(i);
+      const hasSup = child.marks.some((m) => m.type.name === "sup");
+      const hasCode = child.marks.some((m) => m.type.name === "code");
+      if (child.isText && child.text && hasSup && !hasCode && prevTextChild && !prevTextChild.hasCodeOrSup) {
+        const expMatch = child.text.match(SUP_EXPONENT_RE);
+        if (expMatch) {
+          const prefixMatch = prevTextChild.text.match(SUP_SCI_PREFIX_RE);
+          if (prefixMatch && prefixMatch.index !== undefined) {
+            const from = blockStart + prevTextChild.offset + prefixMatch.index;
+            const to = blockStart + childOffset + child.nodeSize;
+            if (hit.pos >= from && hit.pos <= to && isCoordsInsideRange(v, from, to, coords)) {
+              const raw = `${prefixMatch[1]}^${expMatch[1]}`;
+              const parsed = parseNumericLiteral(raw);
+              if (parsed) return { parsed, range: { from, to } };
+            }
+          }
+        }
+      }
+      prevTextChild =
+        child.isText && child.text
+          ? { text: child.text, offset: childOffset, hasCodeOrSup: hasCode || hasSup }
+          : null;
+      childOffset += child.nodeSize;
+    }
+
+    // Pass 2: Plain prose numeric literals (skipping inline code and sup/sub mark ranges)
+    const text = parent.textContent;
     const localOffset = hit.pos - blockStart;
-    PREFIXED_PROSE_NUM_RE.lastIndex = 0;
+    const isHeading = parent.type.name === "heading";
+    PROSE_NUMERIC_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = PREFIXED_PROSE_NUM_RE.exec(text)) !== null) {
+    while ((m = PROSE_NUMERIC_RE.exec(text)) !== null) {
       const s = m.index;
       const e = s + m[0].length;
       if (localOffset >= s && localOffset <= e) {
+        // Avoid triggering on heading section numbering like `4.1 频率计算公式` at col 0
+        if (isHeading && s === 0 && /^\d+\.\d+$/.test(m[0])) continue;
         const from = blockStart + s;
         const to = blockStart + e;
+        if (
+          v.state.doc.rangeHasMark(from, to, emdeSchema.marks.code) ||
+          v.state.doc.rangeHasMark(from, to, emdeSchema.marks.sup) ||
+          v.state.doc.rangeHasMark(from, to, emdeSchema.marks.sub)
+        ) {
+          continue;
+        }
         if (!isCoordsInsideRange(v, from, to, coords)) return null;
         const parsed = parseNumericLiteral(m[0]);
         if (parsed) return { parsed, range: { from, to } };
@@ -151,7 +202,7 @@ function isCoordsInsideRange(
   try {
     const leftBox = v.coordsAtPos(from);
     const rightBox = v.coordsAtPos(to);
-    if (Math.abs(leftBox.top - rightBox.top) <= 6) {
+    if (Math.abs(leftBox.top - rightBox.top) <= 14) {
       return coords.x >= leftBox.left - 1 && coords.x <= rightBox.right + 1;
     }
   } catch {

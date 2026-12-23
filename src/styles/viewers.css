@@ -92,23 +92,24 @@
 }
 
 /* ==================== KaTeX Engineering Math Typography (IBM Plex Sans ss01) ==================== */
-/* Unified IBM Plex Sans Regular + Italic across the whole equation:
+/* Unified IBM Plex Sans Regular (400 upright + 400 italic, 600 bold) with native ClearType:
+   - Matches body prose weight (400), ink color (--emde-fg), and ClearType rendering across Light,
+     Dark, and Sepia themes (no grayscale smoothing washout, no heavy 500/600 bold bloat).
    - Identical stroke weight between italic variables (f, a, x, y) and upright text/digits (BaudRate, PCLK2, 16)
-     -> zero "bold/darker f" mismatch!
-   - Authentic single-storey handwritten 'a' in BOTH italic variables AND upright text via OpenType "ss01" 1.
-   - Authentic curved italic 'f' with lower descender hook naturally balancing compact engineering subscripts. */
+     -> zero "bold/darker f" mismatch, zero faux-bold synthesis.
+   - Authentic single-storey handwritten 'a' via OpenType "ss01" 1 & curved italic 'f'. */
 .emde-pm-surface .katex {
   font-family: var(--emde-font-math);
-  font-size: 1.08em;
-  font-weight: 400;
+  font-size: 1.04em;
+  font-weight: var(--emde-weight-math, 400);
+  font-synthesis-weight: none;
   color: var(--emde-fg);
   font-feature-settings: "ss01" 1;
-  -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
 .emde-math-block .katex {
-  font-size: 1.22em;
+  font-size: 1.14em;
 }
 
 .emde-pm-surface .katex .mord.text,
@@ -117,7 +118,15 @@
 .emde-pm-surface .katex .mathnormal,
 .emde-pm-surface .katex .mathit {
   font-family: var(--emde-font-math) !important;
-  font-weight: 400;
+  font-weight: var(--emde-weight-math, 400);
+  font-feature-settings: "ss01" 1;
+}
+
+.emde-pm-surface .katex .textbf,
+.emde-pm-surface .katex .mathbf,
+.emde-pm-surface .katex .mord.text .textbf {
+  font-family: var(--emde-font-math) !important;
+  font-weight: var(--emde-weight-math-strong, 600);
   font-feature-settings: "ss01" 1;
 }
 
@@ -126,24 +135,24 @@
   font-style: italic;
 }
 
-/* Compact optical scaling + weight-500 optical compensation so small subscripts (e.g. f_PCLK2)
-   keep the exact same visual ink darkness as normal-size f and USARTDIV */
+/* Compact optical scaling so small subscripts (e.g. f_PCLK2) keep balanced visual ink darkness */
 .emde-pm-surface .katex .msupsub {
   font-size: 0.88em;
-  font-weight: 500;
+  font-weight: var(--emde-weight-math, 400);
 }
 
 .emde-pm-surface .katex .msupsub .mord.text,
 .emde-pm-surface .katex .msupsub .mord.text *,
 .emde-pm-surface .katex .msupsub .mathrm {
   font-size: 0.86em;
-  font-weight: 500;
+  font-weight: var(--emde-weight-math, 400);
   letter-spacing: 0.015em;
 }
 
 .emde-pm-surface .katex .mfrac .frac-line {
   min-height: 1px;
-  border-bottom-width: 1px;
+  border-bottom-width: 0.045em;
+  border-bottom-color: currentColor;
 }
 
 /* Override ProseMirror's .ProseMirror-hideselection (*::selection { background: transparent })

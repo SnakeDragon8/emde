@@ -47,7 +47,7 @@ export interface PaletteCommandDeps {
   onChangeViewMode: (mode: ViewMode) => void;
   onChangeTheme: (theme: ThemeMode) => void;
   onChangeFontPreset: (preset: ReadingFontPreset) => void;
-  onToggleReadingWidth: () => void;
+  onChangeReadingWidth: (width: ReadingWidth) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomReset: () => void;
@@ -277,12 +277,31 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       run: () => d.onChangeFontPreset("mono"),
     },
     {
-      id: "cmd-width",
-      label: d.readingWidth === "standard" ? "栏宽：切换宽幅 (960px)" : "栏宽：切换标准 (780px)",
+      id: "cmd-width-standard",
+      label: "栏宽：标准（随字号自适应）",
       category: "command",
       group: "视图与外观",
-      keywords: "width wide standard lankuan",
-      run: d.onToggleReadingWidth,
+      keywords: "width standard lankuan biaozhun 栏宽 标准",
+      detail: d.readingWidth === "standard" ? "当前" : undefined,
+      run: () => d.onChangeReadingWidth("standard"),
+    },
+    {
+      id: "cmd-width-wide",
+      label: "栏宽：宽幅",
+      category: "command",
+      group: "视图与外观",
+      keywords: "width wide lankuan kuanfu 栏宽 宽幅",
+      detail: d.readingWidth === "wide" ? "当前" : undefined,
+      run: () => d.onChangeReadingWidth("wide"),
+    },
+    {
+      id: "cmd-width-full",
+      label: "栏宽：铺满（全宽）",
+      category: "command",
+      group: "视图与外观",
+      keywords: "width full lankuan puman quankuan 栏宽 铺满 全宽",
+      detail: d.readingWidth === "full" ? "当前" : undefined,
+      run: () => d.onChangeReadingWidth("full"),
     },
     {
       id: "cmd-zoom-in",

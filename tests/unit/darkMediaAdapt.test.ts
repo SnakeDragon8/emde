@@ -25,7 +25,7 @@ describe("Dark-mode HTML/SVG sandbox & image adaptation (Scheme C)", () => {
     expect(built.srcdoc).toContain("-webkit-font-smoothing: auto;");
     expect(built.srcdoc).toContain("button, input, select, textarea");
     expect(built.srcdoc).toContain("color: inherit;");
-    expect(built.srcdoc).toContain("--emde-fg:#d8d8d9;");
+    expect(built.srcdoc).toContain("--emde-fg:#f5f5f7;");
   });
 
   it("injects CJK sans fallback before generic monospace to block Windows SimSun fallback", () => {

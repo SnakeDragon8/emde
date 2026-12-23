@@ -31,7 +31,7 @@ import { createInactiveRegionsExtension } from "@/codeblock/inactiveRegions";
 import { syncCodeSemantics } from "@/codeblock/codeSemantics";
 import { buildPrintSourcePre } from "@/codeblock/driftDrawer";
 import { fileLanguage } from "@/services/fileLanguage";
-import type { ContextMenuAction, F8HighlightEntry, ViewMode } from "@/types/emde";
+import type { ContextMenuEntry, F8HighlightEntry, ViewMode } from "@/types/emde";
 import { dismissAllPassivePopovers } from "@/utils/overlayBus";
 import {
   pulseSelectionCopy,
@@ -75,7 +75,7 @@ interface SourceEditorProps {
   docKey: string;
   value: string;
   onChange: (next: string) => void;
-  onOpenContextMenu?: (x: number, y: number, items: ContextMenuAction[]) => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuEntry[]) => void;
   editorRef?: React.MutableRefObject<SourceEditorHandle | null>;
 }
 

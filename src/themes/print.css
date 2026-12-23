@@ -17,33 +17,38 @@
     color-scheme: light;
     --emde-bg: #ffffff;
     --emde-bg-code: #ffffff;
-    --emde-inline-code-bg: #f1f4f9;
+    --emde-inline-code-bg: #f2f2f5;
     --emde-code-font-weight: 500;
     --emde-code-kw-weight: 500;
     --emde-bg-elevated: #ffffff;
-    --emde-bg-subtle: #f5f7fb;
-    --emde-fg: #1f2430;
-    --emde-fg-strong: #0d1320;
-    --emde-fg-secondary: #3b4559;
-    --emde-fg-muted: #5a667a;
-    --emde-inline-code-border: #dce3ee;
-    --emde-inline-code-fg: #1b2e4b;
-    --emde-table-head-bg: #f1f5f9;
-    --emde-table-stripe-bg: #f8fafc;
-    --emde-quote-bg: #f8fafc;
+    --emde-bg-subtle: #f5f5f7;
+    --emde-fg: #1d1d1f;
+    --emde-fg-heading: #1d1d1f;
+    --emde-fg-strong: #1d1d1f;
+    --emde-fg-secondary: #424245;
+    --emde-fg-muted: #6e6e73;
+    --emde-inline-code-border: transparent;
+    --emde-inline-code-fg: #1d1d1f;
+    --emde-inline-code-strong-fg: #1d1d1f;
+    --emde-table-head-bg: #f5f5f7;
+    --emde-table-stripe-bg: transparent;
+    --emde-table-row-border: #e5e5ea;
+    --emde-table-col-border: #e5e5ea;
+    --emde-quote-bg: transparent;
+    --emde-quote-bar: #0066cc;
     --emde-mark-bg: #fef08a;
-    --emde-mark-fg: #0d1320;
-    --emde-kbd-bg: #f4f6fa;
-    --emde-kbd-border: #cbd5e1;
-    --emde-kbd-shadow: rgba(15, 23, 42, 0.12);
-    --emde-callout-note: #1d4ed8;
+    --emde-mark-fg: #1d1d1f;
+    --emde-kbd-bg: #f5f5f7;
+    --emde-kbd-border: #d2d2d7;
+    --emde-kbd-shadow: rgba(0, 0, 0, 0.1);
+    --emde-callout-note: #0066cc;
     --emde-callout-tip: #047857;
     --emde-callout-important: #6d28d9;
     --emde-callout-warning: #b45309;
     --emde-callout-caution: #b91c1c;
-    --emde-border: #d8e0ec;
-    --emde-border-strong: #c2cddc;
-    --emde-accent: #1d4ed8;
+    --emde-border: #d2d2d7;
+    --emde-border-strong: #b8b8bf;
+    --emde-accent: #0066cc;
     --emde-blue: #1746ad;
     --emde-green: #056343;
     --emde-violet: #6027a6;
@@ -154,6 +159,25 @@
     margin: 0;
     padding: 10px 12px;
     tab-size: 4;
+  }
+
+  .emde-codeblock-wrapper.is-ascii-diagram .emde-print-source {
+    white-space: pre;
+    overflow-wrap: normal;
+    font-family: var(--emde-font-diagram);
+    line-height: 1.18;
+    letter-spacing: 0;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0, "calt" 0, "chws" 0, "halt" 0, "palt" 0, "kern" 0;
+  }
+
+  .emde-codeblock-wrapper.is-ascii-diagram .emde-print-source .emde-print-lno {
+    display: none;
+  }
+
+  .emde-codeblock-wrapper.is-ascii-diagram .emde-print-source .emde-print-code {
+    white-space: pre;
+    overflow-wrap: normal;
   }
 
   .emde-print-source.is-code-lines {

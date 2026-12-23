@@ -191,3 +191,64 @@
 .emde-ctrl-peek-radix-row .emde-nh-val.kind-bin {
   line-height: 1.45;
 }
+
+.emde-ctrl-peek-hero-meta {
+  margin-left: auto;
+  padding-left: 12px;
+}
+
+.emde-ctrl-peek-fields {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 2px;
+  align-items: baseline;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--emde-border);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  line-height: 1.48;
+}
+
+.emde-ctrl-peek-field-row {
+  display: contents;
+}
+
+.emde-ctrl-peek-field-off {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--emde-fg-muted);
+  white-space: nowrap;
+}
+
+.emde-ctrl-peek-field-type {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--emde-fg-secondary);
+  white-space: nowrap;
+}
+
+.emde-ctrl-peek-field-name {
+  color: var(--emde-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.emde-ctrl-peek-field-row.is-pad .emde-ctrl-peek-field-off,
+.emde-ctrl-peek-field-row.is-pad .emde-ctrl-peek-field-type,
+.emde-ctrl-peek-field-row.is-pad .emde-ctrl-peek-field-name {
+  color: var(--emde-amber);
+  opacity: 0.8;
+  font-weight: 400;
+}
+
+.emde-ctrl-peek-fields-more {
+  grid-column: 1 / -1;
+  margin-top: 3px;
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}

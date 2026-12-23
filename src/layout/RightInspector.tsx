@@ -42,7 +42,13 @@ interface RightInspectorProps {
   theme: ThemeMode;
   viewMode: ViewMode;
   f8Highlights: F8HighlightEntry[];
-  onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
+  onOpenLightbox?: (
+    src: string,
+    alt: string,
+    rawSrc?: string,
+    adaptKey?: string,
+    asciiDiagram?: { code: string; title?: string }
+  ) => void;
   onOpenLink?: (href: string) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;

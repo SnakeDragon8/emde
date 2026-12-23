@@ -203,6 +203,59 @@ uint16_t ccr_abc[3];
     assert_eq!(peek_st.scope_label.as_deref(), Some("foc_types.h"));
     assert!(peek_st.meta_right.as_deref().unwrap().contains("pad"));
     assert_eq!(peek_st.doc_comment.as_deref(), Some("电机静态标定参数"));
+    let preview_fields = peek_st.struct_fields.as_ref().expect("struct hover should include field preview");
+    assert!(preview_fields.iter().any(|r| !r.is_padding && r.offset == "+0x00"));
+    assert!(preview_fields.iter().any(|r| r.is_padding && r.type_name == "pad"));
+    assert_eq!(peek_st.struct_fields_omitted, None);
+
+    // CurrentDocument-origin struct supplies truthful "当前文档" scope_label (zero orphan dot)
+    let mut doc_struct_loc = struct_loc.clone();
+    doc_struct_loc.origin = SymbolOrigin::CurrentDocument;
+    let peek_doc_st = build_symbol_peek_info(
+        "FocMotorConfig_t",
+        Some(&doc_struct_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        Path::new("."),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(peek_doc_st.scope_label.as_deref(), Some("当前文档"));
+    assert!(peek_doc_st.struct_fields.is_some());
+
+    // Large struct (> 8 fields) caps preview rows and reports omitted real field count
+    let big_src = "typedef struct {\n  uint32_t r0;\n  uint32_t r1;\n  uint32_t r2;\n  uint32_t r3;\n  uint32_t r4;\n  uint32_t r5;\n  uint32_t r6;\n  uint32_t r7;\n  uint32_t r8;\n  uint32_t r9;\n  uint32_t r10;\n  uint32_t r11;\n} BigRegs_t;\n";
+    let big_loc = SymbolLocation {
+        name: "BigRegs_t".to_string(),
+        kind: "struct".to_string(),
+        origin: SymbolOrigin::CurrentSnippet,
+        file_path: String::new(),
+        rel_path: String::new(),
+        start_line: 1,
+        end_line: 14,
+        signature: "typedef struct {".to_string(),
+        context_lines: build_context_lines(big_src, 1, 14, 50),
+        source_engine: "tree-sitter".to_string(),
+        language: None,
+    };
+    let peek_big = build_symbol_peek_info(
+        "BigRegs_t",
+        Some(&big_loc),
+        None,
+        None,
+        &abi,
+        &defines,
+        Path::new("."),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(peek_big.scope_label.as_deref(), Some("当前代码块"));
+    assert_eq!(peek_big.struct_fields.as_ref().map(|v| v.len()), Some(8));
+    assert_eq!(peek_big.struct_fields_omitted, Some(4));
 
     // Non-default pack(1) ABI hint appears cleanly on struct card
     let peek_st_pack1 = build_symbol_peek_info(

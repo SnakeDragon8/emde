@@ -95,7 +95,29 @@ describe("Typography & Monospace Guardrails", () => {
     expect(ratio).toBeGreaterThanOrEqual(10.0);
     expect(darkCss).toMatch(/--emde-inline-code-border\s*:\s*transparent\s*;/);
 
-    const baseCss = fs.readFileSync(path.join(ROOT, "src/styles/base.css"), "utf8");
-    expect(baseCss).not.toMatch(/-webkit-font-smoothing\s*:\s*antialiased/);
+    for (const dir of CSS_DIRS) {
+      for (const file of collectCssFiles(dir)) {
+        const css = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+        expect(css, `${path.relative(ROOT, file)} must not force grayscale antialiased smoothing`).not.toMatch(
+          /-webkit-font-smoothing\s*:\s*antialiased/
+        );
+      }
+    }
+
+    const mainTsx = fs.readFileSync(path.join(ROOT, "src/main.tsx"), "utf8");
+    expect(mainTsx).toContain("@fontsource/ibm-plex-sans/latin-400-italic.css");
+    expect(mainTsx).toContain("@fontsource/ibm-plex-sans/latin-600.css");
+  });
+
+  it("keeps classic fine-grid tables stripe-free with unified neutral hover tokens across all themes", () => {
+    for (const themeFile of ["light.css", "dark.css", "sepia.css"]) {
+      const css = fs.readFileSync(path.join(ROOT, "src/themes", themeFile), "utf8");
+      expect(css, `${themeFile} should disable zebra stripes`).toMatch(/--emde-table-stripe-bg\s*:\s*transparent\s*;/);
+      expect(css, `${themeFile} should define --emde-table-head-hover-bg`).toMatch(/--emde-table-head-hover-bg\s*:/);
+      const hoverMatch = css.match(/--emde-table-hover-bg\s*:\s*rgba\(\s*(\d+),\s*(\d+),\s*(\d+),/);
+      expect(hoverMatch, `${themeFile} --emde-table-hover-bg should be translucent rgba`).toBeTruthy();
+      const [r, g, b] = [Number(hoverMatch![1]), Number(hoverMatch![2]), Number(hoverMatch![3])];
+      expect(Math.max(r, g, b) - Math.min(r, g, b), `${themeFile} table hover must be neutral (no blue cast)`).toBeLessThanOrEqual(4);
+    }
   });
 });

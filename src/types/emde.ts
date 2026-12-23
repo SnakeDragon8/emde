@@ -13,13 +13,21 @@ export interface InputMethodState {
   openStatus?: number;
   convMode?: number;
 }
-export type ReadingWidth = "standard" | "wide";
+export type ReadingWidth = "standard" | "wide" | "full";
 
 export type ContextMenuIconId =
   | "cut"
   | "copy"
   | "paste"
   | "delete"
+  | "select-all"
+  | "edit"
+  | "file-plus"
+  | "folder-plus"
+  | "folder-open"
+  | "close"
+  | "printer"
+  | "save"
   | "bold"
   | "italic"
   | "code"
@@ -320,6 +328,13 @@ export interface CodeSemanticsResult {
   engineMode: "clangd" | "static-fallback";
 }
 
+export interface PeekFieldRow {
+  offset: string;
+  typeName: string;
+  name: string;
+  isPadding?: boolean;
+}
+
 export interface SymbolPeekInfo {
   kind: string;
   signature: string;
@@ -331,6 +346,8 @@ export interface SymbolPeekInfo {
   numericValue?: number | null;
   numericRaw?: string | null;
   language?: string | null;
+  structFields?: PeekFieldRow[] | null;
+  structFieldsOmitted?: number | null;
 }
 
 export interface SymbolLookupResult {

@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client";
 import { EditorView } from "@codemirror/view";
 import { expect, it, vi } from "vitest";
 import { SourceEditor } from "@/editor/SourceEditor";
-import type { ContextMenuAction } from "@/types/emde";
+import type { ContextMenuEntry } from "@/types/emde";
 import * as clipboard from "@/utils/copyFeedback";
 
 it("opens Windows Markdown without marking it dirty and preserves line endings across edits and reloads", () => {
@@ -48,7 +48,7 @@ it("places the source caret just after multiline Windows clipboard text", async 
   const root = createRoot(host);
   const onChange = vi.fn();
   const read = vi.spyOn(clipboard, "readClipboardSafe").mockResolvedValue("一\r\n二");
-  let menu: ContextMenuAction[] = [];
+  let menu: ContextMenuEntry[] = [];
   try {
     act(() => {
       root.render(createElement(SourceEditor, {
@@ -60,7 +60,12 @@ it("places the source caret just after multiline Windows clipboard text", async 
     const view = EditorView.findFromDOM(content)!;
     content.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     await act(async () => {
-      menu.find(action => action.id === "edit-paste")!.run?.();
+      const strip = menu.find((entry) => entry.kind === "icon-row" && entry.id === "edit-strip");
+      const pasteBtn =
+        strip && strip.kind === "icon-row"
+          ? strip.buttons.find((btn) => btn.id === "edit-paste")
+          : undefined;
+      pasteBtn!.run();
     });
     expect(onChange).toHaveBeenCalledExactlyOnceWith("一\r\n二# 标题\r\n内容");
     expect(view.state.selection.main.head).toBe("一\n二".length);
