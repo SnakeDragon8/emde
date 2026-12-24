@@ -113,7 +113,7 @@ export function measureAsciiDiagramColumns(code: string): { maxCols: number; lin
 
 /**
  * Computes the exact font-size in pixels so a `maxCols`-wide diagram fits cleanly inside
- * `availWidthPx` using our 0.60em Maple Mono + 120% CJK 2:1 monospace stack.
+ * `availWidthPx` using our 0.60em Maple Mono + centered 2:1 CJK monospace stack.
  */
 export function computeAsciiDiagramFitFontSize(
   baseFontPx: number,
@@ -125,4 +125,86 @@ export function computeAsciiDiagramFitFontSize(
   const idealPx = availWidthPx / (maxCols * charRatio);
   const clamped = Math.max(7.2, Math.min(baseFontPx, idealPx));
   return Math.round(clamped * 100) / 100;
+}
+
+export type AsciiDiagramSpanKind =
+  | "cjk"
+  | "blk-full"
+  | "blk-dark"
+  | "blk-mid"
+  | "blk-track";
+
+export interface AsciiDiagramSpan {
+  /** 0-based UTF-16 start offset within the line */
+  from: number;
+  /** 0-based UTF-16 exclusive end offset within the line */
+  to: number;
+  kind: AsciiDiagramSpanKind;
+}
+
+const SPAN_CLASS_MAP: Record<AsciiDiagramSpanKind, string> = {
+  cjk: "emde-dg-cjk",
+  "blk-full": "emde-dg-blk-full",
+  "blk-dark": "emde-dg-blk-dark",
+  "blk-mid": "emde-dg-blk-mid",
+  "blk-track": "emde-dg-blk-track",
+};
+
+export function asciiDiagramSpanClass(kind: AsciiDiagramSpanKind): string {
+  return SPAN_CLASS_MAP[kind];
+}
+
+/**
+ * Matches the exact `unicode-range` union of `"EMDE Diagram CJK"` and `"EMDE Diagram Punct"`
+ * in `tokens.css` so every 96%-scaled wide glyph receives exact centered 2ch cell advance.
+ */
+function isCalibratedDiagramCjkCodeUnit(cu: number): boolean {
+  return (
+    (cu >= 0x2e80 && cu <= 0x2eff) ||
+    (cu >= 0x2f00 && cu <= 0x2fdf) ||
+    (cu >= 0x3000 && cu <= 0x303f) ||
+    (cu >= 0x3040 && cu <= 0x30ff) ||
+    (cu >= 0x3100 && cu <= 0x312f) ||
+    (cu >= 0x3200 && cu <= 0x32ff) ||
+    (cu >= 0x3400 && cu <= 0x4dbf) ||
+    (cu >= 0x4e00 && cu <= 0x9fff) ||
+    (cu >= 0xf900 && cu <= 0xfaff) ||
+    (cu >= 0xfe30 && cu <= 0xfe4f) ||
+    (cu >= 0xff00 && cu <= 0xffef)
+  );
+}
+
+function classifyDiagramCodeUnit(cu: number): AsciiDiagramSpanKind | null {
+  if (cu === 0x2588) return "blk-full"; // █
+  if (cu === 0x2593) return "blk-dark"; // ▓
+  if (cu === 0x2592) return "blk-mid"; // ▒
+  if (cu === 0x2591) return "blk-track"; // ░
+  if (cu >= 0x2e80 && isCalibratedDiagramCjkCodeUnit(cu)) return "cjk";
+  return null;
+}
+
+/**
+ * Single-pass O(N) line tokenizer for Character Diagram visual styling:
+ * - Groups contiguous calibrated CJK/fullwidth runs (`.emde-dg-cjk`) for compact centered 2:1 spacing
+ * - Groups contiguous block/shade bar runs (`█`/`▓`/`▒`/`░`) for seamless theme-aware rendering
+ * Returns strictly non-overlapping spans sorted by `from`.
+ */
+export function scanAsciiDiagramLineSpans(line: string): AsciiDiagramSpan[] {
+  const spans: AsciiDiagramSpan[] = [];
+  const len = line.length;
+  let i = 0;
+  while (i < len) {
+    const kind = classifyDiagramCodeUnit(line.charCodeAt(i));
+    if (!kind) {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < len && classifyDiagramCodeUnit(line.charCodeAt(j)) === kind) {
+      j++;
+    }
+    spans.push({ from: i, to: j, kind });
+    i = j;
+  }
+  return spans;
 }

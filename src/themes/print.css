@@ -180,6 +180,14 @@
     overflow-wrap: normal;
   }
 
+  .emde-dg-blk-full,
+  .emde-dg-blk-dark,
+  .emde-dg-blk-mid,
+  .emde-dg-blk-track {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
   .emde-print-source.is-code-lines {
     display: flex;
     flex-direction: column;

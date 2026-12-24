@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ContextMenuAction } from "@/types/emde";
 import {
+  asciiDiagramSpanClass,
   computeAsciiDiagramFitFontSize,
   isAsciiDiagramBlock,
   measureAsciiDiagramColumns,
+  scanAsciiDiagramLineSpans,
 } from "@/utils/asciiDiagram";
 import { buildCodeBlockContextMenu } from "@/utils/contextMenuBuilder";
 
@@ -80,5 +82,29 @@ describe("asciiDiagram — detector, display-column metrics, and fit sizing", ()
     expect(fitItem?.checked).toBe(true);
     expect(menu.some((e) => e.id === "expand-diagram")).toBe(true);
     expect(menu.some((e) => e.id === "toggle-wrap")).toBe(false);
+  });
+
+  it("tokenizes CJK runs and block/shade progress bars into non-overlapping diagram spans", () => {
+    const cjkLine = "║  中英混排: MCU 侧通过 AHB-Lite 访问  ║";
+    const cjkSpans = scanAsciiDiagramLineSpans(cjkLine);
+    expect(cjkSpans.map((s) => ({ text: cjkLine.slice(s.from, s.to), kind: s.kind }))).toEqual([
+      { text: "中英混排", kind: "cjk" },
+      { text: "侧通过", kind: "cjk" },
+      { text: "访问", kind: "cjk" },
+    ]);
+
+    const barLine = "  SRAM [████▓▓▒░░░] 48.2%";
+    const barSpans = scanAsciiDiagramLineSpans(barLine);
+    expect(
+      barSpans.map((s) => ({
+        text: barLine.slice(s.from, s.to),
+        cls: asciiDiagramSpanClass(s.kind),
+      }))
+    ).toEqual([
+      { text: "████", cls: "emde-dg-blk-full" },
+      { text: "▓▓", cls: "emde-dg-blk-dark" },
+      { text: "▒", cls: "emde-dg-blk-mid" },
+      { text: "░░░", cls: "emde-dg-blk-track" },
+    ]);
   });
 });

@@ -111,8 +111,8 @@ export function handleProseMouseDown(
     const to = blockStart + wEnd;
     if (to > from) {
       event.preventDefault();
-      view.focus();
       view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)));
+      view.focus();
       return { handled: true, manualDragAnchor: null };
     }
   } else if (count === 3) {
@@ -120,8 +120,8 @@ export function handleProseMouseDown(
     const to = $pos.end();
     if (to > from) {
       event.preventDefault();
-      view.focus();
       view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)));
+      view.focus();
       return { handled: true, manualDragAnchor: null };
     }
   } else {
@@ -129,8 +129,8 @@ export function handleProseMouseDown(
     const clickedInsideSel = !sel.empty && coords.pos >= sel.from && coords.pos <= sel.to;
     if (!view.hasFocus() || event.detail >= 2 || clickedInsideSel) {
       event.preventDefault();
-      view.focus();
       view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, coords.pos)));
+      view.focus();
       return { handled: true, manualDragAnchor: coords.pos };
     }
   }

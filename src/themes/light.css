@@ -83,4 +83,10 @@
   --emde-rb-2: #0f766e;
   --emde-rb-3: #7c3aed;
   --emde-guide-muted: rgba(100, 116, 139, 0.24);
+
+  /* Character diagram block/progress bar palette (█ ▓ ▒ ░) */
+  --emde-dg-blk-full: #0066cc;
+  --emde-dg-blk-dark: rgba(0, 102, 204, 0.48);
+  --emde-dg-blk-mid: rgba(0, 102, 204, 0.26);
+  --emde-dg-blk-track: rgba(29, 29, 31, 0.10);
 }

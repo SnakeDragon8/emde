@@ -1,9 +1,9 @@
 /* Calibrated strict 2:1 CJK:ASCII monospace stack exclusively for ASCII / Unicode character diagrams:
    - Offline-bundled Maple Mono (0.60em advance, 74 KB SIL OFL) natively renders ASCII + Box-Drawing +
      rounded corners + dashed borders + blocks + diagonals + arrows (▶◀▲▼) at exact 0.600em.
-   - Pairing modern CJK ideographs (Noto Sans SC / HarmonyOS Sans SC) and strict 2-column fullwidth
-     punctuation (DengXian / Microsoft YaHei) at size-adjust: 120% yields exact 1.20em === 2 × 0.60em
-     (<0.2px drift across 80+ columns), without touching regular C/C++/Rust JetBrains Mono code blocks. */
+   - Modern CJK ideographs and strict 2-column fullwidth punctuation render at compact 96% visual scale
+     so Chinese harmonizes with Maple Mono's Latin cap-height with generous vertical breathing room,
+     while `.emde-dg-cjk` centers each glyph inside an exact `2ch` (`1.20em`) cell (<0.1px drift). */
 @font-face {
   font-family: "EMDE Diagram Box";
   src: local("Cascadia Mono"), local("Consolas");
@@ -14,7 +14,7 @@
 @font-face {
   font-family: "EMDE Diagram CJK";
   src: local("Noto Sans SC"), local("HarmonyOS Sans SC"), local("PingFang SC"), local("DengXian"), local("Microsoft YaHei");
-  size-adjust: 120%;
+  size-adjust: 96%;
   ascent-override: 84%;
   descent-override: 18%;
   line-gap-override: 0%;
@@ -24,7 +24,7 @@
 @font-face {
   font-family: "EMDE Diagram Punct";
   src: local("DengXian"), local("Microsoft YaHei"), local("SimSun");
-  size-adjust: 120%;
+  size-adjust: 96%;
   ascent-override: 84%;
   descent-override: 18%;
   line-gap-override: 0%;
@@ -60,6 +60,7 @@
   --emde-doc-max-width: 800px;
   --emde-code-font-size: 14.5px;
   --emde-diagram-font-size: max(11.5px, calc(var(--emde-code-font-size) - 1px));
+  --emde-diagram-cjk-em: 0.96em;
   --emde-code-line-height: 1.65;
   --emde-code-font-weight: 400;
   --emde-code-kw-weight: 500;

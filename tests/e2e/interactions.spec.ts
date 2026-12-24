@@ -800,6 +800,7 @@ test("auto-activates Character Diagram Mode on ASCII/Unicode diagrams with 2:1 m
       "+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+----+",
       "│ 中文标签对齐校验                                                                                                                                              │",
       "└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
+      "  FLASH [████████████████████▓▓▓▓░░░░░░░░░░░░░░░░░░]  60.4%",
       "```",
       "",
       "```c",
@@ -832,13 +833,17 @@ test("auto-activates Character Diagram Mode on ASCII/Unicode diagrams with 2:1 m
     const wallXs: number[] = [];
     for (let i = 0; i < 5; i++) {
       const lineEl = lines[i];
-      const textNode = lineEl?.firstChild;
-      if (!textNode || textNode.nodeType !== Node.TEXT_NODE) continue;
-      const text = textNode.textContent ?? "";
+      if (!lineEl) continue;
+      const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT);
+      let lastText: Node | null = null;
+      while (walker.nextNode()) lastText = walker.currentNode;
+      if (!lastText) continue;
+      const text = lastText.textContent ?? "";
       const lastIdx = text.length - 1;
+      if (lastIdx < 0) continue;
       const range = document.createRange();
-      range.setStart(textNode, lastIdx);
-      range.setEnd(textNode, lastIdx + 1);
+      range.setStart(lastText, lastIdx);
+      range.setEnd(lastText, lastIdx + 1);
       wallXs.push(range.getBoundingClientRect().left);
     }
     const maxWallDrift = wallXs.length >= 5 ? Math.max(...wallXs) - Math.min(...wallXs) : 999;
@@ -850,6 +855,10 @@ test("auto-activates Character Diagram Mode on ASCII/Unicode diagrams with 2:1 m
       lineHeightRatio: lineHeight / fontSize,
       wallCount: wallXs.length,
       maxWallDrift,
+      cjkSpanCount: wrapper.querySelectorAll(".emde-dg-cjk").length,
+      blkFullCount: wrapper.querySelectorAll(".emde-dg-blk-full").length,
+      blkDarkCount: wrapper.querySelectorAll(".emde-dg-blk-dark").length,
+      blkTrackCount: wrapper.querySelectorAll(".emde-dg-blk-track").length,
     };
   });
   expect(diagramMetrics.fontFamily).toContain("Maple Mono");
@@ -859,6 +868,10 @@ test("auto-activates Character Diagram Mode on ASCII/Unicode diagrams with 2:1 m
   expect(diagramMetrics.lineHeightRatio).toBeLessThan(1.25);
   expect(diagramMetrics.wallCount).toBe(5);
   expect(diagramMetrics.maxWallDrift).toBeLessThan(0.5);
+  expect(diagramMetrics.cjkSpanCount).toBeGreaterThanOrEqual(3);
+  expect(diagramMetrics.blkFullCount).toBe(1);
+  expect(diagramMetrics.blkDarkCount).toBe(1);
+  expect(diagramMetrics.blkTrackCount).toBe(1);
 
   // 2. Fit-to-Width toggles cleanly and shrinks `.cm-line` font-size to fit wide 160-col diagram
   await diagramBlock.hover();
@@ -984,4 +997,60 @@ test("places smooth caret on next line after Shift+Enter and supports comma, flo
   await expect(peekSupSci).toContainText("2500000");
   await expect(peekSupSci).toContainText("2.5 M");
   await page.keyboard.up("Control");
+});
+
+test("exits trailing tables cleanly, relocates caret on Ctrl+Enter, and avoids spurious Verilog brace errors", async ({
+  page,
+  workspace,
+}) => {
+  await workspace.writeFile(
+    "table_and_verilog.md",
+    [
+      "```verilog",
+      "always @(*) begin",
+      "    case (reg_addr)",
+      "        14'h0002: mem_ahb_hrdata = {13'd0, running, cnt_ovf, data_valid, frame_seq};",
+      "        default:  mem_ahb_hrdata = 32'd0;",
+      "    endcase",
+      "end",
+      "```",
+      "",
+      "| 偏移 | 名称 | 说明 |",
+      "| --- | --- | --- |",
+      "| +0x00 | CNT_GATE | 闸门周期 |",
+      "| +0x28 | 待扩展 | 尾行内容 |",
+    ].join("\n")
+  );
+  await page.goto("/");
+  await page.locator(".emde-tree-file", { hasText: "table_and_verilog.md" }).click();
+  await expect(page.locator(".emde-tab.active")).toContainText("table_and_verilog.md");
+
+  // 1. Verilog `{13'd0, ..., frame_seq}` must have zero unmatched red-wavy braces
+  const verilogBlock = page.locator(".emde-codeblock-wrapper").first();
+  await expect(verilogBlock).toContainText("frame_seq};");
+  await expect(verilogBlock.locator(".emde-rb-unmatched")).toHaveCount(0);
+
+  // 2. Ctrl+Enter in the last table cell appends a new row AND moves caret into the new row
+  const lastCell = page.locator(".ProseMirror table tr").last().locator("td").last();
+  await lastCell.click();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.locator(".ProseMirror table tr")).toHaveCount(4);
+  await page.keyboard.type("+0x2C");
+  await expect(page.locator(".ProseMirror table tr").nth(3).locator("td").first()).toContainText("+0x2C");
+
+  // 3. Shift+Enter inserts an in-cell `<br>` without exiting the table
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("第二行");
+  await expect(page.locator(".ProseMirror table tr").nth(3).locator("td").first().locator("br")).toHaveCount(1);
+
+  // 4. ArrowDown on the last line of the last row of a trailing table exits cleanly to a new paragraph below
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.type("Exited via ArrowDown");
+  await expect(page.locator(".ProseMirror > p").last()).toContainText("Exited via ArrowDown");
+
+  // 5. Enter on the last row of a table moves cleanly into the existing paragraph below (no duplicate)
+  await page.locator(".ProseMirror table tr").last().locator("td").last().click();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".ProseMirror > p")).toHaveCount(1);
 });

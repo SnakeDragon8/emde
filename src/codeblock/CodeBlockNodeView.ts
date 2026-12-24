@@ -21,6 +21,7 @@ import type {
   ThemeMode,
   ViewMode,
 } from "@/types/emde";
+import { createAsciiDiagramExtension } from "./asciiDiagramPlugin";
 import {
   createCodeBlockFocusExtension,
   setCodeBlockFocusEffect,
@@ -163,6 +164,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   private cm: CMView;
   private langCompartment = new Compartment();
   private wrapCompartment = new Compartment();
+  private diagramCompartment = new Compartment();
   private updating = false;
   private collapsed = false;
   private wrapped = false;
@@ -547,6 +549,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
         }),
         this.langCompartment.of(buildCodeSurfaceLanguageExtension(this.lang())),
         this.wrapCompartment.of([]),
+        this.diagramCompartment.of([]),
         this.interactions.extensions(),
         createCodeBlockFocusExtension(),
         createInactiveRegionsExtension(),
@@ -886,6 +889,11 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
     const changed = next !== this.isAsciiDiagram;
     this.isAsciiDiagram = next;
     this.dom.classList.toggle("is-ascii-diagram", next);
+    if (changed) {
+      this.cm.dispatch({
+        effects: this.diagramCompartment.reconfigure(next ? createAsciiDiagramExtension() : []),
+      });
+    }
     if (next && this.wrapped) {
       this.setWrapped(false);
     }

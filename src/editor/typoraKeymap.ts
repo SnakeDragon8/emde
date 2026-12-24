@@ -6,12 +6,14 @@ import {
   type EditorState,
   NodeSelection,
   Plugin,
+  Selection,
   TextSelection,
   type Transaction,
 } from "prosemirror-state";
-import { addRowAfter, goToNextCell, isInTable, selectedRect, TableMap } from "prosemirror-tables";
+import { goToNextCell, isInTable, selectedRect, TableMap } from "prosemirror-tables";
 import type { EditorView } from "prosemirror-view";
 import { isImeComposing } from "./imeGuard";
+import { addRowAfter } from "./pmCommands";
 import { emdeSchema } from "./schema";
 
 export const META_AUTO_OPEN_LANG_PICKER = "emdeAutoOpenLangPicker";
@@ -76,15 +78,157 @@ function canReplaceBlockAt(
 }
 
 /**
- * Typora-grade smart Enter handler:
- * 1. Block triggers on Enter: ` ```lang `, `$$`, `---`/`***`/`___`, and `| Col1 | Col2 |` quick table
- * 2. Blockquote / Callout double-Enter clean exit on trailing empty paragraph
- * 3. Task-aware `splitListItem` (splits `- [x] done` into `- [ ] |` instead of dropping checkbox or copying checked)
+ * Exits the enclosing GFM table upward (`dir = -1`) or downward (`dir = 1`):
+ * - Moves cleanly to the adjacent block if one exists outside the table.
+ * - If the table sits at the very start or end of its container/document, atomically inserts a
+ *   fresh empty paragraph outside the table and places the caret inside it (1 Ctrl+Z undoes).
  */
-export const handleSmartEnter: Command = (state, dispatch) => {
+export function exitTableToAdjacentBlock(dir: -1 | 1): Command {
+  return (state, dispatch) => {
+    if (!isInTable(state)) return false;
+    const { $from } = state.selection;
+    let tableDepth = -1;
+    for (let d = $from.depth; d > 0; d--) {
+      if ($from.node(d).type === emdeSchema.nodes.table) {
+        tableDepth = d;
+        break;
+      }
+    }
+    if (tableDepth < 1) return false;
+
+    const tablePos = $from.before(tableDepth);
+    const tableEnd = $from.after(tableDepth);
+    const parentDepth = tableDepth - 1;
+    const containerStart = $from.start(parentDepth);
+    const containerEnd = $from.end(parentDepth);
+
+    if (dispatch) {
+      if (dir > 0) {
+        if (tableEnd < containerEnd) {
+          const nextNode = state.doc.nodeAt(tableEnd);
+          if (nextNode?.type === emdeSchema.nodes.code_block) {
+            dispatch(
+              state.tr
+                .setSelection(TextSelection.create(state.doc, tableEnd + 1))
+                .scrollIntoView()
+            );
+            return true;
+          }
+          const near = Selection.near(state.doc.resolve(tableEnd), 1);
+          if (near.from >= tableEnd) {
+            dispatch(state.tr.setSelection(near).scrollIntoView());
+            return true;
+          }
+        }
+        const para = emdeSchema.nodes.paragraph.create();
+        const tr = state.tr.insert(tableEnd, para);
+        tr.setSelection(TextSelection.create(tr.doc, tableEnd + 1));
+        dispatch(tr.scrollIntoView());
+      } else {
+        if (tablePos > containerStart) {
+          const prevNode = state.doc.resolve(tablePos).nodeBefore;
+          if (prevNode?.type === emdeSchema.nodes.code_block) {
+            dispatch(
+              state.tr
+                .setSelection(TextSelection.create(state.doc, tablePos - 1))
+                .scrollIntoView()
+            );
+            return true;
+          }
+          const near = Selection.near(state.doc.resolve(tablePos), -1);
+          if (near.to <= tablePos) {
+            dispatch(state.tr.setSelection(near).scrollIntoView());
+            return true;
+          }
+        }
+        const para = emdeSchema.nodes.paragraph.create();
+        const tr = state.tr.insert(tablePos, para);
+        tr.setSelection(TextSelection.create(tr.doc, tablePos + 1));
+        dispatch(tr.scrollIntoView());
+      }
+    }
+    return true;
+  };
+}
+
+/**
+ * Allows `ArrowUp` on the first line of the first table row and `ArrowDown` on the last line of
+ * the last table row to escape smoothly out of the table (synthesizing a leading/trailing
+ * paragraph when the table is at the document boundary).
+ */
+export function handleTableVerticalEscape(dir: -1 | 1): Command {
+  return (state, dispatch, view) => {
+    const { selection } = state;
+    if (!isInTable(state) || !selection.empty || !(selection instanceof TextSelection)) {
+      return false;
+    }
+    const { $from } = selection;
+    let cellDepth = -1;
+    for (let d = $from.depth; d > 0; d--) {
+      const t = $from.node(d).type;
+      if (t === emdeSchema.nodes.table_cell || t === emdeSchema.nodes.table_header) {
+        cellDepth = d;
+        break;
+      }
+    }
+    if (cellDepth < 1) return false;
+
+    const cellNode = $from.node(cellDepth);
+    const paraIdx = $from.index(cellDepth);
+    if (dir < 0 && paraIdx > 0) return false;
+    if (dir > 0 && paraIdx < cellNode.childCount - 1) return false;
+    if (view && !view.endOfTextblock(dir > 0 ? "down" : "up")) return false;
+
+    try {
+      const rect = selectedRect(state);
+      if (dir < 0 && rect.top > 0) return false;
+      if (dir > 0 && rect.bottom < rect.map.height) return false;
+    } catch {
+      return false;
+    }
+
+    return exitTableToAdjacentBlock(dir)(state, dispatch, view);
+  };
+}
+
+/**
+ * Typora-grade smart Enter handler:
+ * 1. Inside GFM tables: moves down to the next row (same column), and on the last row exits cleanly
+ *    into the block/paragraph below (Shift+Enter inserts in-cell `<br>`, Ctrl+Enter adds a row).
+ * 2. Block triggers on Enter: ` ```lang `, `$$`, `---`/`***`/`___`, and `| Col1 | Col2 |` quick table
+ * 3. Blockquote / Callout double-Enter clean exit on trailing empty paragraph
+ * 4. Task-aware `splitListItem` (splits `- [x] done` into `- [ ] |` instead of dropping checkbox or copying checked)
+ */
+export const handleSmartEnter: Command = (state, dispatch, view) => {
   const { selection } = state;
   if (!selection.empty || !(selection instanceof TextSelection)) return false;
   const { $from } = selection;
+
+  // 0. Inside GFM tables: Enter advances to next row (same col) or exits table cleanly on the last row
+  if (isInTable(state)) {
+    try {
+      const rect = selectedRect(state);
+      if (rect.bottom < rect.map.height) {
+        if (dispatch) {
+          const nextCellOffset = rect.map.positionAt(rect.bottom, rect.left, rect.table);
+          const cellAbsPos = rect.tableStart + nextCellOffset;
+          const cellNode = state.doc.nodeAt(cellAbsPos);
+          const targetPos = cellNode
+            ? Math.min(cellAbsPos + cellNode.nodeSize - 2, state.doc.content.size - 1)
+            : Math.min(cellAbsPos + 2, state.doc.content.size - 1);
+          dispatch(
+            state.tr
+              .setSelection(TextSelection.near(state.doc.resolve(targetPos), -1))
+              .scrollIntoView()
+          );
+        }
+        return true;
+      }
+      return exitTableToAdjacentBlock(1)(state, dispatch, view);
+    } catch {
+      return false;
+    }
+  }
 
   // 1. Paragraph-level Markdown block triggers (only when cursor is at the end of a non-table paragraph)
   if (
@@ -285,29 +429,7 @@ export const handleSmartBackspace: Command = (state, dispatch) => {
 export const handleSmartTableTab: Command = (state, dispatch, view) => {
   if (!isInTable(state)) return false;
   if (goToNextCell(1)(state, dispatch, view)) return true;
-
-  return addRowAfter(
-    state,
-    dispatch
-      ? (tr) => {
-          try {
-            const rect = selectedRect(state);
-            const tablePos = rect.tableStart - 1;
-            const nextTable = tr.doc.nodeAt(tablePos);
-            if (nextTable && nextTable.type === emdeSchema.nodes.table) {
-              const map = TableMap.get(nextTable);
-              const newRowIdx = Math.min(rect.bottom, map.height - 1);
-              const cellOffset = map.positionAt(newRowIdx, 0, nextTable);
-              const caretPos = Math.min(rect.tableStart + cellOffset + 2, tr.doc.content.size - 1);
-              tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos)));
-            }
-          } catch {
-            // Keep default addRowAfter selection if table geometry is irregular
-          }
-          dispatch(tr.scrollIntoView());
-        }
-      : undefined
-  );
+  return addRowAfter(state, dispatch, view);
 };
 
 /**

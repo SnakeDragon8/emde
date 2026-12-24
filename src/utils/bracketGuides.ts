@@ -65,14 +65,15 @@ const MATCH_OPEN: Record<string, string> = {
   "]": "[",
 };
 
+type SingleQuoteMode = "none" | "string" | "rustChar" | "vhdlChar" | "cChar";
+
 interface LexicalProfile {
   cStyleComments: boolean;
   hashComment: "none" | "always" | "asm";
   semicolonComment: "none" | "always" | "lineStart";
   atComment: boolean;
   dashComment: boolean;
-  singleQuoteString: boolean;
-  rustLifetimes: boolean;
+  singleQuoteMode: SingleQuoteMode;
   cppDigitSeparator: boolean;
 }
 
@@ -91,6 +92,7 @@ const HASH_ONLY_LANGS = new Set([
   "mk",
   "cmake",
   "kconfig",
+  "defconfig",
   "dockerfile",
   "perl",
   "ruby",
@@ -121,6 +123,40 @@ const SINGLE_QUOTE_STRING_LANGS = new Set([
   "svg",
   "css",
   "scss",
+  "rb",
+  "ruby",
+  "perl",
+  "php",
+]);
+
+/**
+ * Languages where `'` is NEVER a string/char quote delimiter:
+ * - Verilog / SystemVerilog (`32'd0`, `14'h0002`, `'0`, `'{a, b}`, `int'(x)`)
+ * - Linker scripts, Makefiles, CMake, Kconfig, INI, Lisp family
+ */
+const NO_SINGLE_QUOTE_LANGS = new Set([
+  "v",
+  "sv",
+  "vh",
+  "svh",
+  "verilog",
+  "systemverilog",
+  "make",
+  "makefile",
+  "mk",
+  "cmake",
+  "kconfig",
+  "defconfig",
+  "ini",
+  "cfg",
+  "conf",
+  "env",
+  "properties",
+  "lisp",
+  "elisp",
+  "scheme",
+  "clj",
+  "clojure",
 ]);
 
 function resolveLexicalProfile(lang?: string): LexicalProfile {
@@ -128,10 +164,24 @@ function resolveLexicalProfile(lang?: string): LexicalProfile {
   const asmMode = norm ? isAsmLang(norm) : false;
   const ldMode = norm ? isLinkerLang(norm) : false;
   const isRust = norm === "rs" || norm === "rust";
+  const isVhdl = norm === "vhd" || norm === "vhdl";
   const isIni = norm === "ini" || norm === "cfg" || norm === "conf";
-  const isDashComment = norm === "sql" || norm === "lua" || norm === "vhdl" || norm === "ada";
+  const isDashComment = norm === "sql" || norm === "lua" || isVhdl || norm === "ada";
   const isHashOnly = HASH_ONLY_LANGS.has(norm);
   const isCLike = !norm || /^(c|h|cpp|c\+\+|cc|cxx|hpp|hh|hxx)$/.test(norm);
+
+  let singleQuoteMode: SingleQuoteMode;
+  if (NO_SINGLE_QUOTE_LANGS.has(norm) || ldMode) {
+    singleQuoteMode = "none";
+  } else if (SINGLE_QUOTE_STRING_LANGS.has(norm)) {
+    singleQuoteMode = "string";
+  } else if (isRust) {
+    singleQuoteMode = "rustChar";
+  } else if (isVhdl) {
+    singleQuoteMode = "vhdlChar";
+  } else {
+    singleQuoteMode = "cChar";
+  }
 
   return {
     cStyleComments: !isHashOnly && !isIni && !isDashComment,
@@ -139,8 +189,7 @@ function resolveLexicalProfile(lang?: string): LexicalProfile {
     semicolonComment: asmMode || isIni ? "always" : ldMode ? "lineStart" : "none",
     atComment: asmMode,
     dashComment: isDashComment,
-    singleQuoteString: SINGLE_QUOTE_STRING_LANGS.has(norm),
-    rustLifetimes: isRust,
+    singleQuoteMode,
     cppDigitSeparator: isCLike,
   };
 }
@@ -167,6 +216,57 @@ function isRustCharLiteralStart(code: string, i: number): boolean {
   return code[i + 2] === "'";
 }
 
+/**
+ * Checks whether a `'` at index `i` in VHDL starts a 1-character literal (`'0'`, `'1'`, `'('`)
+ * rather than an attribute tick (`clk'event`) or qualified expression (`std_logic_vector'(...)`).
+ */
+function isVhdlCharLiteralStart(code: string, i: number): boolean {
+  const next = code[i + 1];
+  if (!next || next === "\n" || next === "\r") return false;
+  return code[i + 2] === "'";
+}
+
+/**
+ * Checks whether a `'` at index `i` in C/C++/Java/Go/ASM starts a bounded character literal
+ * (`'a'`, `'('`, `'\n'`, `'\x1b'`, `'ABCD'`), rejecting C++14 digit separators (`1'000'000`)
+ * and stray apostrophes (e.g. `#warning don't` or unlabeled Verilog `32'd0`).
+ */
+function isCCharLiteralStart(code: string, i: number, allowDigitSep: boolean): boolean {
+  if (
+    allowDigitSep &&
+    i > 0 &&
+    i + 1 < code.length &&
+    isWordOrHexChar(code[i - 1]) &&
+    isWordOrHexChar(code[i + 1])
+  ) {
+    return false;
+  }
+  const next = code[i + 1];
+  if (!next || next === "\n" || next === "\r" || next === "'") return false;
+  // Escaped char literal (`'\n'`, `'\''`, `'\x7f'`, `'\u0041'`, `'\377'`)
+  if (next === "\\") {
+    let j = i + 2;
+    while (j < code.length && j <= i + 13 && code[j] !== "\n" && code[j] !== "\r") {
+      if (code[j] === "\\" && j + 1 < code.length) {
+        j += 2;
+        continue;
+      }
+      if (code[j] === "'") return true;
+      j++;
+    }
+    return false;
+  }
+  // Single-character literal (`'a'`, `'('`, `' '`)
+  if (code[i + 2] === "'") return true;
+  // Multi-character C constant (`'ABCD'`, `'RIFF'`, up to 8 non-newline chars with matching closing `'`)
+  for (let j = i + 2; j < code.length && j <= i + 9; j++) {
+    const c = code[j];
+    if (c === "\n" || c === "\r") return false;
+    if (c === "'") return true;
+  }
+  return false;
+}
+
 function isAsmHashComment(code: string, i: number, seenNonWsOnLine: boolean): boolean {
   if (!seenNonWsOnLine) {
     const rest = code.slice(i + 1, Math.min(code.length, i + 24)).trimStart();
@@ -183,19 +283,18 @@ function isSingleQuoteLiteralStart(
   i: number,
   profile: LexicalProfile
 ): boolean {
-  if (profile.singleQuoteString) return true;
-  if (profile.rustLifetimes) return isRustCharLiteralStart(code, i);
-  // C++14 digit separators (`1'000'000`, `0xFF'FF`) sit between two word/hex characters
-  if (
-    profile.cppDigitSeparator &&
-    i > 0 &&
-    i + 1 < code.length &&
-    isWordOrHexChar(code[i - 1]) &&
-    isWordOrHexChar(code[i + 1])
-  ) {
-    return false;
+  switch (profile.singleQuoteMode) {
+    case "none":
+      return false;
+    case "string":
+      return true;
+    case "rustChar":
+      return isRustCharLiteralStart(code, i);
+    case "vhdlChar":
+      return isVhdlCharLiteralStart(code, i);
+    case "cChar":
+      return isCCharLiteralStart(code, i, profile.cppDigitSeparator);
   }
-  return true;
 }
 
 /**

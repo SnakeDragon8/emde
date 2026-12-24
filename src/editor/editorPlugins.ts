@@ -350,6 +350,14 @@ export function findInitialSafeSelection(doc: PMNode): Selection {
   let pos = 0;
   for (let i = 0; i < doc.childCount; i++) {
     const child = doc.child(i);
+    if (child.isTextblock && !child.type.spec.code) {
+      return TextSelection.create(doc, pos + 1);
+    }
+    pos += child.nodeSize;
+  }
+  pos = 0;
+  for (let i = 0; i < doc.childCount; i++) {
+    const child = doc.child(i);
     if (child.isTextblock) {
       return TextSelection.create(doc, pos + 1);
     }

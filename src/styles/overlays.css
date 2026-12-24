@@ -1465,7 +1465,7 @@
   color: var(--emde-fg);
   font-family: var(--emde-font-diagram);
   font-size: var(--emde-diagram-font-size, 13.5px);
-  font-weight: var(--emde-code-font-weight, 400);
+  font-weight: 400;
   line-height: 1.18;
   letter-spacing: 0;
   font-variant-ligatures: none;

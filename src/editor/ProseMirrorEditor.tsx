@@ -84,10 +84,12 @@ import { handleProseEditorMouseDown } from "./pmMouseDown";
 import {
   adjustHeadingLevel,
   createSelectionWrapPlugin,
+  exitTableToAdjacentBlock,
   handleExitInlineMarkRight,
   handleSmartBackspace,
   handleSmartEnter,
   handleSmartTableTab,
+  handleTableVerticalEscape,
   META_AUTO_FOCUS_CODE,
   META_AUTO_OPEN_EDIT,
   META_AUTO_OPEN_LANG_PICKER,
@@ -392,6 +394,10 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
               createFocusHighlightPlugin(),
               createChipSelectionPlugin(),
               createSelectionOverlayPlugin(host),
+              keymap({
+                ArrowDown: handleTableVerticalEscape(1),
+                ArrowUp: handleTableVerticalEscape(-1),
+              }),
               tableEditing(),
               history({ depth: 200, newGroupDelay: 350 }),
               createSelectionWrapPlugin(),
@@ -467,7 +473,8 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                   });
                   return true;
                 },
-                "Mod-Enter": (s, d) => (isInTable(s) ? addRowAfter(s, d) : false),
+                "Mod-Enter": (s, d, v) => (isInTable(s) ? addRowAfter(s, d, v) : false),
+                "Shift-Mod-Enter": (s, d, v) => (isInTable(s) ? exitTableToAdjacentBlock(1)(s, d, v) : false),
                 "Shift-Mod-Backspace": (s, d) => (isInTable(s) ? deleteRow(s, d) : false),
                 "Alt-ArrowUp": (s, d) => (isInTable(s) ? moveTableRow(-1)(s, d) : false),
                 "Alt-ArrowDown": (s, d) => (isInTable(s) ? moveTableRow(1)(s, d) : false),
@@ -837,6 +844,45 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
     const getScrollContainer = () =>
       host.closest(".emde-document-scroll, .emde-ctx-md-rendered") as HTMLElement | null;
 
+    // Clicking the empty canvas space below a trailing non-paragraph block (table, code block,
+    // math block, hr) appends & focuses a fresh paragraph cleanly so users are never trapped.
+    const trailingCanvasEl = readOnly ? null : (getScrollContainer() ?? host);
+    const onTrailingCanvasMouseDown = (ev: MouseEvent) => {
+      if (
+        ev.button !== 0 ||
+        ev.ctrlKey ||
+        ev.metaKey ||
+        ev.altKey ||
+        ev.shiftKey
+      ) {
+        return;
+      }
+      if (ev.target !== trailingCanvasEl && ev.target !== host) return;
+      const box = trailingCanvasEl?.getBoundingClientRect();
+      if (box && ev.clientX >= box.right - 16) return;
+      const pmRect = view.dom.getBoundingClientRect();
+      if (ev.clientY <= pmRect.bottom + 4) return;
+
+      ev.preventDefault();
+      const { doc: curDoc } = view.state;
+      const last = curDoc.lastChild;
+      if (last && last.type === emdeSchema.nodes.paragraph) {
+        const endPos = Math.max(1, curDoc.content.size - 1);
+        view.dispatch(
+          view.state.tr
+            .setSelection(TextSelection.create(curDoc, endPos))
+            .scrollIntoView()
+        );
+      } else {
+        const insertAt = curDoc.content.size;
+        const tr = view.state.tr.insert(insertAt, emdeSchema.nodes.paragraph.create());
+        tr.setSelection(TextSelection.create(tr.doc, insertAt + 1));
+        view.dispatch(tr.scrollIntoView());
+      }
+      view.focus();
+    };
+    trailingCanvasEl?.addEventListener("mousedown", onTrailingCanvasMouseDown);
+
     if (editorRef) {
       editorRef.current = createProseMirrorEditorHandle({
         view,
@@ -849,6 +895,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
 
     return () => {
       if (!readOnly) inputCaretController.hide();
+      trailingCanvasEl?.removeEventListener("mousedown", onTrailingCanvasMouseDown);
       unregisterSurface();
       detachInlineCodeNav();
       window.removeEventListener("mousemove", onWindowMouseMove);

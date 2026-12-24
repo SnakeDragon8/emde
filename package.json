@@ -1,7 +1,7 @@
 {
   "name": "emde",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Embedded Markdown Editor — local Markdown editor with C/C++ semantics, live source anchors, bit/struct inspectors, and offline interactive diagrams.",
   "license": "MIT",
   "keywords": [

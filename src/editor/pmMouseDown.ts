@@ -219,8 +219,8 @@ export function handleProseEditorMouseDown(
           const nodePos = findChipNodePos(v, atomEl);
           if (nodePos !== undefined) {
             event.preventDefault();
-            v.focus();
             v.dispatch(v.state.tr.setSelection(NodeSelection.create(v.state.doc, nodePos)));
+            v.focus();
             return true;
           }
         } catch {

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy, Moon, RotateCcw, Sun, X, ZoomIn, ZoomOut } from "lucide-react";
 import type { ThemeMode } from "@/types/emde";
+import { asciiDiagramSpanClass, scanAsciiDiagramLineSpans } from "@/utils/asciiDiagram";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
 import {
@@ -34,6 +35,34 @@ const MAX_SCALE = 8;
 
 function clampScale(s: number): number {
   return Math.max(MIN_SCALE, Math.min(MAX_SCALE, +s.toFixed(3)));
+}
+
+function renderAsciiDiagramContent(code: string): React.ReactNode {
+  const lines = code.split(/\r?\n/);
+  return lines.map((line, lineIdx) => {
+    const spans = scanAsciiDiagramLineSpans(line);
+    const parts: React.ReactNode[] = [];
+    let cur = 0;
+    for (let i = 0; i < spans.length; i++) {
+      const sp = spans[i];
+      if (sp.from > cur) {
+        parts.push(line.slice(cur, sp.from));
+      }
+      parts.push(
+        <span key={i} className={asciiDiagramSpanClass(sp.kind)}>
+          {line.slice(sp.from, sp.to)}
+        </span>
+      );
+      cur = sp.to;
+    }
+    if (cur < line.length) {
+      parts.push(line.slice(cur));
+    }
+    if (lineIdx < lines.length - 1) {
+      parts.push("\n");
+    }
+    return <React.Fragment key={lineIdx}>{parts}</React.Fragment>;
+  });
 }
 
 export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "light", onClose }) => {
@@ -376,7 +405,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
               transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
             }}
           >
-            {image.asciiDiagram.code}
+            {renderAsciiDiagramContent(image.asciiDiagram.code)}
           </pre>
         ) : (
           <img

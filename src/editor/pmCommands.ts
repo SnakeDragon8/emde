@@ -11,8 +11,8 @@ import {
 import {
   addColumnAfter,
   addColumnBefore,
-  addRowAfter,
-  addRowBefore,
+  addRowAfter as pmAddRowAfter,
+  addRowBefore as pmAddRowBefore,
   deleteColumn,
   deleteRow,
   deleteTable,
@@ -844,11 +844,47 @@ export function insertDocumentBlock(kind: InsertBlockKind, view: EditorView): bo
   return true;
 }
 
+function addRowAndFocus(
+  rawCmd: Command,
+  resolveTargetRow: (rect: ReturnType<typeof selectedRect>) => number
+): Command {
+  return (state, dispatch, view) => {
+    if (!isInTable(state)) return false;
+    return rawCmd(
+      state,
+      dispatch
+        ? (tr) => {
+            try {
+              const rect = selectedRect(state);
+              const tablePos = rect.tableStart - 1;
+              const nextTable = tr.doc.nodeAt(tablePos);
+              if (nextTable && nextTable.type === emdeSchema.nodes.table) {
+                const map = TableMap.get(nextTable);
+                const targetRow = Math.max(0, Math.min(resolveTargetRow(rect), map.height - 1));
+                const cellOffset = map.positionAt(targetRow, 0, nextTable);
+                const caretPos = Math.min(rect.tableStart + cellOffset + 2, tr.doc.content.size - 1);
+                tr.setSelection(TextSelection.near(tr.doc.resolve(caretPos)));
+              }
+            } catch {
+              // Preserve default selection if table has irregular merged spans
+            }
+            dispatch(tr.scrollIntoView());
+          }
+        : undefined,
+      view
+    );
+  };
+}
+
+/** Inserts a new table row below the active row and moves caret into column 0 of the new row. */
+export const addRowAfter: Command = addRowAndFocus(pmAddRowAfter, (rect) => rect.bottom);
+
+/** Inserts a new table row above the active row and moves caret into column 0 of the new row. */
+export const addRowBefore: Command = addRowAndFocus(pmAddRowBefore, (rect) => rect.top);
+
 export {
   addColumnAfter,
   addColumnBefore,
-  addRowAfter,
-  addRowBefore,
   deleteColumn,
   deleteRow,
   deleteTable,

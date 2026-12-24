@@ -8,15 +8,18 @@ import { buildImeSafeInputRules } from "@/editor/editorPlugins";
 import {
   adjustHeadingLevel,
   createSelectionWrapPlugin,
+  exitTableToAdjacentBlock,
   handleExitInlineMarkRight,
   handleSmartBackspace,
   handleSmartEnter,
   handleSmartTableTab,
+  handleTableVerticalEscape,
   META_AUTO_OPEN_EDIT,
   META_AUTO_OPEN_LANG_PICKER,
   selectCurrentLine,
   selectCurrentWord,
 } from "@/editor/typoraKeymap";
+import { addRowAfter, addRowBefore } from "@/editor/pmCommands";
 import { matchLanguagePresets } from "@/codeblock/langPicker";
 
 function createTestView(markdown: string): EditorView {
@@ -131,6 +134,74 @@ describe("typoraKeymap & keyboard ergonomics", () => {
     expect(view.state.doc.child(0).childCount).toBe(3);
     // Caret should now sit inside the newly added empty body row cell 0
     expect(view.state.selection.$from.parent.textContent).toBe("");
+    view.destroy();
+  });
+
+  it("relocates caret on Ctrl+Enter (addRowAfter/Before) and exits tables via Enter, ArrowDown/Up, and Shift-Mod-Enter", () => {
+    const view = createTestView("| Offset | Name |\n| --- | --- |\n| +0x00 | GATE |\n| +0x04 | CNT |");
+
+    // 1. Ctrl+Enter (addRowAfter) from row 2 col 1 ("CNT") appends row 3 and moves caret into new empty row col 0
+    const cntPos = view.state.doc.content.size - 4;
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(cntPos))));
+    expect(view.state.selection.$from.parent.textContent).toBe("CNT");
+    expect(addRowAfter(view.state, view.dispatch, view)).toBe(true);
+    expect(view.state.doc.child(0).childCount).toBe(4);
+    expect(view.state.selection.$from.parent.textContent).toBe("");
+
+    // 2. addRowBefore inserts above and moves caret into the newly inserted empty row
+    expect(addRowBefore(view.state, view.dispatch, view)).toBe(true);
+    expect(view.state.doc.child(0).childCount).toBe(5);
+    expect(view.state.selection.$from.parent.textContent).toBe("");
+
+    // 3. Enter on row 1 ("GATE") moves down to row 2 ("CNT") in same column
+    let gatePos = -1;
+    view.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "GATE") gatePos = pos + 2;
+    });
+    expect(gatePos).toBeGreaterThan(0);
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, gatePos)));
+    expect(handleSmartEnter(view.state, view.dispatch, view)).toBe(true);
+    expect(view.state.selection.$from.parent.textContent).toBe("CNT");
+
+    // 4. Enter on the last row of a trailing table exits cleanly by appending a fresh paragraph below
+    const lastCellPos = view.state.doc.content.size - 3;
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(lastCellPos))));
+    expect(view.state.doc.childCount).toBe(1);
+    expect(handleSmartEnter(view.state, view.dispatch, view)).toBe(true);
+    expect(view.state.doc.childCount).toBe(2);
+    expect(view.state.doc.child(1).type.name).toBe("paragraph");
+    expect(view.state.selection.$from.depth).toBe(1);
+
+    // 5. ArrowUp on first row of a leading table prepends a paragraph above and places caret inside it
+    let offsetPos = -1;
+    view.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "Offset") offsetPos = pos + 1;
+    });
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, offsetPos)));
+    expect(handleTableVerticalEscape(-1)(view.state, view.dispatch)).toBe(true);
+    expect(view.state.doc.child(0).type.name).toBe("paragraph");
+    expect(view.state.doc.child(1).type.name).toBe("table");
+    expect(view.state.selection.$from.depth).toBe(1);
+
+    // 6. ArrowDown on last row of a table with an existing paragraph below moves into that paragraph (no duplicate!)
+    const prevChildCount = view.state.doc.childCount;
+    const tableEndCellPos = view.state.doc.child(0).nodeSize + view.state.doc.child(1).nodeSize - 4;
+    view.dispatch(
+      view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(tableEndCellPos)))
+    );
+    expect(handleTableVerticalEscape(1)(view.state, view.dispatch)).toBe(true);
+    expect(view.state.doc.childCount).toBe(prevChildCount);
+    expect(view.state.selection.$from.depth).toBe(1);
+
+    // 7. Shift-Mod-Enter (exitTableToAdjacentBlock(1)) exits from any middle row
+    let midPos = -1;
+    view.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "GATE") midPos = pos + 1;
+    });
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, midPos)));
+    expect(exitTableToAdjacentBlock(1)(view.state, view.dispatch)).toBe(true);
+    expect(view.state.selection.$from.depth).toBe(1);
+
     view.destroy();
   });
 

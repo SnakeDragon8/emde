@@ -107,4 +107,50 @@ describe("Rainbow Brackets & Dashed Vertical Scope Guides", () => {
     expect(sqlRes.byPos.has(sql.indexOf("(["))).toBe(false);
     expect(sqlRes.byPos.get(sql.indexOf("(1"))?.matchPos).toBe(sql.indexOf("2)") + 1);
   });
+
+  it("never misparses Verilog/SystemVerilog sized literals or VHDL attributes as single-quoted strings", () => {
+    // Exact user-reported Verilog case: `14'h0002` + `{13'd0, ..., frame_seq}` must match `{` and `}` cleanly
+    const verilog = [
+      "always @(*) begin",
+      "    if (!rd_en) begin",
+      "        mem_ahb_hrdata = 32'd0;",
+      "    end else begin",
+      "        case (reg_addr)",
+      "            14'h0000: mem_ahb_hrdata = reg_gate_ms;",
+      "            14'h0001: mem_ahb_hrdata = reg_cnt_detect;",
+      "            14'h0002: mem_ahb_hrdata = {13'd0, running, cnt_ovf, data_valid, frame_seq};",
+      "            default:  mem_ahb_hrdata = 32'd0;",
+      "        endcase",
+      "    end",
+      "end",
+    ].join("\n");
+
+    for (const lang of ["verilog", "sv", "systemverilog", "v"]) {
+      const res = scanBracketGuides(verilog, lang);
+      const openBrace = verilog.indexOf("{");
+      const closeBrace = verilog.indexOf("}");
+      expect(res.byPos.get(openBrace)?.matchPos, `${lang} { should match }`).toBe(closeBrace);
+      expect(res.byPos.get(closeBrace)?.unmatched, `${lang} } must not be unmatched`).toBeFalsy();
+      expect(res.byPos.get(closeBrace)?.matchPos).toBe(openBrace);
+      expect(isPosInCommentOrString(verilog, verilog.indexOf("running"), lang)).toBe(false);
+    }
+
+    // SystemVerilog assignment pattern `'{a, b}` and cast `int'(x)`
+    const sv = "logic [7:0] arr [0:1] = '{8'hAA, int'(val)};\n";
+    const svRes = scanBracketGuides(sv, "sv");
+    expect(svRes.byPos.get(sv.indexOf("{"))?.matchPos).toBe(sv.indexOf("}"));
+    expect(svRes.byPos.get(sv.indexOf("(val)"))?.matchPos).toBe(sv.indexOf(")};"));
+
+    // VHDL attribute tick `clk'event` must NOT swallow parens, while `'('` IS skipped
+    const vhdl = "if (clk'event and clk = '1') then ch <= '('; end if;\n";
+    const vhdlRes = scanBracketGuides(vhdl, "vhdl");
+    expect(vhdlRes.byPos.get(vhdl.indexOf("(clk"))?.matchPos).toBe(vhdl.indexOf(") then"));
+    expect(vhdlRes.byPos.has(vhdl.indexOf("'('") + 1)).toBe(false);
+
+    // C preprocessor apostrophe `#warning don't` must NOT swallow following brackets on the line
+    const cPreproc = "#error don't use (x)\nint f(void) { return (1); }\n";
+    const cRes = scanBracketGuides(cPreproc, "c");
+    expect(cRes.byPos.get(cPreproc.indexOf("(x)"))?.matchPos).toBe(cPreproc.indexOf(")\n"));
+    expect(cRes.byPos.get(cPreproc.indexOf("{"))?.matchPos).toBe(cPreproc.lastIndexOf("}"));
+  });
 });

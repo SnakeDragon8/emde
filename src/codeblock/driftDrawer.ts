@@ -1,4 +1,9 @@
 import type { AnchorCheckResult } from "@/types/emde";
+import {
+  asciiDiagramSpanClass,
+  isAsciiDiagramBlock,
+  scanAsciiDiagramLineSpans,
+} from "@/utils/asciiDiagram";
 import { collectCodeScopes, renderHighlightedCodeInto } from "@/utils/syntaxHighlight";
 
 export function renderDriftDrawerInto(
@@ -91,7 +96,8 @@ export function buildPrintSourcePre(
 ): HTMLPreElement {
   const pre = document.createElement("pre");
   pre.className = "emde-print-source is-code-lines";
-  const scope = isCStyle ? collectCodeScopes(fullText) : undefined;
+  const isDiagram = isAsciiDiagramBlock(lang, fullText);
+  const scope = isCStyle && !isDiagram ? collectCodeScopes(fullText) : undefined;
   const lines = fullText.split("\n");
   const frag = document.createDocumentFragment();
   for (let i = 0; i < lines.length; i++) {
@@ -107,7 +113,25 @@ export function buildPrintSourcePre(
     codeEl.className = "emde-print-code";
     const text = lines[i];
     if (text.length > 0) {
-      renderHighlightedCodeInto(codeEl, text, lang || "text", scope);
+      if (isDiagram) {
+        const spans = scanAsciiDiagramLineSpans(text);
+        let cur = 0;
+        for (const sp of spans) {
+          if (sp.from > cur) {
+            codeEl.appendChild(document.createTextNode(text.slice(cur, sp.from)));
+          }
+          const spanEl = document.createElement("span");
+          spanEl.className = asciiDiagramSpanClass(sp.kind);
+          spanEl.textContent = text.slice(sp.from, sp.to);
+          codeEl.appendChild(spanEl);
+          cur = sp.to;
+        }
+        if (cur < text.length) {
+          codeEl.appendChild(document.createTextNode(text.slice(cur)));
+        }
+      } else {
+        renderHighlightedCodeInto(codeEl, text, lang || "text", scope);
+      }
     } else {
       codeEl.textContent = "\u00A0";
     }

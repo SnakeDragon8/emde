@@ -219,10 +219,45 @@
   --emde-font-mono: var(--emde-font-diagram);
   --emde-code-line-height: 1.18;
   --emde-code-font-size: var(--emde-diagram-font-size);
+  --emde-code-font-weight: 400;
 }
 
 .emde-codeblock-wrapper.is-ascii-diagram.is-diagram-fit .emde-cm-host {
   --emde-code-font-size: var(--emde-diagram-fit-size);
+}
+
+/* Compact 96% CJK centered inside exact 2ch (1.20em) cells — zero right-wall drift (<0.1px) */
+.emde-dg-cjk {
+  letter-spacing: calc(2ch - var(--emde-diagram-cjk-em));
+  padding-left: calc((2ch - var(--emde-diagram-cjk-em)) / 2);
+  margin-right: calc((var(--emde-diagram-cjk-em) - 2ch) / 2);
+}
+
+/* Seamless, theme-contrasted geometric bars for Unicode block/shade characters (`█▓▒░`) */
+.emde-dg-blk-full,
+.emde-dg-blk-dark,
+.emde-dg-blk-mid,
+.emde-dg-blk-track {
+  color: transparent;
+  background-repeat: no-repeat;
+  background-size: 100% 68%;
+  background-position: 0 54%;
+}
+
+.emde-dg-blk-full {
+  background-image: linear-gradient(var(--emde-dg-blk-full), var(--emde-dg-blk-full));
+}
+
+.emde-dg-blk-dark {
+  background-image: linear-gradient(var(--emde-dg-blk-dark), var(--emde-dg-blk-dark));
+}
+
+.emde-dg-blk-mid {
+  background-image: linear-gradient(var(--emde-dg-blk-mid), var(--emde-dg-blk-mid));
+}
+
+.emde-dg-blk-track {
+  background-image: linear-gradient(var(--emde-dg-blk-track), var(--emde-dg-blk-track));
 }
 
 .emde-codeblock-wrapper.is-ascii-diagram .cm-editor,
