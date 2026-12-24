@@ -1,4 +1,4 @@
-use crate::workspace::{ensure_emde_layout, normalize_slashes};
+use crate::workspace::ensure_emde_layout;
 use crate::{EmdeError, Result};
 use base64::Engine;
 use chrono::Utc;
@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -27,10 +30,204 @@ const IGNORED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-/// Safely resolve a path inside `workspace_root`, rejecting `..` escapes.
+/// Strip Windows verbatim prefixes (`\\?\UNC\` and `\\?\`), normalize drive-letter casing on
+/// Windows, and resolve `.` / `..` components without popping past path prefixes/roots.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped: String = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    #[cfg(windows)]
+    let cleaned_input = {
+        let mut s = stripped.replace('/', "\\");
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_lowercase() {
+            let upper = (bytes[0] as char).to_ascii_uppercase();
+            s.replace_range(0..1, &upper.to_string());
+        }
+        s
+    };
+    #[cfg(not(windows))]
+    let cleaned_input = stripped;
+
+    let clean_path = Path::new(&cleaned_input);
+    let mut out = PathBuf::new();
+    for comp in clean_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Backward-compatible alias for [`normalize_path`].
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    normalize_path(path)
+}
+
+/// Canonicalize an existing path and strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes.
+pub fn canonical_normalized(path: &Path) -> PathBuf {
+    match fs::canonicalize(path) {
+        Ok(c) => normalize_path(&c),
+        Err(_) => normalize_path(path),
+    }
+}
+
+/// Normalize a path (stripping Windows `\\?\` / `\\?\UNC\` prefixes and lexical `.`/`..`) and
+/// format with POSIX forward slashes for cross-layer DTOs and display paths.
+pub fn normalize_slashes(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    normalize_path(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Atomically write `bytes` to `path` using a unique sibling temporary file + rename so crashes
+/// or concurrent writes never truncate or corrupt user documents or configuration files.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!(".{file_name}.{pid}.{seq}.tmp");
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+        _ => PathBuf::from(&tmp_name),
+    };
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Case-insensitive path-boundary prefix check on Windows, exact component check elsewhere.
+#[cfg(windows)]
+pub fn path_starts_with_norm(path: &Path, prefix: &Path) -> bool {
+    let p_str = path.to_string_lossy().replace('/', "\\");
+    let pre_str = prefix.to_string_lossy().replace('/', "\\");
+    let pre_trim = pre_str.trim_end_matches('\\');
+    if pre_trim.is_empty() {
+        return false;
+    }
+    if p_str.len() < pre_trim.len() {
+        return false;
+    }
+    if !p_str[..pre_trim.len()].eq_ignore_ascii_case(pre_trim) {
+        return false;
+    }
+    p_str.len() == pre_trim.len() || p_str.as_bytes()[pre_trim.len()] == b'\\'
+}
+
+#[cfg(not(windows))]
+pub fn path_starts_with_norm(path: &Path, prefix: &Path) -> bool {
+    path.starts_with(prefix)
+}
+
+/// Case-insensitive path equality on Windows, exact normalized equality elsewhere.
+#[cfg(windows)]
+pub fn paths_equal_norm(a: &Path, b: &Path) -> bool {
+    let a_str = normalize_path(a)
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let b_str = normalize_path(b)
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    a_str.eq_ignore_ascii_case(&b_str)
+}
+
+#[cfg(not(windows))]
+pub fn paths_equal_norm(a: &Path, b: &Path) -> bool {
+    normalize_path(a) == normalize_path(b)
+}
+
+/// Resolve `candidate` to its real canonical target while supporting non-existent leaf paths:
+/// - If `candidate` exists (resolving symlinks/junctions), returns its canonical normalized path.
+/// - Otherwise, rejects dangling symlinks and canonicalizes the nearest existing ancestor before
+///   re-appending the remaining relative tail, ensuring symlinks/junctions can never escape a root.
+fn canonical_resolve_candidate(candidate: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(candidate) {
+        return Some(normalize_path(&canon));
+    }
+    let lex = normalize_path(candidate);
+    if let Ok(canon) = fs::canonicalize(&lex) {
+        return Some(normalize_path(&canon));
+    }
+
+    // Walk up until we reach an existing ancestor, rejecting any dangling symlink along the way.
+    let mut cur = lex.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                // `canonicalize` failed yet symlink metadata exists -> dangling symlink.
+                return None;
+            }
+            let base = match fs::canonicalize(cur) {
+                Ok(c) => normalize_path(&c),
+                Err(_) => return None,
+            };
+            let mut out = base;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(normalize_path(&out));
+        }
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+}
+
+/// Resolve `candidate` and verify via canonical containment that it lies strictly inside at least
+/// one directory in `roots` (protecting against `../`, symlinks, NTFS junctions, and dangling links).
+pub fn resolve_within_roots(roots: &[&Path], candidate: &Path) -> Option<PathBuf> {
+    let resolved = canonical_resolve_candidate(candidate)?;
+    for root in roots {
+        let root_canon = canonical_normalized(root);
+        if path_starts_with_norm(&resolved, &root_canon) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Safely resolve a path inside `workspace_root`, rejecting `..`, symlinks, and junctions that
+/// escape the canonical workspace boundary.
 pub fn resolve_within_workspace(workspace_root: &Path, rel_or_abs: &str) -> Result<PathBuf> {
-    let root_canon = fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root_canon = canonical_normalized(workspace_root);
     let input = Path::new(rel_or_abs);
     let candidate = if input.is_absolute() {
         input.to_path_buf()
@@ -38,29 +235,47 @@ pub fn resolve_within_workspace(workspace_root: &Path, rel_or_abs: &str) -> Resu
         root_canon.join(input)
     };
 
-    let normalized = normalize_lexical(&candidate);
-    let root_norm = normalize_lexical(&root_canon);
-    if !normalized.starts_with(&root_norm) {
+    let Some(resolved) = resolve_within_roots(&[&root_canon], &candidate) else {
         return Err(EmdeError::PathEscape(rel_or_abs.to_string()));
-    }
-    Ok(normalized)
+    };
+    Ok(resolved)
 }
 
-pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let clean_path = Path::new(stripped);
-    let mut out = PathBuf::new();
-    for comp in clean_path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+/// Decode text/source bytes cleanly:
+/// 1. Fast UTF-8 path (stripping UTF-8 BOM if present).
+/// 2. UTF-16 LE / BE BOM decoding.
+/// 3. GB18030 (superset of GBK / GB2312) fallback so Chinese embedded Keil/IAR files are never
+///    dropped or corrupted with U+FFFD replacement characters.
+pub fn decode_text_bytes(bytes: Vec<u8>) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(&bytes[3..]) {
+            return s.to_string();
+        }
+        let (cow, _, _) = encoding_rs::GB18030.decode(&bytes[3..]);
+        return cow.into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return cow.into_owned();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return cow.into_owned();
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let raw = err.into_bytes();
+            let (cow, _, _) = encoding_rs::GB18030.decode(&raw);
+            cow.into_owned()
         }
     }
-    out
+}
+
+/// Read a file from disk using UTF-8 fast path with UTF-16 BOM and GB18030/GBK fallback.
+pub fn read_text_auto_encoding(path: &Path) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(decode_text_bytes(bytes))
 }
 
 /// Compute relative path with forward slashes from `from_dir` to `to_path`.
@@ -105,11 +320,18 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, max_depth: usize) -> Result<V
     let mut dirs = Vec::new();
     let mut files = Vec::new();
 
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
 
         if file_type.is_dir() {
             if IGNORED_DIRS.contains(&name.as_str()) {
@@ -120,7 +342,7 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, max_depth: usize) -> Result<V
             if rel_path == ".emde/cache" {
                 continue;
             }
-            let children = walk_dir(root, &path, depth + 1, max_depth)?;
+            let children = walk_dir(root, &path, depth + 1, max_depth).unwrap_or_default();
             dirs.push(TreeNode {
                 name,
                 path: normalize_slashes(&path),
@@ -148,15 +370,12 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, max_depth: usize) -> Result<V
 
 pub fn read_text_file(workspace_root: &Path, rel_or_abs: &str) -> Result<String> {
     let full = resolve_within_workspace(workspace_root, rel_or_abs)?;
-    Ok(fs::read_to_string(full)?)
+    Ok(read_text_auto_encoding(&full)?)
 }
 
 pub fn write_text_file(workspace_root: &Path, rel_or_abs: &str, content: &str) -> Result<()> {
     let full = resolve_within_workspace(workspace_root, rel_or_abs)?;
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(full, content)?;
+    atomic_write(&full, content.as_bytes())?;
     Ok(())
 }
 
@@ -223,8 +442,8 @@ pub fn rename_workspace_entry(
 
 pub fn delete_workspace_entry(workspace_root: &Path, rel_path: &str) -> Result<()> {
     let target = resolve_within_workspace(workspace_root, rel_path)?;
-    let root_norm = normalize_lexical(workspace_root);
-    if target == root_norm {
+    let root_canon = canonical_normalized(workspace_root);
+    if paths_equal_norm(&target, &root_canon) {
         return Err(EmdeError::InvalidPath("不能删除工作区根目录".to_string()));
     }
     if target.is_dir() {
@@ -251,48 +470,10 @@ pub fn save_pasted_asset(
     ext: &str,
     base64_data: &str,
 ) -> Result<SavedAsset> {
-    let emde_dir = ensure_emde_layout(workspace_root)?;
-    let clean_ext = ext
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
-    let ext_final = if clean_ext.is_empty() {
-        "png".to_string()
-    } else {
-        clean_ext.to_lowercase()
-    };
-
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data.trim())
         .map_err(|e| EmdeError::InvalidPath(format!("Invalid base64 image data: {e}")))?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let hash_hex = format!("{:x}", hasher.finalize());
-    let short_hash = &hash_hex[..8];
-    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-    let file_name = format!("paste_{stamp}_{short_hash}.{ext_final}");
-    let target = emde_dir.join("assets").join(&file_name);
-    fs::write(&target, bytes)?;
-
-    let doc_dir = match current_doc_path {
-        Some(doc) => {
-            let resolved = resolve_within_workspace(workspace_root, doc)?;
-            resolved
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| workspace_root.to_path_buf())
-        }
-        None => workspace_root.to_path_buf(),
-    };
-
-    let markdown_path = relative_posix_path(&doc_dir, &target);
-    Ok(SavedAsset {
-        abs_path: normalize_slashes(&target),
-        markdown_path,
-        file_name,
-    })
+    save_workspace_asset_bytes(workspace_root, current_doc_path, ext, &bytes)
 }
 
 /// Save a pasted/dropped image next to a standalone external `.md` file inside `./assets/`,
@@ -337,7 +518,7 @@ pub fn save_external_asset_bytes(
     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
     let file_name = format!("paste_{stamp}_{short_hash}.{ext_final}");
     let target = assets_dir.join(&file_name);
-    fs::write(&target, bytes)?;
+    atomic_write(&target, bytes)?;
 
     Ok(SavedAsset {
         abs_path: normalize_slashes(&target),
@@ -371,7 +552,7 @@ pub fn save_workspace_asset_bytes(
     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
     let file_name = format!("paste_{stamp}_{short_hash}.{ext_final}");
     let target = emde_dir.join("assets").join(&file_name);
-    fs::write(&target, bytes)?;
+    atomic_write(&target, bytes)?;
 
     let doc_dir = match current_doc_path {
         Some(doc) => {
@@ -439,5 +620,41 @@ mod tests {
         assert!(dir.path().join("docs/sub/b.md").is_file());
         delete_workspace_entry(dir.path(), "docs/sub").unwrap();
         assert!(!dir.path().join("docs/sub").exists());
+        assert!(delete_workspace_entry(dir.path(), ".").is_err());
+    }
+
+    #[test]
+    fn normalizes_verbatim_and_unc_prefixes_and_decodes_gbk() {
+        let unc = normalize_path(Path::new(r"\\?\UNC\fileserver\share\dir\..\file.md"));
+        let unc_str = unc.to_string_lossy();
+        assert!(
+            unc_str.starts_with(r"\\fileserver\share") || unc_str.starts_with("//fileserver/share"),
+            "unexpected UNC normalization: {unc_str}"
+        );
+        assert!(!unc_str.contains("UNC"));
+
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("// 中文注释\nint x = 1;\n");
+        let decoded = decode_text_bytes(gbk_bytes.into_owned());
+        assert!(decoded.contains("中文注释"));
+        assert!(decoded.contains("int x = 1;"));
+    }
+
+    #[test]
+    fn rejects_symlink_escape_for_existing_and_new_targets() {
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+
+        let link_dir = ws.path().join("escape_dir");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(outside.path(), &link_dir).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outside.path(), &link_dir).is_ok();
+
+        if linked {
+            assert!(resolve_within_workspace(ws.path(), "escape_dir/secret.txt").is_err());
+            assert!(resolve_within_workspace(ws.path(), "escape_dir/new_file.md").is_err());
+        }
     }
 }

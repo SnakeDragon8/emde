@@ -35,21 +35,51 @@ pub struct CodeConfig {
     pub default_headers: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Endianness {
+    #[default]
+    Little,
+    Big,
+}
+
+impl Endianness {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Little => "little",
+            Self::Big => "big",
+        }
+    }
+
+    pub fn from_lossy(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("big") || raw.trim().eq_ignore_ascii_case("be") {
+            Self::Big
+        } else {
+            Self::Little
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DefaultAbi {
     #[serde(default = "default_pointer_bits")]
     pub pointer_bits: u8,
-    #[serde(default = "default_endian")]
-    pub endian: String,
+    #[serde(default)]
+    pub endian: Endianness,
+}
+
+impl Default for DefaultAbi {
+    fn default() -> Self {
+        Self {
+            pointer_bits: default_pointer_bits(),
+            endian: Endianness::Little,
+        }
+    }
 }
 
 fn default_pointer_bits() -> u8 {
     32
-}
-
-fn default_endian() -> String {
-    "little".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -131,7 +161,7 @@ pub fn ensure_emde_layout(workspace_root: &Path) -> Result<PathBuf> {
     }
     let gitignore_path = emde_dir.join(".gitignore");
     if !gitignore_path.exists() {
-        fs::write(&gitignore_path, "cache/\n")?;
+        crate::fs::atomic_write(&gitignore_path, b"cache/\n")?;
     }
     Ok(emde_dir)
 }
@@ -152,13 +182,140 @@ pub fn init_workspace_config(workspace_root: &Path) -> Result<WorkspaceDiscovery
             toolchain: None,
         };
         let content = serde_json::to_string_pretty(&config)?;
-        fs::write(&config_path, format!("{content}\n"))?;
+        crate::fs::atomic_write(&config_path, format!("{content}\n").as_bytes())?;
     }
     discover_workspace(workspace_root)
 }
 
 pub fn normalize_slashes(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    crate::fs::normalize_slashes(path)
+}
+
+fn deep_merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(t_map), serde_json::Value::Object(p_map)) => {
+            for (k, v) in p_map {
+                if v.is_null() {
+                    t_map.remove(&k);
+                } else {
+                    deep_merge_json(t_map.entry(k).or_insert(serde_json::Value::Null), v);
+                }
+            }
+        }
+        (slot, replacement) => *slot = replacement,
+    }
+}
+
+/// Atomically patch `.emde/workspace.json` while preserving unknown forward-compatible fields.
+pub fn patch_workspace_config(
+    workspace_root: &Path,
+    patch: serde_json::Value,
+) -> Result<WorkspaceDiscovery> {
+    let emde_dir = ensure_emde_layout(workspace_root)?;
+    let config_path = emde_dir.join("workspace.json");
+    let mut base_json = if config_path.is_file() {
+        let raw = crate::fs::read_text_auto_encoding(&config_path)?;
+        serde_json::from_str::<serde_json::Value>(&raw)?
+    } else {
+        serde_json::to_value(WorkspaceConfig {
+            schema_version: "1.0".to_string(),
+            ..Default::default()
+        })?
+    };
+    deep_merge_json(&mut base_json, patch);
+    // Validate merged config parses cleanly before writing
+    let _: WorkspaceConfig = serde_json::from_value(base_json.clone())?;
+    let serialized = serde_json::to_string_pretty(&base_json)?;
+    crate::fs::atomic_write(&config_path, format!("{serialized}\n").as_bytes())?;
+    discover_workspace(workspace_root)
+}
+
+fn parse_inline_yaml_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let single = trimmed.trim_matches('"').trim_matches('\'').to_string();
+    if single.is_empty() {
+        Vec::new()
+    } else {
+        vec![single]
+    }
+}
+
+/// Merge document-level YAML frontmatter overrides (`projectRoot`, `svdPaths`, `datasheetsDir`,
+/// `pointerBits`, `endian`, `extraArgs`, `defaultHeaders`) onto a workspace base configuration
+/// (per `docs/02-文档格式与扩展协议.md` §2: single-document config overrides workspace defaults).
+pub fn merge_frontmatter_overrides(base: &WorkspaceConfig, frontmatter_yaml: &str) -> WorkspaceConfig {
+    let mut out = base.clone();
+    for raw_line in frontmatter_yaml.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line == "---" {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim().trim_matches('"').trim_matches('\'');
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "projectRoot" => out.project_root = Some(val.to_string()),
+            "datasheetsDir" => {
+                out.hardware
+                    .get_or_insert_with(HardwareConfig::default)
+                    .datasheets_dir = Some(val.to_string());
+            }
+            "svdPaths" | "svd" => {
+                let list = parse_inline_yaml_list(val_raw);
+                if !list.is_empty() {
+                    out.hardware
+                        .get_or_insert_with(HardwareConfig::default)
+                        .svd_paths = list;
+                }
+            }
+            "pointerBits" => {
+                if let Ok(bits) = val.parse::<u8>() {
+                    if bits == 32 || bits == 64 {
+                        out.hardware
+                            .get_or_insert_with(HardwareConfig::default)
+                            .default_abi
+                            .get_or_insert_with(DefaultAbi::default)
+                            .pointer_bits = bits;
+                    }
+                }
+            }
+            "endian" => {
+                out.hardware
+                    .get_or_insert_with(HardwareConfig::default)
+                    .default_abi
+                    .get_or_insert_with(DefaultAbi::default)
+                    .endian = Endianness::from_lossy(val);
+            }
+            "extraArgs" => {
+                let list = parse_inline_yaml_list(val_raw);
+                if !list.is_empty() {
+                    out.code.get_or_insert_with(CodeConfig::default).extra_args = list;
+                }
+            }
+            "defaultHeaders" => {
+                let list = parse_inline_yaml_list(val_raw);
+                if !list.is_empty() {
+                    out.code
+                        .get_or_insert_with(CodeConfig::default)
+                        .default_headers = list;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -209,6 +366,46 @@ mod tests {
         assert_eq!(
             fs::read_to_string(emde_dir.join(".gitignore")).unwrap(),
             "cache/\n"
+        );
+    }
+
+    #[test]
+    fn merges_frontmatter_overrides_and_patches_config_preserving_unknown_fields() {
+        let dir = tempdir().unwrap();
+        let emde_dir = ensure_emde_layout(dir.path()).unwrap();
+        fs::write(
+            emde_dir.join("workspace.json"),
+            r#"{"schemaVersion":"1.0","futureFlag":true,"hardware":{"defaultAbi":{"pointerBits":32,"endian":"little"}}}"#,
+        )
+        .unwrap();
+
+        let patched = patch_workspace_config(
+            dir.path(),
+            serde_json::json!({
+                "projectRoot": "../fw",
+                "hardware": { "defaultAbi": { "endian": "big" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(patched.config.project_root.as_deref(), Some("../fw"));
+        assert_eq!(
+            patched.config.hardware.as_ref().unwrap().default_abi.as_ref().unwrap().endian,
+            Endianness::Big
+        );
+        let raw_after = fs::read_to_string(emde_dir.join("workspace.json")).unwrap();
+        assert!(raw_after.contains("\"futureFlag\": true"));
+
+        let merged = merge_frontmatter_overrides(
+            &patched.config,
+            "pointerBits: 64\nendian: little\nsvdPaths: [\"STM32H7.svd\"]\ndefaultHeaders: [\"Core/Inc/main.h\"]\n",
+        );
+        let abi = merged.hardware.as_ref().unwrap().default_abi.as_ref().unwrap();
+        assert_eq!(abi.pointer_bits, 64);
+        assert_eq!(abi.endian, Endianness::Little);
+        assert_eq!(merged.hardware.as_ref().unwrap().svd_paths, vec!["STM32H7.svd"]);
+        assert_eq!(
+            merged.code.as_ref().unwrap().default_headers,
+            vec!["Core/Inc/main.h"]
         );
     }
 }

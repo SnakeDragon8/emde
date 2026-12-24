@@ -241,11 +241,10 @@ fn is_function_body_fragment(root: Node) -> bool {
             | "goto_statement"
             | "compound_statement"
             | "labeled_statement" => return true,
-            "preproc_if" | "preproc_ifdef" | "preproc_ifndef" | "preproc_else" | "preproc_elif" => {
-                if is_function_body_fragment(child) {
+            "preproc_if" | "preproc_ifdef" | "preproc_ifndef" | "preproc_else" | "preproc_elif"
+                if is_function_body_fragment(child) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -342,10 +341,9 @@ fn extract_declarator_ident<'a>(mut node: Node<'_>, source: &'a [u8]) -> Option<
                 node = node.child_by_field_name("declarator")?;
             }
             _ => {
-                if let Some(d) = node.child_by_field_name("declarator") {
+                {
+                    let d = node.child_by_field_name("declarator")?;
                     node = d;
-                } else {
-                    return None;
                 }
             }
         }
@@ -1023,12 +1021,10 @@ fn collect_preproc_arg_spans<'a>(
             if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X') {
                 i += 2;
                 while i < len {
-                    if bytes[i].is_ascii_hexdigit() || bytes[i] == b'_' {
-                        i += 1;
-                    } else if bytes[i] == b'\''
+                    let is_hex_sep = bytes[i] == b'\''
                         && i + 1 < len
-                        && bytes[i + 1].is_ascii_hexdigit()
-                    {
+                        && bytes[i + 1].is_ascii_hexdigit();
+                    if bytes[i].is_ascii_hexdigit() || bytes[i] == b'_' || is_hex_sep {
                         i += 1;
                     } else {
                         break;
@@ -1052,10 +1048,9 @@ fn collect_preproc_arg_spans<'a>(
             } else if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'b' | b'B') {
                 i += 2;
                 while i < len {
-                    if matches!(bytes[i], b'0' | b'1' | b'_') {
-                        i += 1;
-                    } else if bytes[i] == b'\'' && i + 1 < len && matches!(bytes[i + 1], b'0' | b'1')
-                    {
+                    let is_bin_sep =
+                        bytes[i] == b'\'' && i + 1 < len && matches!(bytes[i + 1], b'0' | b'1');
+                    if matches!(bytes[i], b'0' | b'1' | b'_') || is_bin_sep {
                         i += 1;
                     } else {
                         break;
@@ -1063,9 +1058,9 @@ fn collect_preproc_arg_spans<'a>(
                 }
             } else {
                 while i < len {
-                    if bytes[i].is_ascii_digit() || bytes[i] == b'_' {
-                        i += 1;
-                    } else if bytes[i] == b'\'' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
+                    let is_dec_sep =
+                        bytes[i] == b'\'' && i + 1 < len && bytes[i + 1].is_ascii_digit();
+                    if bytes[i].is_ascii_digit() || bytes[i] == b'_' || is_dec_sep {
                         i += 1;
                     } else {
                         break;
@@ -1074,10 +1069,9 @@ fn collect_preproc_arg_spans<'a>(
                 if i < len && bytes[i] == b'.' && (i + 1 >= len || bytes[i + 1] != b'.') {
                     i += 1;
                     while i < len {
-                        if bytes[i].is_ascii_digit() || bytes[i] == b'_' {
-                            i += 1;
-                        } else if bytes[i] == b'\'' && i + 1 < len && bytes[i + 1].is_ascii_digit()
-                        {
+                        let is_frac_sep =
+                            bytes[i] == b'\'' && i + 1 < len && bytes[i + 1].is_ascii_digit();
+                        if bytes[i].is_ascii_digit() || bytes[i] == b'_' || is_frac_sep {
                             i += 1;
                         } else {
                             break;

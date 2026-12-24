@@ -227,6 +227,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
     anchorRect: DOMRect;
     parentPanelRect: DOMRect;
   } | null>(null);
+  const openSubRef = useRef(openSub);
+  useLayoutEffect(() => {
+    openSubRef.current = openSub;
+  }, [openSub]);
 
   const clearHoverTimer = useCallback(() => {
     if (hoverDelayTimerRef.current) {
@@ -255,7 +259,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
       pointerHistoryRef.current = { x: e.clientX, y: e.clientY };
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "ArrowLeft" && openSub) {
+      if (e.key === "ArrowLeft" && openSubRef.current) {
         e.preventDefault();
         setOpenSub(null);
       }
@@ -270,7 +274,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [menu, onClose, openSub, clearHoverTimer]);
+  }, [menu, onClose, clearHoverTimer]);
 
   useLayoutEffect(() => {
     if (!menu || !rootRef.current) return;

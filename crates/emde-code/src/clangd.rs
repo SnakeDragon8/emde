@@ -41,7 +41,8 @@ pub struct LspDefinitionInfo {
 /// Checks `EMDE_CLANGD_PATH`, `PATH`, standard LLVM/MSYS2/Scoop paths, and JetBrains CLion bundles.
 /// Caches the discovered binary path keyed by `(EMDE_CLANGD_PATH, PATH)` while re-checking `is_file()`.
 pub fn discover_clangd_binary() -> Option<PathBuf> {
-    static CLANGD_BIN_CACHE: OnceLock<Mutex<Option<(String, Option<PathBuf>)>>> = OnceLock::new();
+    type ClangdBinCacheEntry = Option<(String, Option<PathBuf>)>;
+    static CLANGD_BIN_CACHE: OnceLock<Mutex<ClangdBinCacheEntry>> = OnceLock::new();
     let env_key = format!(
         "{}|{}",
         std::env::var("EMDE_CLANGD_PATH").unwrap_or_default(),
@@ -173,6 +174,9 @@ fn discover_windows_clion_clangd() -> Option<PathBuf> {
         }
     }
     for drive in ["C:", "D:", "E:"] {
+        if !Path::new(&format!(r"{drive}\")).is_dir() {
+            continue;
+        }
         for sub in ["Software", "JetBrains", r"Program Files\JetBrains", "Tools", "Dev"] {
             parent_roots.push(PathBuf::from(format!(r"{drive}\{sub}")));
         }
@@ -284,6 +288,58 @@ fn file_uri_to_path(uri: &str) -> String {
     }
 }
 
+/// Normalize a path string into a canonical lookup key for `InactiveReports` so Windows
+/// lowercase drive URIs (`file:///d%3A/...`) match uppercase normalized paths (`D:/...`).
+fn normalize_inactive_key(path: &str) -> String {
+    let norm = emde_core::fs::normalize_path(Path::new(path))
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+/// Classify an incoming JSON-RPC message from `clangd` so server-to-client requests (which carry
+/// BOTH `method` and `id`) can never hijack pending client response channels with a colliding `id`.
+#[derive(Debug, PartialEq, Eq)]
+enum IncomingLspFrame {
+    InactiveRegions,
+    ServerRequest(Value),
+    Notification,
+    ClientResponse(i64),
+    Unknown,
+}
+
+fn classify_incoming_lsp_frame(msg: &Value) -> IncomingLspFrame {
+    if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+        if method == "textDocument/inactiveRegions" {
+            return IncomingLspFrame::InactiveRegions;
+        }
+        if let Some(id) = msg.get("id") {
+            return IncomingLspFrame::ServerRequest(id.clone());
+        }
+        return IncomingLspFrame::Notification;
+    }
+    if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
+        return IncomingLspFrame::ClientResponse(id);
+    }
+    IncomingLspFrame::Unknown
+}
+
+fn write_lsp_payload(stdin: &mut ChildStdin, payload: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_string(payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    stdin.write_all(header.as_bytes())?;
+    stdin.write_all(body.as_bytes())?;
+    stdin.flush()
+}
+
 // clangd publishes inactive ranges asynchronously, including an empty list for
 // an entirely active document. Missing notifications must retain static analysis.
 #[derive(Default)]
@@ -311,7 +367,10 @@ impl InactiveReports {
                 });
             }
         }
-        self.files.lock().ok()?.insert(file_uri_to_path(uri), lines);
+        self.files
+            .lock()
+            .ok()?
+            .insert(normalize_inactive_key(&file_uri_to_path(uri)), lines);
         self.ready.notify_all();
         Some(())
     }
@@ -334,7 +393,7 @@ struct OpenedDocState {
 /// with a valid compile database and available `clangd` executable.
 pub struct ClangdClient {
     child: Child,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     alive: Arc<AtomicBool>,
     next_id: AtomicI64,
     doc_tick: AtomicU64,
@@ -404,6 +463,8 @@ impl ClangdClient {
             .take()
             .ok_or_else(|| "clangd stdout 不可用".to_string())?;
 
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let stdin_reader = Arc::clone(&stdin);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_reader = Arc::clone(&alive);
         let pending: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>> =
@@ -460,12 +521,30 @@ impl ClangdClient {
                     return;
                 }
                 if let Ok(msg) = serde_json::from_slice::<Value>(&body) {
-                    if msg["method"] == "textDocument/inactiveRegions" {
-                        reports.receive(&msg["params"]);
-                    } else if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
-                        if let Some(tx) = pending_reader.lock().ok().and_then(|mut g| g.remove(&id)) {
-                            let _ = tx.send(msg);
+                    match classify_incoming_lsp_frame(&msg) {
+                        IncomingLspFrame::InactiveRegions => {
+                            reports.receive(&msg["params"]);
                         }
+                        IncomingLspFrame::ServerRequest(req_id) => {
+                            if let Ok(mut guard) = stdin_reader.lock() {
+                                if let Some(ref mut writer) = *guard {
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": Value::Null
+                                    });
+                                    let _ = write_lsp_payload(writer, &reply);
+                                }
+                            }
+                        }
+                        IncomingLspFrame::ClientResponse(id) => {
+                            if let Some(tx) =
+                                pending_reader.lock().ok().and_then(|mut g| g.remove(&id))
+                            {
+                                let _ = tx.send(msg);
+                            }
+                        }
+                        IncomingLspFrame::Notification | IncomingLspFrame::Unknown => {}
                     }
                 }
             }
@@ -473,7 +552,7 @@ impl ClangdClient {
 
         let client = Self {
             child,
-            stdin: Mutex::new(Some(stdin)),
+            stdin,
             alive,
             next_id: AtomicI64::new(1),
             doc_tick: AtomicU64::new(1),
@@ -620,66 +699,81 @@ impl ClangdClient {
         let content_hash = fnv1a_64(text.as_bytes());
         let content_len = text.len();
         let tick = self.doc_tick.fetch_add(1, Ordering::Relaxed);
-        let mut versions = self.opened_versions.lock().map_err(|e| e.to_string())?;
-        if let Some(state) = versions.get_mut(&uri) {
-            state.last_used = tick;
-            if state.content_hash == content_hash && state.content_len == content_len {
-                return Ok(uri);
-            }
-            state.version += 1;
-            state.content_hash = content_hash;
-            state.content_len = content_len;
-            let v = state.version;
-            if let Ok(mut files) = self.inactive.files.lock() {
-                files.remove(&file_uri_to_path(&uri));
-            }
-            self.send_notification(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": { "uri": uri, "version": v },
-                    "wantDiagnostics": true,
-                    "contentChanges": [{ "text": text }]
-                }),
-            )?;
-        } else {
-            if versions.len() >= MAX_OPENED_DOCS {
-                if let Some(oldest_uri) = versions
-                    .iter()
-                    .min_by_key(|(_, st)| st.last_used)
-                    .map(|(u, _)| u.clone())
-                {
-                    versions.remove(&oldest_uri);
-                    if let Ok(mut files) = self.inactive.files.lock() {
-                        files.remove(&file_uri_to_path(&oldest_uri));
-                    }
-                    let _ = self.send_notification(
-                        "textDocument/didClose",
-                        json!({
-                            "textDocument": { "uri": oldest_uri }
-                        }),
-                    );
+        let mut evict_uri: Option<String> = None;
+        let pending_action: Option<(bool, i32)> = {
+            let mut versions = self.opened_versions.lock().map_err(|e| e.to_string())?;
+            if let Some(state) = versions.get_mut(&uri) {
+                state.last_used = tick;
+                if state.content_hash == content_hash && state.content_len == content_len {
+                    None
+                } else {
+                    state.version += 1;
+                    state.content_hash = content_hash;
+                    state.content_len = content_len;
+                    Some((false, state.version))
                 }
-            }
-            versions.insert(
-                uri.clone(),
-                OpenedDocState {
-                    version: 1,
-                    content_hash,
-                    content_len,
-                    last_used: tick,
-                },
-            );
-            self.send_notification(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": language_id,
-                        "version": 1,
-                        "text": text
+            } else {
+                if versions.len() >= MAX_OPENED_DOCS {
+                    if let Some(oldest_uri) = versions
+                        .iter()
+                        .min_by_key(|(_, st)| st.last_used)
+                        .map(|(u, _)| u.clone())
+                    {
+                        versions.remove(&oldest_uri);
+                        evict_uri = Some(oldest_uri);
                     }
+                }
+                versions.insert(
+                    uri.clone(),
+                    OpenedDocState {
+                        version: 1,
+                        content_hash,
+                        content_len,
+                        last_used: tick,
+                    },
+                );
+                Some((true, 1))
+            }
+        };
+
+        if let Some(oldest_uri) = evict_uri {
+            if let Ok(mut files) = self.inactive.files.lock() {
+                files.remove(&normalize_inactive_key(&file_uri_to_path(&oldest_uri)));
+            }
+            let _ = self.send_notification(
+                "textDocument/didClose",
+                json!({
+                    "textDocument": { "uri": oldest_uri }
                 }),
-            )?;
+            );
+        }
+
+        if let Some((is_open, version)) = pending_action {
+            if is_open {
+                self.send_notification(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": language_id,
+                            "version": version,
+                            "text": text
+                        }
+                    }),
+                )?;
+            } else {
+                if let Ok(mut files) = self.inactive.files.lock() {
+                    files.remove(&normalize_inactive_key(&file_uri_to_path(&uri)));
+                }
+                self.send_notification(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": uri, "version": version },
+                        "wantDiagnostics": true,
+                        "contentChanges": [{ "text": text }]
+                    }),
+                )?;
+            }
         }
         Ok(uri)
     }
@@ -694,7 +788,7 @@ impl ClangdClient {
             return None;
         }
         let uri = self.sync_document(file_path, language, text).ok()?;
-        let path = file_uri_to_path(&uri);
+        let path = normalize_inactive_key(&file_uri_to_path(&uri));
         let reports = self.inactive.files.lock().ok()?;
         let cached = reports.contains_key(&path);
         let (reports, _) = self
@@ -823,10 +917,9 @@ fn parse_hover_response(resp: &Value) -> Option<LspHoverInfo> {
     let contents = result.get("contents")?;
     let text = if let Some(val) = contents.get("value").and_then(|v| v.as_str()) {
         val.to_string()
-    } else if let Some(s) = contents.as_str() {
-        s.to_string()
     } else {
-        return None;
+        let s = contents.as_str()?;
+        s.to_string()
     };
     if text.trim().is_empty() {
         None
@@ -920,7 +1013,7 @@ mod tests {
     fn inactive_reports_are_per_file_and_use_inclusive_one_based_lines() {
         let reports = InactiveReports::default();
         let mut params = json!({
-            "textDocument": {"uri":"file:///D%3A/src/a.c"},
+            "textDocument": {"uri":"file:///d%3A/src/a.c"},
             "regions":[
                 {"start":{"line":1,"character":0},"end":{"line":3,"character":0}},
                 {"start":{"line":5,"character":0},"end":{"line":5,"character":6}}
@@ -931,10 +1024,36 @@ mod tests {
         params["regions"] = json!([]);
         reports.receive(&params).unwrap();
         let files = reports.files.lock().unwrap();
-        let lines = &files["D:/src/a.c"];
+        let key_a = normalize_inactive_key("D:/src/a.c");
+        let key_b = normalize_inactive_key("d:/src/b.c");
+        let lines = &files[&key_a];
         assert_eq!((lines[0].start_line, lines[0].end_line), (2, 3));
         assert_eq!((lines[1].start_line, lines[1].end_line), (6, 6));
-        assert!(files["D:/src/b.c"].is_empty());
+        assert!(files[&key_b].is_empty());
+    }
+
+    #[test]
+    fn classifies_server_requests_separately_from_client_responses() {
+        let server_req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "window/workDoneProgress/create",
+            "params": { "token": "bg" }
+        });
+        assert_eq!(
+            classify_incoming_lsp_frame(&server_req),
+            IncomingLspFrame::ServerRequest(json!(7))
+        );
+
+        let client_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": { "contents": "int x" }
+        });
+        assert_eq!(
+            classify_incoming_lsp_frame(&client_resp),
+            IncomingLspFrame::ClientResponse(7)
+        );
     }
 
     #[test]

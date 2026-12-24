@@ -22,6 +22,7 @@ import {
 import { DiagramEmbedNodeView } from "@/viewers/DiagramEmbedNodeView";
 import { MathNodeView } from "@/viewers/MathNodeView";
 import { FrontmatterNodeView, HtmlCommentNodeView } from "@/viewers/MetadataNodeView";
+import { parseImageFragment } from "./markdownRoundtrip";
 import { emdeSchema } from "./schema";
 
 export interface EmdeNodeViewDeps {
@@ -90,11 +91,18 @@ export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, Node
       };
       const apply = (n: PMNode) => {
         currentRaw = String(n.attrs.src || "");
-        currentResolved = bridge.resolveAssetUrl(deps.getDocKey(), currentRaw);
+        const route = parseImageFragment(currentRaw);
+        currentResolved = bridge.resolveAssetUrl(deps.getDocKey(), route.baseSrc);
         currentAdaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${currentRaw}`);
         img.src = currentResolved;
         img.setAttribute("data-raw-src", currentRaw);
         img.setAttribute("data-adapt-key", currentAdaptKey);
+        img.setAttribute("data-emde-fragment-kind", route.kind);
+        if (route.kind === "annotation") {
+          img.setAttribute("data-emde-ann", route.annFile);
+        } else {
+          img.removeAttribute("data-emde-ann");
+        }
         img.alt = String(n.attrs.alt || "");
         if (n.attrs.title) img.title = String(n.attrs.title);
         else img.removeAttribute("title");

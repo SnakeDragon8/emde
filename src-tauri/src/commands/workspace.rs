@@ -1,5 +1,8 @@
 use crate::commands::desktop::canonical_clean;
-use crate::state::{current_config, current_root, resolve_project_root, AppState};
+use crate::state::{
+    bump_epoch, current_config, current_epoch, current_root, resolve_extra_watch_dirs,
+    resolve_project_root, AppState,
+};
 use emde_code::cache::invalidate_workspace;
 use emde_core::diagram::{
     extract_html_diagram as core_extract_diagram, read_diagram_source as core_read_diagram,
@@ -42,7 +45,85 @@ fn collect_tree_files(nodes: &[TreeNode], out: &mut Vec<String>) {
 
 fn is_markdown_rel_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown")
+    lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".mdown")
+        || lower.ends_with(".mkd")
+        || lower.ends_with(".mkdn")
+        || lower.ends_with(".mdwn")
+}
+
+fn spawn_workspace_watcher(
+    app: AppHandle,
+    ws_root: PathBuf,
+    extra_watch_dirs: Vec<PathBuf>,
+    epoch: u64,
+) {
+    std::thread::spawn(move || {
+        let app_emit = app.clone();
+        let ws_root_cb = ws_root.clone();
+        let watched_extra_cb = extra_watch_dirs.clone();
+        let started = WorkspaceWatcher::start(ws_root.clone(), extra_watch_dirs, move |ev| {
+            let st = app_emit.state::<AppState>();
+            if current_epoch(&st) != epoch {
+                return;
+            }
+            // Only invalidate C/C++ file & macro caches when source, IDE project, or config actually changed;
+            // saving a `.md` document must never evict thousands of cached firmware ASTs.
+            if !ev.source_paths.is_empty() || ev.config_changed || ev.ide_project_changed {
+                invalidate_workspace(&ws_root_cb);
+                for dir in &watched_extra_cb {
+                    invalidate_workspace(dir);
+                }
+            }
+            if ev.ide_project_changed {
+                if let Ok(mut ci_g) = st.compile_info.lock() {
+                    *ci_g = None;
+                }
+                if let Ok(mut cl_g) = st.clangd.lock() {
+                    *cl_g = None;
+                }
+            }
+            if ev.config_changed {
+                let mut watch_dirs_changed = false;
+                let mut next_watch_dirs = Vec::new();
+                if let Ok(disc) = discover_workspace(&ws_root_cb) {
+                    next_watch_dirs = resolve_extra_watch_dirs(&ws_root_cb, &disc.config);
+                    watch_dirs_changed = next_watch_dirs != watched_extra_cb;
+                    for dir in &next_watch_dirs {
+                        invalidate_workspace(dir);
+                    }
+                    if let Ok(mut cfg_g) = st.workspace_config.lock() {
+                        *cfg_g = disc.config;
+                    }
+                }
+                if let Ok(mut ci_g) = st.compile_info.lock() {
+                    *ci_g = None;
+                }
+                if let Ok(mut cl_g) = st.clangd.lock() {
+                    *cl_g = None;
+                }
+                if watch_dirs_changed {
+                    spawn_workspace_watcher(
+                        app_emit.clone(),
+                        ws_root_cb.clone(),
+                        next_watch_dirs,
+                        epoch,
+                    );
+                }
+            }
+            let _ = app_emit.emit("emde:fs-change", ev);
+        })
+        .ok();
+        if let Some(watcher) = started {
+            let st = app.state::<AppState>();
+            if current_epoch(&st) == epoch {
+                if let Ok(mut w_guard) = st.watcher.lock() {
+                    *w_guard = Some(watcher);
+                }
+            }
+        }
+    });
 }
 
 fn activate_workspace_inner(
@@ -56,7 +137,9 @@ fn activate_workspace_inner(
     }
     let discovery = discover_workspace(&input).map_err(|e| e.to_string())?;
     let ws_root = PathBuf::from(&discovery.workspace_root);
-    let extra_proj = resolve_project_root(&ws_root, &discovery.config);
+    let extra_watch_dirs = resolve_extra_watch_dirs(&ws_root, &discovery.config);
+
+    let epoch = bump_epoch(state);
 
     let prev_root = state.workspace_root.lock().ok().and_then(|g| g.clone());
     let prev_cfg = current_config(state);
@@ -67,8 +150,8 @@ fn activate_workspace_inner(
         }
     }
     invalidate_workspace(&ws_root);
-    if let Some(ref proj) = extra_proj {
-        invalidate_workspace(proj);
+    for dir in &extra_watch_dirs {
+        invalidate_workspace(dir);
     }
 
     {
@@ -79,7 +162,7 @@ fn activate_workspace_inner(
         let mut guard = state.workspace_config.lock().map_err(|e| e.to_string())?;
         *guard = discovery.config.clone();
     }
-    // Reset cached compile database, clangd, and previous watcher on workspace switch (strict cold-start!)
+    // Reset cached compile database, clangd, binary buffers, and previous watcher on workspace switch (strict cold-start!)
     if let Ok(mut g) = state.compile_info.lock() {
         *g = None;
     }
@@ -89,66 +172,19 @@ fn activate_workspace_inner(
     if let Ok(mut w_guard) = state.watcher.lock() {
         *w_guard = None;
     }
+    if let Ok(mut b_guard) = state.binary_buffers.lock() {
+        b_guard.clear();
+    }
+    if let Ok(mut s_guard) = state.svd_index.lock() {
+        s_guard.clear();
+    }
+    if let Ok(mut h_guard) = state.hw_status.lock() {
+        *h_guard = None;
+    }
 
     // Start debounced filesystem watcher off the critical boot path so slow OS recursive watch
     // registration never delays initial workspace opening and first document paint.
-    let app_bg = app.clone();
-    let ws_root_bg = ws_root.clone();
-    std::thread::spawn(move || {
-        let app_emit = app_bg.clone();
-        let ws_root_cb = ws_root_bg.clone();
-        let extra_proj_cb = extra_proj.clone();
-        let started = WorkspaceWatcher::start(ws_root_bg.clone(), extra_proj, move |ev| {
-            invalidate_workspace(&ws_root_cb);
-            if let Some(ref proj) = extra_proj_cb {
-                invalidate_workspace(proj);
-            }
-            if ev.config_changed {
-                let st = app_emit.state::<AppState>();
-                let still_same = st
-                    .workspace_root
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .as_deref()
-                    == Some(ws_root_cb.as_path());
-                if still_same {
-                    if let Ok(disc) = discover_workspace(&ws_root_cb) {
-                        let new_proj = resolve_project_root(&ws_root_cb, &disc.config);
-                        if let Some(ref np) = new_proj {
-                            invalidate_workspace(np);
-                        }
-                        if let Ok(mut cfg_g) = st.workspace_config.lock() {
-                            *cfg_g = disc.config;
-                        }
-                    }
-                    if let Ok(mut ci_g) = st.compile_info.lock() {
-                        *ci_g = None;
-                    }
-                    if let Ok(mut cl_g) = st.clangd.lock() {
-                        *cl_g = None;
-                    }
-                }
-            }
-            let _ = app_emit.emit("emde:fs-change", ev);
-        })
-        .ok();
-        if let Some(watcher) = started {
-            let st = app_bg.state::<AppState>();
-            let still_same = st
-                .workspace_root
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .as_deref()
-                == Some(ws_root_bg.as_path());
-            if still_same {
-                if let Ok(mut w_guard) = st.watcher.lock() {
-                    *w_guard = Some(watcher);
-                }
-            }
-        }
-    });
+    spawn_workspace_watcher(app.clone(), ws_root.clone(), extra_watch_dirs, epoch);
 
     Ok((discovery, ws_root))
 }
@@ -169,6 +205,13 @@ pub async fn open_workspace(
 
 /// Single-roundtrip workspace bootstrap: opens workspace, lists tree, and pre-reads initial tab files
 /// in one Rust invocation instead of 3+ sequential cold-start IPC roundtrips.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum WorkspaceBundleResponse {
+    Loaded(Box<WorkspaceBundle>),
+    SkippedPendingLaunch,
+}
+
 #[tauri::command]
 pub async fn open_workspace_bundle(
     path: String,
@@ -176,7 +219,7 @@ pub async fn open_workspace_bundle(
     fallback_if_empty: Option<bool>,
     skip_if_pending_launch: Option<bool>,
     app: AppHandle,
-) -> Result<WorkspaceBundle, String> {
+) -> Result<WorkspaceBundleResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         if skip_if_pending_launch.unwrap_or(false) {
@@ -186,7 +229,7 @@ pub async fn open_workspace_bundle(
                 .map(|g| !g.is_empty())
                 .unwrap_or(false);
             if has_pending {
-                return Err("PENDING_LAUNCH".to_string());
+                return Ok(WorkspaceBundleResponse::SkippedPendingLaunch);
             }
         }
         let (discovery, ws_root) = activate_workspace_inner(&app, &state, &path)?;
@@ -227,11 +270,11 @@ pub async fn open_workspace_bundle(
             }
         }
 
-        Ok(WorkspaceBundle {
+        Ok(WorkspaceBundleResponse::Loaded(Box::new(WorkspaceBundle {
             discovery,
             tree,
             files,
-        })
+        })))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -447,8 +490,7 @@ pub async fn read_external_file(app: AppHandle, abs_path: String) -> Result<Stri
         let state = app.state::<AppState>();
         register_external_parent(&state, &clean);
         let bytes = std::fs::read(&clean).map_err(|e| format!("读取文件失败：{e}"))?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+        Ok(emde_core::fs::decode_text_bytes(bytes))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -462,10 +504,8 @@ pub async fn write_external_file(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(abs_path.trim());
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建父目录：{e}"))?;
-        }
-        std::fs::write(&p, content.as_bytes()).map_err(|e| format!("写入文件失败：{e}"))?;
+        emde_core::fs::atomic_write(&p, content.as_bytes())
+            .map_err(|e| format!("写入文件失败：{e}"))?;
         let clean = canonical_clean(&p);
         let state = app.state::<AppState>();
         register_external_parent(&state, &clean);

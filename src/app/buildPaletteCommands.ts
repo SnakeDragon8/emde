@@ -29,6 +29,7 @@ export interface PaletteCommandDeps {
   autoSaveEnabled: boolean;
   onNewUntitled: () => void;
   onOpenFileDialog: () => void;
+  onReopenClosedTab?: () => void;
   onSave: () => void;
   onSaveAs: () => void;
   onRevealActiveInExplorer?: () => void;
@@ -88,6 +89,19 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       shortcut: modKey("O"),
       run: d.onOpenFileDialog,
     },
+    ...(d.onReopenClosedTab
+      ? [
+          {
+            id: "cmd-reopen-closed-tab",
+            label: "重新打开已关闭的标签页",
+            category: "command" as const,
+            group: "文档",
+            keywords: "reopen closed tab undo chongxin dakai guanbi biaoqian",
+            shortcut: modKey("Shift+T"),
+            run: d.onReopenClosedTab,
+          },
+        ]
+      : []),
     {
       id: "cmd-save",
       label: "保存文档",

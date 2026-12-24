@@ -298,7 +298,7 @@ export function handleProseContextMenu(
         });
       }
     }
-    if (activeChip.kind === "source_anchor" && chipNode) {
+    if (activeChip.kind === "source_anchor" && chipNode && !deps.readOnly) {
       const rawComment = String(chipNode.attrs.content || "");
       const meta = parseSourceAnchorMeta(rawComment);
       const isDrifted = Boolean(
@@ -331,39 +331,51 @@ export function handleProseContextMenu(
       });
     }
 
+    const canPrimaryAction =
+      !deps.readOnly || activeChip.kind === "image" || activeChip.kind === "source_anchor";
     const chipItems = buildChipContextMenu({
+      readOnly: deps.readOnly,
       copyLabel: "复制",
       editLabel,
       onCopy: () => {
         copyActiveChip(v);
         v.focus();
       },
-      onCut: () => {
-        copyActiveChip(v);
-        v.dispatch(v.state.tr.delete(activeChip.from, activeChip.to));
-        v.focus();
-      },
-      onEdit: () => {
-        if (activeChip.kind === "source_anchor" && chipNode) {
-          deps.onInspectSourceAnchor(String(chipNode.attrs.content || ""));
-          return;
-        }
-        if (activeChip.kind === "image" && chipNode) {
-          const rawSrc = String(chipNode.attrs.src || "");
-          if (rawSrc) {
-            const resolved = bridge.resolveAssetUrl(deps.getDocKey(), rawSrc);
-            const adaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${rawSrc}`);
-            deps.onOpenLightbox?.(resolved, String(chipNode.attrs.alt || ""), rawSrc, adaptKey);
+      onCut: deps.readOnly
+        ? undefined
+        : () => {
+            if (!v.editable) return;
+            copyActiveChip(v);
+            v.dispatch(v.state.tr.delete(activeChip.from, activeChip.to));
+            v.focus();
+          },
+      onEdit: canPrimaryAction
+        ? () => {
+            if (activeChip.kind === "source_anchor" && chipNode) {
+              deps.onInspectSourceAnchor(String(chipNode.attrs.content || ""));
+              return;
+            }
+            if (activeChip.kind === "image" && chipNode) {
+              const rawSrc = String(chipNode.attrs.src || "");
+              if (rawSrc) {
+                const resolved = bridge.resolveAssetUrl(deps.getDocKey(), rawSrc);
+                const adaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${rawSrc}`);
+                deps.onOpenLightbox?.(resolved, String(chipNode.attrs.alt || ""), rawSrc, adaptKey);
+              }
+              return;
+            }
+            if (deps.readOnly || !v.editable) return;
+            const domNode = v.nodeDOM(activeChip.from) as HTMLElement | null;
+            domNode?.dispatchEvent(new CustomEvent("emde-open-edit"));
           }
-          return;
-        }
-        const domNode = v.nodeDOM(activeChip.from) as HTMLElement | null;
-        domNode?.dispatchEvent(new CustomEvent("emde-open-edit"));
-      },
-      onDelete: () => {
-        v.dispatch(v.state.tr.delete(activeChip.from, activeChip.to));
-        v.focus();
-      },
+        : undefined,
+      onDelete: deps.readOnly
+        ? undefined
+        : () => {
+            if (!v.editable) return;
+            v.dispatch(v.state.tr.delete(activeChip.from, activeChip.to));
+            v.focus();
+          },
       extras,
     });
 

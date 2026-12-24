@@ -214,8 +214,8 @@
   opacity: 0.6;
 }
 
-.emde-tab-close:hover {
-  opacity: 1 !important;
+.emde-tab .emde-tab-close:hover {
+  opacity: 1;
   background: var(--emde-bg-hover);
 }
 
@@ -270,9 +270,7 @@
 }
 
 .emde-more-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
+  position: fixed;
   width: 232px;
   padding: 5px;
   border-radius: 10px;
@@ -281,7 +279,7 @@
   backdrop-filter: blur(16px) saturate(1.25);
   -webkit-backdrop-filter: blur(16px) saturate(1.25);
   box-shadow: var(--emde-shadow-popover);
-  z-index: 55;
+  z-index: var(--emde-z-dropdown);
   display: flex;
   flex-direction: column;
   gap: 1px;

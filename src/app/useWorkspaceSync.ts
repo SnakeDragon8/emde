@@ -23,6 +23,7 @@ import type {
   WorkspaceDiscovery,
 } from "@/types/emde";
 import { generateStaticFallbackPng } from "@/viewers/htmlSandboxUtils";
+import { PROOFREAD_DEBOUNCE_MS } from "./appPrefs";
 import type { PushLogFn, PushToastFn } from "./usePreferencesAndToasts";
 
 export interface UseWorkspaceSyncOptions {
@@ -43,6 +44,7 @@ export interface UseWorkspaceSyncOptions {
   lastDiskMtimeRef: React.MutableRefObject<Map<string, number>>;
   editorHandleRef: React.MutableRefObject<ProseMirrorEditorHandle | null>;
   sourceHandleRef: React.MutableRefObject<SourceEditorHandle | null>;
+  notifyExternalConflictChange?: () => void;
   setTree: React.Dispatch<React.SetStateAction<TreeNode[]>>;
   setTabs: React.Dispatch<React.SetStateAction<OpenTab[]>>;
   setActiveTabId: React.Dispatch<React.SetStateAction<string | null>>;
@@ -73,6 +75,7 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     lastDiskMtimeRef,
     editorHandleRef,
     sourceHandleRef,
+    notifyExternalConflictChange,
     setTree,
     setTabs,
     setActiveTabId,
@@ -128,10 +131,10 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     }
   }, [isSourceFile]);
 
-  // Load persisted F8 highlights for the active tab
+  // Load persisted F8 highlights for the active tab (keyed strictly by authoritative `tab.id`)
   useEffect(() => {
     setF8Highlights([]);
-    if (!activeTabId) return;
+    if (!activeTabId || activeTab?.isUntitled) return;
     let cancelled = false;
     void bridge
       .loadF8Highlights(activeTabId)
@@ -142,12 +145,11 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     return () => {
       cancelled = true;
     };
-  }, [root, activeTabId]);
+  }, [root, activeTabId, activeTab?.isUntitled]);
 
   const handleToggleF8Term = useCallback((term: string, clearOnly: boolean) => {
     const curTab = activeTabRef.current;
     if (!curTab) return;
-    const relPath = curTab.relPath;
     const prev = f8HighlightsRef.current;
     const existingIdx = prev.findIndex((e) => e.term === term);
     let next: F8HighlightEntry[];
@@ -171,7 +173,9 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     }
     f8HighlightsRef.current = next;
     setF8Highlights(next);
-    void bridge.saveF8Highlights(relPath, next);
+    if (!curTab.isUntitled) {
+      void bridge.saveF8Highlights(curTab.id, next);
+    }
   }, [activeTabRef]);
 
   const handleClearAllF8 = useCallback(() => {
@@ -179,7 +183,9 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     if (!curTab) return;
     f8HighlightsRef.current = [];
     setF8Highlights([]);
-    void bridge.saveF8Highlights(curTab.relPath, []);
+    if (!curTab.isUntitled) {
+      void bridge.saveF8Highlights(curTab.id, []);
+    }
   }, [activeTabRef]);
 
   // Proofread scanner
@@ -202,7 +208,7 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
 
   useEffect(() => {
     if (viewMode !== "proofread") return;
-    const timer = window.setTimeout(runProofread, 150);
+    const timer = window.setTimeout(runProofread, PROOFREAD_DEBOUNCE_MS);
     return () => {
       ++proofreadSeqRef.current;
       window.clearTimeout(timer);
@@ -218,14 +224,20 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
         if (!tab.externalPath && !tab.isUntitled) {
           void bridge.recordDocSnapshot(path, tab.content, "external");
         }
+        if (activeTabRef.current?.id === tab.id) {
+          activeTabRef.current = { ...activeTabRef.current, content: fresh, savedContent: fresh, dirty: false };
+        }
         setTabs((prev) =>
-          prev.map((t) => (t === tab ? { ...t, content: fresh, savedContent: fresh } : t))
+          prev.map((t) =>
+            t.id === tab.id ? { ...t, content: fresh, savedContent: fresh, dirty: false } : t
+          )
         );
         pushLog("watch", "热更新 " + path);
         return;
       }
       if (pendingExternalRef.current.get(path) === fresh) return;
       pendingExternalRef.current.set(path, fresh);
+      notifyExternalConflictChange?.();
       if (!tab.externalPath && !tab.isUntitled) {
         void bridge.recordDocSnapshot(path, fresh, "external");
       }
@@ -248,7 +260,7 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
         },
       });
     },
-    [pendingExternalRef, pushLog, pushToast, setActiveTabId, setTabs, tabsRef, writesRef]
+    [notifyExternalConflictChange, pendingExternalRef, pushLog, pushToast, setActiveTabId, setTabs, tabsRef, writesRef]
   );
 
   // Reader-first external file hot-reload (focus check + 3s poll ONLY for external loose files)
@@ -452,7 +464,6 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     void bridge
       .onWorkspaceFsChange((ev) => {
         if (!active) return;
-        const curTab = activeTabRef.current;
         if (ev.sourcePaths.length > 0) {
           projectRequests.clear();
           clearCtrlPeekCache();
@@ -465,17 +476,28 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
             void refreshWorkspaceSymbols(true);
           }
         }
-        if (
-          curTab &&
-          !writesRef.current.has(curTab.relPath) &&
-          (ev.docPaths.includes(curTab.relPath) || ev.sourcePaths.includes(curTab.relPath))
-        ) {
-          const path = curTab.relPath;
+        const affectedTabs = tabsRef.current.filter(
+          (t) =>
+            !t.isUntitled &&
+            !t.externalPath &&
+            !writesRef.current.has(t.relPath) &&
+            (ev.docPaths.includes(t.relPath) || ev.sourcePaths.includes(t.relPath))
+        );
+        for (const target of affectedTabs) {
+          const path = target.relPath;
+          const targetId = target.id;
           void Promise.all([bridge.readMarkdownFile(path), bridge.statFile(path)])
             .then(([fresh, stat]) => {
-              if (!active || activeTabRef.current !== curTab) return;
-              if (stat.exists) lastDiskMtimeRef.current.set(path, stat.mtimeMs);
-              receiveExternal(curTab, fresh);
+              if (!active) return;
+              const latest =
+                activeTabRef.current?.id === targetId
+                  ? activeTabRef.current
+                  : tabsRef.current.find((t) => t.id === targetId);
+              if (!latest) return;
+              if (stat.exists && stat.mtimeMs > 0) {
+                lastDiskMtimeRef.current.set(path, stat.mtimeMs);
+              }
+              receiveExternal(latest, fresh);
             })
             .catch(() => {
               /* An editor may replace the file via a temporary rename. */
@@ -501,20 +523,82 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     writesRef,
   ]);
 
+  const handleOpenExternalConflict = useCallback(
+    (explicitTab?: OpenTab) => {
+      editorHandleRef.current?.flushPendingChanges();
+      const target = explicitTab ?? activeTabRef.current;
+      if (!target || target.isUntitled) return;
+      const latest =
+        activeTabRef.current?.id === target.id
+          ? activeTabRef.current
+          : tabsRef.current.find((t) => t.id === target.id) ?? target;
+      const path = latest.externalPath ?? latest.relPath;
+      const diskContent = pendingExternalRef.current.get(path);
+      if (diskContent === undefined) return;
+      setActiveTabId(latest.id);
+      setHunkReview({
+        kind: "external",
+        tabId: latest.id,
+        docRelPath: path,
+        localContent: latest.content,
+        diskContent,
+      });
+    },
+    [activeTabRef, editorHandleRef, pendingExternalRef, setActiveTabId, tabsRef]
+  );
+
+  const handleKeepLocalExternal = useCallback(() => {
+    if (!hunkReview || hunkReview.kind !== "external") return;
+    pendingExternalRef.current.delete(hunkReview.docRelPath);
+    notifyExternalConflictChange?.();
+    setHunkReview(null);
+    pushToast("已保留本地内容（按 Ctrl+S 或自动保存将写入磁盘）", { tone: "info", ms: 3200 });
+  }, [hunkReview, notifyExternalConflictChange, pendingExternalRef, pushToast]);
+
   const handleApplyHunkMergedContent = useCallback(
     (nextContent: string, toastMessage: string) => {
       if (!activeTab || activeTabRef.current?.id !== activeTab.id || hunkReview?.tabId !== activeTab.id) {
         return;
       }
-      pendingExternalRef.current.delete(activeTab.externalPath ?? activeTab.relPath);
+      const path = activeTab.externalPath ?? activeTab.relPath;
+      pendingExternalRef.current.delete(path);
+      notifyExternalConflictChange?.();
+      const normalized =
+        isSourceFile && activeTab.content.includes("\r\n")
+          ? nextContent.replace(/\r?\n/g, "\r\n")
+          : nextContent;
+
+      // Sync baseline `savedContent` to the latest disk content on external merge so "全部接受"
+      // marks the tab clean immediately without triggering a redundant rewrite, while Ctrl+Z still
+      // reverts back to local edits and flips dirty back to true.
+      if (hunkReview.kind === "external") {
+        const diskBaseline =
+          isSourceFile && activeTab.content.includes("\r\n")
+            ? hunkReview.diskContent.replace(/\r?\n/g, "\r\n")
+            : hunkReview.diskContent;
+        const syncBaseline = (prev: OpenTab[]) =>
+          prev.map((t) =>
+            t.id === activeTab.id
+              ? { ...t, savedContent: diskBaseline, dirty: t.content !== diskBaseline }
+              : t
+          );
+        tabsRef.current = syncBaseline(tabsRef.current);
+        if (activeTabRef.current?.id === activeTab.id) {
+          activeTabRef.current = {
+            ...activeTabRef.current,
+            savedContent: diskBaseline,
+            dirty: activeTabRef.current.content !== diskBaseline,
+          };
+        }
+        setTabs(syncBaseline);
+      }
+
       if (editorMode === "wysiwyg" && editorHandleRef.current) {
         editorHandleRef.current.applyMarkdownUndoable(nextContent);
+      } else if (sourceHandleRef.current) {
+        sourceHandleRef.current.applyContentUndoable(normalized);
       } else {
-        handleDocChange(
-          isSourceFile && activeTab.content.includes("\r\n")
-            ? nextContent.replace(/\r?\n/g, "\r\n")
-            : nextContent
-        );
+        handleDocChange(normalized);
       }
       pushToast(toastMessage, { tone: "success" });
     },
@@ -526,32 +610,42 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
       handleDocChange,
       hunkReview,
       isSourceFile,
+      notifyExternalConflictChange,
       pendingExternalRef,
       pushToast,
+      setTabs,
+      sourceHandleRef,
+      tabsRef,
     ]
   );
 
   const handleOpenHistory = useCallback(() => {
+    editorHandleRef.current?.flushPendingChanges();
     const cur = activeTabRef.current;
     if (!cur) return;
     if (cur.isUntitled || cur.externalPath) {
       pushToast("仅工作区内文档支持本地快照历史；可先挂载目录为工作区", { tone: "info" });
       return;
     }
+    const openModal = () => {
+      setHunkReview({
+        kind: "history",
+        tabId: cur.id,
+        docRelPath: cur.relPath,
+        currentContent: cur.content,
+      });
+    };
+    if (!cur.dirty) {
+      openModal();
+      return;
+    }
     void bridge
       .recordDocSnapshot(cur.relPath, cur.content, "manual")
-      .then(() => {
-        setHunkReview({
-          kind: "history",
-          tabId: cur.id,
-          docRelPath: cur.relPath,
-          currentContent: cur.content,
-        });
-      })
+      .then(openModal)
       .catch((err) => {
         pushToast(`打开历史快照失败：${String(err)}`, { tone: "warning" });
       });
-  }, [activeTabRef, pushToast]);
+  }, [activeTabRef, editorHandleRef, pushToast]);
 
   const handlePasteImage = useCallback(
     async (file: File): Promise<string | null> => {
@@ -656,6 +750,8 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     handleToggleF8Term,
     handleClearAllF8,
     runProofread,
+    handleOpenExternalConflict,
+    handleKeepLocalExternal,
     handleApplyHunkMergedContent,
     handleOpenHistory,
     handlePasteImage,

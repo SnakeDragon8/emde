@@ -21,6 +21,7 @@ import {
   TableMap,
 } from "prosemirror-tables";
 import type { EditorView } from "prosemirror-view";
+import { getPluginTemplateByInsertKind } from "@/codeblock/codeBlockPlugins";
 import { slugifyHeading } from "@/utils/linkTarget";
 import {
   pulseSelectionCopy,
@@ -28,7 +29,7 @@ import {
   writeClipboardSafe,
 } from "@/utils/copyFeedback";
 import { extractPlainTextRange } from "./chipSelectionPlugin";
-import { extractOutline } from "./editorPlugins";
+import { extractOutline } from "./pmMeta";
 import { serializeDocToMarkdown } from "./markdownRoundtrip";
 import { emdeSchema } from "./schema";
 
@@ -772,7 +773,20 @@ export function insertDocumentBlock(kind: InsertBlockKind, view: EditorView): bo
     $pos.parent.content.size === 0;
 
   let nodesToInsert: PMNode[] = [];
-  if (kind === "hr") {
+  const pluginTpl = getPluginTemplateByInsertKind(kind);
+  if (pluginTpl) {
+    nodesToInsert = [
+      emdeSchema.nodes.code_block.create(
+        {
+          language: pluginTpl.language,
+          info: pluginTpl.info,
+          fence: "```",
+          live: pluginTpl.live,
+        },
+        pluginTpl.code ? [emdeSchema.text(pluginTpl.code)] : []
+      ),
+    ];
+  } else if (kind === "hr") {
     nodesToInsert = [
       emdeSchema.nodes.horizontal_rule.create(),
       emdeSchema.nodes.paragraph.create(),
@@ -785,24 +799,6 @@ export function insertDocumentBlock(kind: InsertBlockKind, view: EditorView): bo
     ];
   } else if (kind === "math_block") {
     nodesToInsert = [emdeSchema.nodes.math_block.create({ latex: "f(x) = a x + b" })];
-  } else if (kind === "mermaid") {
-    nodesToInsert = [
-      emdeSchema.nodes.code_block.create(
-        { language: "mermaid", info: "mermaid", fence: "```", live: false },
-        [emdeSchema.text("flowchart LR\n  A[开始] --> B[处理] --> C[完成]")]
-      ),
-    ];
-  } else if (kind === "html_sandbox") {
-    nodesToInsert = [
-      emdeSchema.nodes.code_block.create(
-        { language: "html", info: "html live", fence: "```", live: true },
-        [
-          emdeSchema.text(
-            '<!doctype html><html><body style="margin:0;padding:12px;font-family:sans-serif;background:var(--emde-bg);color:var(--emde-fg)"><div>交互卡片</div></body></html>'
-          ),
-        ]
-      ),
-    ];
   } else if (kind === "toc") {
     nodesToInsert = [buildTocBlock(doc)];
   }

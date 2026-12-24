@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FilePlus2, FileText, FolderOpen, MonitorCog } from "lucide-react";
 import { fileLanguage, markdownPath } from "@/services/fileLanguage";
 import { resolveMarkdownLinkTarget } from "@/utils/linkTarget";
@@ -7,6 +7,7 @@ import type {
   ContextMenuEntry,
   ContextMenuState,
   InspectorSelection,
+  OpenTab,
   OutlineItem,
 } from "@/types/emde";
 import { bridge } from "@/services/bridge";
@@ -18,13 +19,12 @@ import { ToastHost } from "@/layout/ToastHost";
 import { ContextMenu } from "@/layout/ContextMenu";
 import { FindBar } from "@/layout/FindBar";
 import type { LightboxImage } from "@/layout/ImageLightbox";
-import { DesktopIntegrationModal } from "@/layout/DesktopIntegrationModal";
 import { CloseConfirmModal, type CloseConfirmState } from "@/layout/CloseConfirmModal";
 import {
   ProseMirrorEditor,
   type ProseMirrorEditorHandle,
 } from "@/editor/ProseMirrorEditor";
-import { SourceEditor, type SourceEditorHandle } from "@/editor/SourceEditor";
+import type { SourceEditorHandle } from "@/editor/SourceEditor";
 import { setCtrlLocked, setCtrlPeekActiveAbi } from "@/codeblock/ctrlHoverPeek";
 import { modKey } from "@/utils/platform";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
@@ -35,6 +35,15 @@ import { useWorkspaceDocuments } from "@/app/useWorkspaceDocuments";
 import { useWorkspaceSync } from "@/app/useWorkspaceSync";
 import { useDesktopShell } from "@/app/useDesktopShell";
 
+import type {
+  InspectorCallbacks,
+  InspectorShellProps,
+  InspectorWorkbenchData,
+} from "@/layout/RightInspector";
+
+const SourceEditor = React.lazy(async () => ({
+  default: (await import("@/editor/SourceEditor")).SourceEditor,
+}));
 const RightInspector = React.lazy(async () => ({
   default: (await import("@/layout/RightInspector")).RightInspector,
 }));
@@ -43,6 +52,9 @@ const HunkReviewModal = React.lazy(async () => ({
 }));
 const ImageLightbox = React.lazy(async () => ({
   default: (await import("@/layout/ImageLightbox")).ImageLightbox,
+}));
+const DesktopIntegrationModal = React.lazy(async () => ({
+  default: (await import("@/layout/DesktopIntegrationModal")).DesktopIntegrationModal,
 }));
 
 export const App: React.FC = () => {
@@ -117,6 +129,12 @@ export const App: React.FC = () => {
   const pendingExternalRef = useRef(new Map<string, string>());
   const lastDiskMtimeRef = useRef<Map<string, number>>(new Map());
   const onWorkspaceResetRef = useRef<() => void>(() => {});
+  const onOpenExternalConflictRef = useRef<((tab: OpenTab) => void) | null>(null);
+  const [externalConflictVersion, setExternalConflictVersion] = useState(0);
+  const notifyExternalConflictChange = useCallback(
+    () => setExternalConflictVersion((v) => v + 1),
+    []
+  );
 
   const revealWindowOnce = useCallback(() => {
     if (windowRevealedRef.current) return;
@@ -136,6 +154,9 @@ export const App: React.FC = () => {
     pendingExternalRef,
     lastDiskMtimeRef,
     onWorkspaceResetRef,
+    notifyExternalConflictChange,
+    externalConflictVersion,
+    onOpenExternalConflictRef,
     setSelection,
     setCloseConfirm,
     collapseSidebarWithoutPersist,
@@ -163,7 +184,6 @@ export const App: React.FC = () => {
     histories,
     tabHeaders,
     tabsRef,
-    treeRef,
     activeTabRef,
     activeTabIdRef,
     currentWorkspaceRef,
@@ -187,6 +207,10 @@ export const App: React.FC = () => {
     handleCloseTab,
     handleCloseOtherTabs,
     handleReopenClosedTab,
+    canReopenClosedTab,
+    recoveryDrafts,
+    handleRecoverDrafts,
+    handleDismissRecoveryDrafts,
     handleCycleTab,
     handleMoveTab,
     handleSelectTab,
@@ -222,7 +246,6 @@ export const App: React.FC = () => {
     rightPanelTab,
     engineStatus,
     tabsRef,
-    treeRef,
     setViewMode,
     setRightPanelTab,
     setRightSidebarOpen,
@@ -282,6 +305,7 @@ export const App: React.FC = () => {
     lastDiskMtimeRef,
     editorHandleRef,
     sourceHandleRef,
+    notifyExternalConflictChange,
     setTree,
     setTabs,
     setActiveTabId,
@@ -306,6 +330,8 @@ export const App: React.FC = () => {
     handleToggleF8Term,
     handleClearAllF8,
     runProofread,
+    handleOpenExternalConflict,
+    handleKeepLocalExternal,
     handleApplyHunkMergedContent,
     handleOpenHistory,
     handlePasteImage,
@@ -313,6 +339,20 @@ export const App: React.FC = () => {
     handleLargeHtmlPasted,
     handleHexDumpPasted,
   } = sync;
+
+  useLayoutEffect(() => {
+    onOpenExternalConflictRef.current = handleOpenExternalConflict;
+  }, [handleOpenExternalConflict]);
+
+  const activeHasExternalConflict = useMemo(
+    () =>
+      Boolean(
+        activeTab &&
+          !activeTab.isUntitled &&
+          pendingExternalRef.current.has(activeTab.externalPath ?? activeTab.relPath)
+      ),
+    [activeTab, externalConflictVersion]
+  );
 
   useEffect(() => {
     onWorkspaceResetRef.current = () => {
@@ -374,6 +414,7 @@ export const App: React.FC = () => {
 
   const handleToggleEditorMode = useCallback(() => {
     if (isSourceFile) return;
+    editorHandleRef.current?.flushPendingChanges();
     setEditorMode((m) => (m === "wysiwyg" ? "source" : "wysiwyg"));
   }, [isSourceFile, setEditorMode]);
 
@@ -395,6 +436,7 @@ export const App: React.FC = () => {
     activeTabRef,
     activeTabIdRef,
     writesRef,
+    pendingExternalRef,
     editorHandleRef,
     sourceHandleRef,
     handleLaunchTargetsRef,
@@ -510,6 +552,16 @@ export const App: React.FC = () => {
     void handleSave(false);
   }, [handleSave]);
 
+  const handleToggleAutoSave = useCallback(() => {
+    setAutoSaveEnabled((v) => !v);
+  }, [setAutoSaveEnabled]);
+  const handleOpenActiveExternalConflict = useCallback(() => {
+    handleOpenExternalConflict();
+  }, [handleOpenExternalConflict]);
+  const handleRecoverDraftsCommand = useCallback(() => {
+    void handleRecoverDrafts();
+  }, [handleRecoverDrafts]);
+
   const handleSaveAsCommand = useCallback(() => {
     void handleSaveAs();
   }, [handleSaveAs]);
@@ -531,6 +583,7 @@ export const App: React.FC = () => {
             autoSaveEnabled,
             onNewUntitled: handleNewUntitledTab,
             onOpenFileDialog: () => void handleOpenFileDialog(),
+            onReopenClosedTab: canReopenClosedTab ? handleReopenClosedTab : undefined,
             onSave: () => void handleSave(false),
             onSaveAs: () => void handleSaveAs(),
             onRevealActiveInExplorer:
@@ -603,6 +656,8 @@ export const App: React.FC = () => {
       autoSaveEnabled,
       handleNewUntitledTab,
       handleOpenFileDialog,
+      canReopenClosedTab,
+      handleReopenClosedTab,
       handleSave,
       handleSaveAs,
       handleRevealInExplorer,
@@ -842,6 +897,8 @@ export const App: React.FC = () => {
               ? "Keil"
               : compileInfo.sourceKind === "iar_ewp"
               ? "IAR"
+              : compileInfo.sourceKind === "auto_directory"
+              ? "目录索引"
               : "CMake"
           } · ${engineStatus?.mode === "clangd" ? "clangd" : "TS"}`
         : undefined,
@@ -866,6 +923,99 @@ export const App: React.FC = () => {
     }
   }, [showRightInspector, rightInspectorMounted]);
   const shouldMountRightInspector = showRightInspector || rightInspectorMounted;
+
+  const activeDocKey = activeTab ? (activeTab.isUntitled ? activeTab.id : activeTab.relPath) : "";
+  const inspectorShell = useMemo<InspectorShellProps>(
+    () => ({
+      open: rightSidebarOpen,
+      width: rightWidth,
+      isExpandedWidth: isRightExpandedWidth,
+      docKey: activeDocKey,
+      theme,
+      viewMode,
+      f8Highlights,
+      activeTab: rightPanelTab,
+      selection,
+    }),
+    [
+      rightSidebarOpen,
+      rightWidth,
+      isRightExpandedWidth,
+      activeDocKey,
+      theme,
+      viewMode,
+      f8Highlights,
+      rightPanelTab,
+      selection,
+    ]
+  );
+
+  const focusedStructTarget = structSourcePref === "context" ? ctxFocusTarget : null;
+  const inspectorWorkbench = useMemo<InspectorWorkbenchData>(
+    () => ({
+      proofreadIssues,
+      references,
+      contextHistory,
+      structLayouts,
+      structSourceLabel,
+      focusedStructTarget,
+      activeAbi,
+    }),
+    [
+      proofreadIssues,
+      references,
+      contextHistory,
+      structLayouts,
+      structSourceLabel,
+      focusedStructTarget,
+      activeAbi,
+    ]
+  );
+
+  const inspectorCallbacks = useMemo<InspectorCallbacks>(
+    () => ({
+      onToggleExpandWidth: handleToggleExpandRightWidth,
+      onChangeTab: setRightPanelTab,
+      onChangeAbi: setActiveAbi,
+      onOpenLightbox: handleOpenLightbox,
+      onOpenLink: handleOpenMarkdownLink,
+      onToggleF8Term: handleToggleF8Term,
+      onClearAllF8: handleClearAllF8,
+      onFindReferences: findReferences,
+      onOpenReference: openReference,
+      onTrackSymbol: handleTrackSymbolStable,
+      onOpenSymbolContext: handleOpenSymbolContext,
+      onContextBack: handleContextBack,
+      onContextForward: handleContextForward,
+      onContextJumpIndex: handleContextJumpIndex,
+      onClearContext: handleClearContext,
+      onRefreshProofread: handleRefreshProofread,
+      onJumpIssueLine: handleJumpIssueLine,
+      onOpenContextMenu: handleOpenContextMenu,
+      onClose: handleCloseRightSidebar,
+    }),
+    [
+      handleToggleExpandRightWidth,
+      setRightPanelTab,
+      setActiveAbi,
+      handleOpenLightbox,
+      handleOpenMarkdownLink,
+      handleToggleF8Term,
+      handleClearAllF8,
+      findReferences,
+      openReference,
+      handleTrackSymbolStable,
+      handleOpenSymbolContext,
+      handleContextBack,
+      handleContextForward,
+      handleContextJumpIndex,
+      handleClearContext,
+      handleRefreshProofread,
+      handleJumpIssueLine,
+      handleOpenContextMenu,
+      handleCloseRightSidebar,
+    ]
+  );
 
   return (
     <div className="emde-app" data-view-mode={viewMode}>
@@ -918,6 +1068,10 @@ export const App: React.FC = () => {
         onPrintDocument={handlePrint}
         onOpenFind={handleOpenFind}
         onOpenHistory={handleOpenHistory}
+        autoSaveEnabled={autoSaveEnabled}
+        onToggleAutoSave={handleToggleAutoSave}
+        canReopenClosedTab={canReopenClosedTab}
+        onReopenClosedTab={handleReopenClosedTab}
       />
 
       <div className="emde-main-layout">
@@ -926,7 +1080,11 @@ export const App: React.FC = () => {
             <LeftSidebar
               width={leftWidth}
               tree={tree}
-              activeRelPath={activeTab?.relPath ?? null}
+              activeRelPath={
+                activeTab && !activeTab.isUntitled && !activeTab.externalPath
+                  ? activeTab.relPath
+                  : null
+              }
               outline={outline}
               activeOutlineId={activeOutlineId}
               f8Highlights={f8Highlights}
@@ -1127,25 +1285,27 @@ export const App: React.FC = () => {
           ) : (
             <>
               {!isSourceFile && <pre className="emde-print-source">{activeTab.content}</pre>}
-              <SourceEditor
-                onScroller={setSourceScroller}
-                key={root}
-                docKey={activeTab.isUntitled ? activeTab.id : activeTab.relPath}
-                value={activeTab.content}
-                language={fileLanguage(activeTab.relPath)}
-                histories={histories}
-                wrapped={wrapped}
-                onToggleWrap={toggleWrap}
-                viewMode={viewMode}
-                f8Highlights={f8Highlights}
-                onToggleF8Term={handleToggleF8Term}
-                onClearAllF8={handleClearAllF8}
-                onOpenSymbolContext={handleOpenSymbolContext}
-                onFindReferences={findReferences}
-                onChange={handleDocChange}
-                onOpenContextMenu={handleOpenContextMenu}
-                editorRef={sourceHandleRef}
-              />
+              <React.Suspense fallback={null}>
+                <SourceEditor
+                  onScroller={setSourceScroller}
+                  key={root}
+                  docKey={activeTab.isUntitled ? activeTab.id : activeTab.relPath}
+                  value={activeTab.content}
+                  language={fileLanguage(activeTab.relPath)}
+                  histories={histories}
+                  wrapped={wrapped}
+                  onToggleWrap={toggleWrap}
+                  viewMode={viewMode}
+                  f8Highlights={f8Highlights}
+                  onToggleF8Term={handleToggleF8Term}
+                  onClearAllF8={handleClearAllF8}
+                  onOpenSymbolContext={handleOpenSymbolContext}
+                  onFindReferences={findReferences}
+                  onChange={handleDocChange}
+                  onOpenContextMenu={handleOpenContextMenu}
+                  editorRef={sourceHandleRef}
+                />
+              </React.Suspense>
             </>
           )}
         </main>
@@ -1160,41 +1320,9 @@ export const App: React.FC = () => {
         {shouldMountRightInspector && (
           <React.Suspense fallback={null}>
             <RightInspector
-              open={rightSidebarOpen}
-              width={rightWidth}
-              isExpandedWidth={isRightExpandedWidth}
-              onToggleExpandWidth={handleToggleExpandRightWidth}
-              docKey={activeTab ? (activeTab.isUntitled ? activeTab.id : activeTab.relPath) : ""}
-              theme={theme}
-              viewMode={viewMode}
-              f8Highlights={f8Highlights}
-              onOpenLightbox={handleOpenLightbox}
-              onOpenLink={handleOpenMarkdownLink}
-              onToggleF8Term={handleToggleF8Term}
-              onClearAllF8={handleClearAllF8}
-              activeTab={rightPanelTab}
-              onChangeTab={setRightPanelTab}
-              selection={selection}
-              proofreadIssues={proofreadIssues}
-              references={references}
-              onFindReferences={findReferences}
-              onOpenReference={openReference}
-              contextHistory={contextHistory}
-              structLayouts={structLayouts}
-              structSourceLabel={structSourceLabel}
-              focusedStructTarget={structSourcePref === "context" ? ctxFocusTarget : null}
-              activeAbi={activeAbi}
-              onChangeAbi={setActiveAbi}
-              onTrackSymbol={handleTrackSymbolStable}
-              onOpenSymbolContext={handleOpenSymbolContext}
-              onContextBack={handleContextBack}
-              onContextForward={handleContextForward}
-              onContextJumpIndex={handleContextJumpIndex}
-              onClearContext={handleClearContext}
-              onRefreshProofread={handleRefreshProofread}
-              onJumpIssueLine={handleJumpIssueLine}
-              onOpenContextMenu={handleOpenContextMenu}
-              onClose={handleCloseRightSidebar}
+              shell={inspectorShell}
+              workbench={inspectorWorkbench}
+              callbacks={inspectorCallbacks}
             />
           </React.Suspense>
         )}
@@ -1212,6 +1340,11 @@ export const App: React.FC = () => {
         onFocusDriftAnchor={handleFocusDriftAnchor}
         onSyncDriftAnchor={handleSyncSingleDrift}
         onSyncAllDrifted={handleSyncAllDrifted}
+        hasExternalConflict={activeHasExternalConflict}
+        onOpenExternalConflict={handleOpenActiveExternalConflict}
+        recoveryDraftCount={recoveryDrafts.length}
+        onRecoverDrafts={handleRecoverDraftsCommand}
+        onDismissRecoveryDrafts={handleDismissRecoveryDrafts}
         engineLabel={engineLabel}
         engineTitle={engineTitle}
         onResetFontSize={handleResetFontSize}
@@ -1239,6 +1372,7 @@ export const App: React.FC = () => {
             mode={hunkReview}
             onClose={() => setHunkReview(null)}
             onApplyContent={handleApplyHunkMergedContent}
+            onKeepLocalExternal={handleKeepLocalExternal}
           />
         </React.Suspense>
       )}
@@ -1257,11 +1391,15 @@ export const App: React.FC = () => {
 
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
 
-      <DesktopIntegrationModal
-        open={desktopModalOpen}
-        onClose={() => setDesktopModalOpen(false)}
-        onToast={handleDesktopModalToast}
-      />
+      {desktopModalOpen && (
+        <React.Suspense fallback={null}>
+          <DesktopIntegrationModal
+            open={desktopModalOpen}
+            onClose={() => setDesktopModalOpen(false)}
+            onToast={handleDesktopModalToast}
+          />
+        </React.Suspense>
+      )}
 
       <CloseConfirmModal state={closeConfirm} onCancel={() => setCloseConfirm(null)} />
 

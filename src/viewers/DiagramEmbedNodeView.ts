@@ -3,6 +3,7 @@ import type { EditorView, NodeView } from "prosemirror-view";
 import type { ContextMenuEntry, InspectorSelection, ThemeMode } from "@/types/emde";
 import { bridge } from "@/services/bridge";
 import { buildSandboxedSrcdoc } from "./htmlSandboxUtils";
+import { mountScrollPassthroughHost, type ScrollPassthroughHandle } from "./scrollPassthroughHost";
 import { isolateAtomNodeView } from "@/editor/nodeViewGuards";
 import { markNodeChipCopied } from "@/editor/chipSelectionPlugin";
 import {
@@ -65,12 +66,11 @@ export class DiagramEmbedNodeView implements NodeView {
   private activeNonce: string | null = null;
   private lastSandboxHeight = 140;
   private msgHandler: ((ev: MessageEvent) => void) | null = null;
-  private escHandler: ((ev: KeyboardEvent) => void) | null = null;
-  private outsideHandler: ((ev: MouseEvent) => void) | null = null;
-  private deactivate: (() => void) | null = null;
+  private passthroughHost: ScrollPassthroughHandle | null = null;
   private attachRaf = 0;
   private readyRaf = 0;
   private readyTimer: number | null = null;
+  private loadSeq = 0;
   private destroyed = false;
 
   constructor(
@@ -111,7 +111,7 @@ export class DiagramEmbedNodeView implements NodeView {
     this.escBtn.style.display = "none";
     this.escBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      this.deactivate?.();
+      this.passthroughHost?.deactivate();
     });
     actions.appendChild(this.escBtn);
 
@@ -175,7 +175,9 @@ export class DiagramEmbedNodeView implements NodeView {
       e.preventDefault();
       e.stopPropagation();
       dismissAllPassivePopovers();
+      const editable = this.view.editable;
       const items = buildChipContextMenu({
+        readOnly: !editable,
         copyLabel: "复制",
         onCopy: () => {
           if (this.htmlSource !== null) {
@@ -184,19 +186,25 @@ export class DiagramEmbedNodeView implements NodeView {
             copyWithInlineFeedback(this.htmlSource, copyBtn, copyBtn, 13);
           }
         },
-        onCut: () => {
-          if (this.htmlSource !== null) writeClipboardSafe(this.htmlSource);
-          const pos = this.getPos();
-          if (pos !== undefined) {
-            this.view.dispatch(this.view.state.tr.delete(pos, pos + this.node.nodeSize));
-          }
-        },
-        onDelete: () => {
-          const pos = this.getPos();
-          if (pos !== undefined) {
-            this.view.dispatch(this.view.state.tr.delete(pos, pos + this.node.nodeSize));
-          }
-        },
+        onCut: editable
+          ? () => {
+              if (!this.view.editable) return;
+              if (this.htmlSource !== null) writeClipboardSafe(this.htmlSource);
+              const pos = this.getPos();
+              if (pos !== undefined) {
+                this.view.dispatch(this.view.state.tr.delete(pos, pos + this.node.nodeSize));
+              }
+            }
+          : undefined,
+        onDelete: editable
+          ? () => {
+              if (!this.view.editable) return;
+              const pos = this.getPos();
+              if (pos !== undefined) {
+                this.view.dispatch(this.view.state.tr.delete(pos, pos + this.node.nodeSize));
+              }
+            }
+          : undefined,
         extras: [
           ...(this.ctx.getTheme() === "dark" &&
           (this.lastAutoDarkCandidate || getMediaDarkOverride(this.adaptKey()) !== undefined)
@@ -250,7 +258,8 @@ export class DiagramEmbedNodeView implements NodeView {
         this.observer = new IntersectionObserver(
           (entries) => {
             if (scrollRoot && scrollRoot.clientHeight === 0) return;
-            const visible = entries[0]?.isIntersecting ?? true;
+            const latest = entries[entries.length - 1];
+            const visible = latest?.isIntersecting ?? true;
             if (visible !== this.inViewport) {
               this.inViewport = visible;
               this.render();
@@ -314,21 +323,27 @@ export class DiagramEmbedNodeView implements NodeView {
   }
 
   private async loadAndRender() {
+    const seq = ++this.loadSeq;
+    let source: string | null = null;
     try {
-      this.htmlSource = await bridge.readDiagramSource(
+      source = await bridge.readDiagramSource(
         this.ctx.getCurrentDocPath(),
         String(this.node.attrs.src || ""),
         String(this.node.attrs.emdeFile || "")
       );
     } catch {
-      this.htmlSource = null;
+      source = null;
     }
+    if (this.destroyed || seq !== this.loadSeq) return;
+    this.htmlSource = source;
     this.restoreBtn.disabled = this.htmlSource === null;
     this.render();
   }
 
   private cleanupListeners() {
-    this.deactivate = null;
+    this.activated = false;
+    this.passthroughHost?.destroy();
+    this.passthroughHost = null;
     this.escBtn.style.display = "none";
     if (this.readyRaf) {
       cancelAnimationFrame(this.readyRaf);
@@ -342,17 +357,10 @@ export class DiagramEmbedNodeView implements NodeView {
       window.removeEventListener("message", this.msgHandler);
       this.msgHandler = null;
     }
-    if (this.escHandler) {
-      window.removeEventListener("keydown", this.escHandler);
-      this.escHandler = null;
-    }
-    if (this.outsideHandler) {
-      document.removeEventListener("mousedown", this.outsideHandler);
-      this.outsideHandler = null;
-    }
   }
 
   private render() {
+    if (this.destroyed) return;
     this.cleanupListeners();
     this.bodyEl.innerHTML = "";
 
@@ -387,10 +395,6 @@ export class DiagramEmbedNodeView implements NodeView {
     this.refreshDarkAdaptBtn();
     this.activeNonce = built.nonce;
 
-    const wrap = document.createElement("div");
-    wrap.className = "emde-scroll-passthrough";
-    wrap.setAttribute("data-sandbox-active", "false");
-
     const iframe = document.createElement("iframe");
     iframe.className = "emde-sandbox-iframe";
     iframe.setAttribute("sandbox", "allow-scripts");
@@ -414,31 +418,15 @@ export class DiagramEmbedNodeView implements NodeView {
     });
     this.readyTimer = window.setTimeout(markReady, 180);
 
-    const shield = document.createElement("div");
-    shield.className = "emde-passthrough-shield";
-
-    const setActive = (active: boolean) => {
-      this.activated = active;
-      wrap.setAttribute("data-sandbox-active", active ? "true" : "false");
-      shield.style.display = active ? "none" : "block";
-      this.escBtn.style.display = active ? "inline-flex" : "none";
-    };
-    this.deactivate = () => setActive(false);
-
-    shield.addEventListener("click", (e) => {
-      e.stopPropagation();
-      setActive(true);
+    this.passthroughHost = mountScrollPassthroughHost({
+      container: this.bodyEl,
+      content: iframe,
+      overlayId: `diagram-sandbox-active:${this.activeNonce}`,
+      escBtn: this.escBtn,
+      onActiveChange: (active) => {
+        this.activated = active;
+      },
     });
-
-    this.escHandler = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && this.activated) setActive(false);
-    };
-    window.addEventListener("keydown", this.escHandler);
-
-    this.outsideHandler = (ev: MouseEvent) => {
-      if (this.activated && !wrap.contains(ev.target as Node)) setActive(false);
-    };
-    document.addEventListener("mousedown", this.outsideHandler);
 
     this.msgHandler = (ev: MessageEvent) => {
       const data = ev.data as { type?: string; nonce?: string; height?: number } | null;
@@ -455,10 +443,6 @@ export class DiagramEmbedNodeView implements NodeView {
       }
     };
     window.addEventListener("message", this.msgHandler);
-
-    wrap.appendChild(iframe);
-    wrap.appendChild(shield);
-    this.bodyEl.appendChild(wrap);
   }
 
   public refreshTheme(_theme: ThemeMode) {

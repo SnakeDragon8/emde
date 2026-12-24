@@ -18,18 +18,7 @@ interface CloseConfirmModalProps {
 export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ state, onCancel }) => {
   useEffect(() => {
     if (!state) return;
-    const release = registerBlockingOverlay("close-confirm-modal");
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      release();
-      window.removeEventListener("keydown", onKey);
-    };
+    return registerBlockingOverlay("close-confirm-modal", { onEscape: onCancel });
   }, [state, onCancel]);
 
   if (!state) return null;
@@ -57,8 +46,8 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ state, onC
         <p className="emde-confirm-desc">{state.description}</p>
         {state.files.length > 0 && (
           <ul className="emde-confirm-list">
-            {state.files.map((name) => (
-              <li key={name}>{name}</li>
+            {state.files.map((name, idx) => (
+              <li key={`${name}-${idx}`}>{name}</li>
             ))}
           </ul>
         )}

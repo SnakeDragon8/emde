@@ -1,5 +1,5 @@
 import { fileLanguage } from "@/services/fileLanguage";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Check, Clock, GitCompare, RotateCcw, X } from "lucide-react";
 import type { HistoryEntry, TextDiffResult } from "@/types/emde";
 import { bridge } from "@/services/bridge";
@@ -26,18 +26,21 @@ interface HunkReviewModalProps {
   mode: HunkReviewMode;
   onClose: () => void;
   onApplyContent: (nextContent: string, toastMessage: string) => void;
+  onKeepLocalExternal?: () => void;
 }
 
 export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
   mode,
   onClose,
   onApplyContent,
+  onKeepLocalExternal,
 }) => {
   const [diff, setDiff] = useState<TextDiffResult | null>(null);
   const [selectedHunks, setSelectedHunks] = useState<Set<string>>(new Set());
   const [snapshots, setSnapshots] = useState<HistoryEntry[]>([]);
   const [activeSnapId, setActiveSnapId] = useState<string | null>(null);
   const [activeSnapContent, setActiveSnapContent] = useState<string | null>(null);
+  const autoSkippedIdenticalRef = useRef(false);
 
   useEffect(() => {
     if (!mode) return;
@@ -45,6 +48,7 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
   }, [mode, onClose]);
 
   useEffect(() => {
+    autoSkippedIdenticalRef.current = false;
     if (!mode) {
       setDiff(null);
       setSnapshots([]);
@@ -87,19 +91,35 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
   useEffect(() => {
     if (!mode || mode.kind !== "history" || !activeSnapId) return;
     let cancelled = false;
-    void bridge.readDocSnapshot(mode.docRelPath, activeSnapId).then(async (snapContent) => {
-      if (cancelled) return;
-      setActiveSnapContent(snapContent);
-      const res = await bridge.computeTextDiff(mode.currentContent, snapContent, 2);
-      if (!cancelled) {
-        setDiff(res);
-        setSelectedHunks(new Set(res.hunks.map((h) => h.id)));
-      }
-    });
+    void bridge
+      .readDocSnapshot(mode.docRelPath, activeSnapId)
+      .then(async (snapContent) => {
+        if (cancelled) return;
+        // On initial open, if the newest snapshot is identical to the current buffer,
+        // automatically jump to the previous snapshot so the user sees a meaningful diff immediately.
+        if (
+          !autoSkippedIdenticalRef.current &&
+          snapContent === mode.currentContent &&
+          snapshots.length > 1 &&
+          snapshots[0]?.id === activeSnapId
+        ) {
+          autoSkippedIdenticalRef.current = true;
+          setActiveSnapId(snapshots[1].id);
+          return;
+        }
+        autoSkippedIdenticalRef.current = true;
+        setActiveSnapContent(snapContent);
+        const res = await bridge.computeTextDiff(mode.currentContent, snapContent, 2);
+        if (!cancelled) {
+          setDiff(res);
+          setSelectedHunks(new Set(res.hunks.map((h) => h.id)));
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [mode, activeSnapId]);
+  }, [mode, activeSnapId, snapshots]);
 
   if (!mode) return null;
 
@@ -119,9 +139,13 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
       onClose();
       return;
     }
-    const merged = await bridge.applyTextHunks(mode.localContent, mode.diskContent, ids, 2);
-    onApplyContent(merged, `已合并 ${ids.length} 处外部变更（Ctrl+Z 可撤回）`);
-    onClose();
+    try {
+      const merged = await bridge.applyTextHunks(mode.localContent, mode.diskContent, ids, 2);
+      onApplyContent(merged, `已合并 ${ids.length} 处外部变更（Ctrl+Z 可撤回）`);
+      onClose();
+    } catch {
+      // Keep modal open safely if IPC fails.
+    }
   };
 
   const handleRestoreSnapshot = async (all: boolean) => {
@@ -136,15 +160,32 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
       onClose();
       return;
     }
-    const merged = await bridge.applyTextHunks(mode.currentContent, activeSnapContent, ids, 2);
-    onApplyContent(merged, `已按块恢复 ${ids.length} 处历史变更（Ctrl+Z 可撤回）`);
-    onClose();
+    try {
+      const merged = await bridge.applyTextHunks(mode.currentContent, activeSnapContent, ids, 2);
+      onApplyContent(merged, `已按块恢复 ${ids.length} 处历史变更（Ctrl+Z 可撤回）`);
+      onClose();
+    } catch {
+      // Keep modal open safely if IPC fails.
+    }
   };
 
   const formatTime = (iso: string) => {
     try {
       const d = new Date(iso);
-      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      if (Number.isNaN(d.getTime())) return iso;
+      const timeStr = d.toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      const now = new Date();
+      const dayStart = (dt: Date) => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+      const diffDays = Math.round((dayStart(now) - dayStart(d)) / 86_400_000);
+      if (diffDays === 0) return `今天 ${timeStr}`;
+      if (diffDays === 1) return `昨天 ${timeStr}`;
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      return `${mm}-${dd} ${timeStr}`;
     } catch {
       return iso;
     }
@@ -177,7 +218,7 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
 
   return (
     <div
-      className="emde-palette-backdrop"
+      className="emde-modal-backdrop"
       data-testid="hunk-review-modal"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -196,6 +237,17 @@ export const HunkReviewModal: React.FC<HunkReviewModalProps> = ({
           <div className="emde-hunk-modal-actions">
             {mode.kind === "external" ? (
               <>
+                {onKeepLocalExternal && (
+                  <button
+                    type="button"
+                    className="emde-secondary-btn emde-btn-compact"
+                    data-testid="hunk-keep-local"
+                    onClick={onKeepLocalExternal}
+                    title="放弃外部磁盘更改，保留当前本地内容"
+                  >
+                    <span>保留本地</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="emde-secondary-btn emde-btn-compact"

@@ -1,3 +1,4 @@
+import { LARGE_DOC_DEBOUNCE_MS } from "@/app/appPrefs";
 import { referenceShortcut, type FindReferences } from "@/services/references";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorState, NodeSelection, Plugin, TextSelection } from "prosemirror-state";
@@ -41,8 +42,8 @@ import {
   findInitialSafeSelection,
   inlineCtrlHoverKey,
   inlineReference,
-  parseSourceAnchorMeta,
 } from "./editorPlugins";
+import { parseSourceAnchorMeta } from "@/utils/anchorComment";
 import { createInlineCodeNavController } from "./inlineCodeNav";
 import { broadcastThemeToDiagrams } from "@/viewers/DiagramEmbedNodeView";
 import { broadcastAnchorChecksToComments } from "@/viewers/MetadataNodeView";
@@ -107,7 +108,7 @@ interface ProseMirrorEditorProps {
   f8Highlights: F8HighlightEntry[];
   readOnly?: boolean;
   anchorChecks?: AnchorCheckResult[];
-  onChange?: (nextMarkdown: string) => void;
+  onChange?: (nextMarkdown: string, sourceDocKey?: string) => void;
   onOutlineChange?: (outline: OutlineItem[]) => void;
   onSelectInspector?: (sel: InspectorSelection) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
@@ -280,62 +281,16 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
           return;
         }
       } catch {
-        // Fallback to reading raw file below
+        // Fallback to Rust authoritative source anchor inspection below
       }
     }
     try {
-      const content = await bridge.readMarkdownFile(meta.src);
-      const allLines = content.split(/\r?\n/);
-      let startLine = 1;
-      let endLine = Math.min(allLines.length, 20);
-      if (meta.lines) {
-        const m = meta.lines.match(/^(\d+)(?:-(\d+))?$/);
-        if (m) {
-          startLine = Math.max(1, Number.parseInt(m[1], 10));
-          endLine = Math.min(allLines.length, Number.parseInt(m[2] || m[1], 10));
-        }
-      } else if (meta.region) {
-        const sIdx = allLines.findIndex((l) => l.includes(`emde:region ${meta.region}`));
-        if (sIdx >= 0) {
-          startLine = sIdx + 1;
-          const eIdx = allLines.findIndex((l, i) => i > sIdx && l.includes("emde:endregion"));
-          endLine = eIdx >= 0 ? eIdx + 1 : Math.min(allLines.length, startLine + 16);
-        }
-      } else if (meta.symbol) {
-        const sIdx = allLines.findIndex((l) => l.includes(meta.symbol!));
-        if (sIdx >= 0) {
-          startLine = sIdx + 1;
-          endLine = Math.min(allLines.length, startLine + 12);
-        }
+      const loc = await bridge.inspectSourceAnchor(rawComment, docKeyRef.current);
+      if (loc) {
+        callbacksRef.current.onOpenSymbolContext(loc, null);
       }
-      const winStart = allLines.length <= 2000 ? 1 : Math.max(1, startLine - 500);
-      const winEnd = allLines.length <= 2000 ? allLines.length : Math.min(allLines.length, endLine + 500);
-      const contextLines = [];
-      for (let ln = winStart; ln <= winEnd; ln++) {
-        contextLines.push({
-          lineNo: ln,
-          text: allLines[ln - 1] ?? "",
-          highlight: ln >= startLine && ln <= endLine,
-        });
-      }
-      const fileName = meta.src.split("/").pop() || meta.src;
-      callbacksRef.current.onOpenSymbolContext(
-        {
-          name: meta.locatorLabel || fileName,
-          kind: meta.symbol ? "symbol" : meta.region ? "region" : "lines",
-          origin: { kind: "workspaceFile", relPath: meta.src },
-          filePath: meta.src,
-          relPath: meta.src,
-          startLine,
-          endLine,
-          signature: `${fileName} › ${meta.locatorLabel || `L${startLine}-${endLine}`}`,
-          contextLines,
-          sourceEngine: "tree-sitter",
-        },
-        null
-      );
     } catch {
-      // File missing in workspace
+      // File missing or outside authorized workspace/projectRoot boundaries
     }
   }, []);
 
@@ -370,12 +325,51 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    const mountedDocKey = docKey;
     const surfaceId = createSurfaceId("prosemirror");
 
     const { doc, ctx } = parseMarkdownToDoc(markdown, { readOnly });
     let outline = readOnly ? [] : extractOutline(doc);
     ctxRef.current = ctx;
     lastEmittedRef.current = markdown;
+    let pendingEmitTimer: number | null = null;
+    let pendingEmitMarkdown = false;
+    let pendingEmitOutline = false;
+    const LARGE_DOC_DEBOUNCE_THRESHOLD = 24_000;
+
+    const flushPendingChanges = () => {
+      if (pendingEmitTimer !== null) {
+        window.clearTimeout(pendingEmitTimer);
+        pendingEmitTimer = null;
+      }
+      if (readOnly || (!pendingEmitMarkdown && !pendingEmitOutline)) return;
+      const curView = viewRef.current;
+      if (!curView || curView.isDestroyed) return;
+      const needMd = pendingEmitMarkdown;
+      const needOutline = pendingEmitOutline;
+      pendingEmitMarkdown = false;
+      pendingEmitOutline = false;
+      if (needMd) {
+        const serialized = serializeDocToMarkdown(curView.state.doc, ctxRef.current);
+        lastEmittedRef.current = serialized;
+        callbacksRef.current.onChange(serialized, mountedDocKey);
+      }
+      if (needOutline) {
+        const nextOutline = extractOutline(curView.state.doc);
+        if (
+          outline.length !== nextOutline.length ||
+          nextOutline.some(
+            (item, i) =>
+              item.pos !== outline[i].pos ||
+              item.level !== outline[i].level ||
+              item.text !== outline[i].text
+          )
+        ) {
+          outline = nextOutline;
+          callbacksRef.current.onOutlineChange(outline);
+        }
+      }
+    };
 
     const state = EditorState.create({
       doc,
@@ -680,8 +674,6 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             getViewMode: () => viewModeRef.current,
             onSelectInspector: (sel) => callbacksRef.current.onSelectInspector(sel),
             onOpenLink: (href) => callbacksRef.current.onOpenLink?.(href),
-            onOpenLightbox: (src, alt, rawSrc, adaptKey) =>
-              callbacksRef.current.onOpenLightbox?.(src, alt, rawSrc, adaptKey),
             onInspectSourceAnchor: (raw) => void inspectSourceAnchor(raw),
             onTrackSymbol: (sym, code) => callbacksRef.current.onTrackSymbol?.(sym, code),
           }),
@@ -713,23 +705,19 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
         }
 
         if (!readOnly && tr.docChanged) {
-          if (!tr.getMeta("emdeExternalSync")) {
-            const serialized = serializeDocToMarkdown(nextState.doc, ctxRef.current);
-            lastEmittedRef.current = serialized;
-            callbacksRef.current.onChange(serialized);
+          const isExternal = Boolean(tr.getMeta("emdeExternalSync"));
+          if (isExternal) {
+            pendingEmitMarkdown = false;
           }
-          const nextOutline = extractOutline(nextState.doc);
-          if (
-            outline.length !== nextOutline.length ||
-            nextOutline.some(
-              (item, i) =>
-                item.pos !== outline[i].pos ||
-                item.level !== outline[i].level ||
-                item.text !== outline[i].text
-            )
-          ) {
-            outline = nextOutline;
-            callbacksRef.current.onOutlineChange(outline);
+          if (nextState.doc.content.size >= LARGE_DOC_DEBOUNCE_THRESHOLD) {
+            if (!isExternal) pendingEmitMarkdown = true;
+            pendingEmitOutline = true;
+            if (pendingEmitTimer !== null) window.clearTimeout(pendingEmitTimer);
+            pendingEmitTimer = window.setTimeout(flushPendingChanges, LARGE_DOC_DEBOUNCE_MS);
+          } else {
+            if (!isExternal) pendingEmitMarkdown = true;
+            pendingEmitOutline = true;
+            flushPendingChanges();
           }
         }
 
@@ -890,10 +878,12 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
         setRoundtripCtx: (nextCtx) => {
           ctxRef.current = nextCtx;
         },
+        flushPendingChanges,
       });
     }
 
     return () => {
+      flushPendingChanges();
       if (!readOnly) inputCaretController.hide();
       trailingCanvasEl?.removeEventListener("mousedown", onTrailingCanvasMouseDown);
       unregisterSurface();

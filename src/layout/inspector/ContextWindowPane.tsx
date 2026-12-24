@@ -32,7 +32,8 @@ import { ProseMirrorEditor, type ProseMirrorEditorHandle } from "@/editor/ProseM
 import { prepareMath } from "@/viewers/MathNodeView";
 import { pulseSelectionCopy, writeClipboardSafe } from "@/utils/copyFeedback";
 import { CodeInteractions } from "@/codeblock/codeInteractions";
-import { isCtrlNavActive } from "@/codeblock/ctrlHoverPeek";
+import { hideCtrlHoverPeek, isCtrlNavActive } from "@/codeblock/ctrlHoverPeek";
+import { openFloatingBitCalculator } from "@/codeblock/engineeringDashboard";
 import {
   createF8HighlightExtension,
   setF8HighlightsEffect,
@@ -309,27 +310,29 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       onClearContext,
       onOpenContextMenu,
     });
-    stateRef.current = {
-      docKey,
-      viewMode,
-      f8Highlights,
-      wrapCode,
-      ctxLang,
-      ctxRelPath,
-      isRealAnchorCtx,
-      displayCtxRelPath,
-      isVirtualMacroCtx,
-      firstLineNo,
-      lineOffset,
-      ctxFullCode,
-      hasHistory: contextHistory.entries.length > 1,
-      onOpenSymbolContext,
-      onFindReferences,
-      onToggleF8Term,
-      onClearAllF8,
-      onClearContext,
-      onOpenContextMenu,
-    };
+    useLayoutEffect(() => {
+      stateRef.current = {
+        docKey,
+        viewMode,
+        f8Highlights,
+        wrapCode,
+        ctxLang,
+        ctxRelPath,
+        isRealAnchorCtx,
+        displayCtxRelPath,
+        isVirtualMacroCtx,
+        firstLineNo,
+        lineOffset,
+        ctxFullCode,
+        hasHistory: contextHistory.entries.length > 1,
+        onOpenSymbolContext,
+        onFindReferences,
+        onToggleF8Term,
+        onClearAllF8,
+        onClearContext,
+        onOpenContextMenu,
+      };
+    });
 
     const runSemantics = () => {
       const view = viewRef.current;
@@ -922,12 +925,24 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
 
         {currentCtx.macroEval && (
           <MacroBitCard
-            key={`${currentCtx.macroEval.name}:${currentCtx.macroEval.rawBody}:${currentCtx.macroEval.numericValue ?? ""}`}
+            key={`${currentCtx.macroEval.name}:${currentCtx.macroEval.rawBody}:${currentCtx.macroEval.hexValue ?? currentCtx.macroEval.numericValue ?? ""}`}
             macroEval={currentCtx.macroEval}
-            definition={currentCtx.location}
             copiedKey={copiedKey}
             onCopyInline={onCopyInline}
             renderInteractiveLine={renderMacroExpr}
+            onTearOff={({ activeValue, anchorBox, pointer }) => {
+              hideCtrlHoverPeek();
+              openFloatingBitCalculator({
+                parsed: null,
+                macroEval: currentCtx.macroEval!,
+                definition: currentCtx.location,
+                initialPinned: true,
+                initialValueOverride: activeValue,
+                rawCopyText: currentCtx.macroEval!.name,
+                anchorBox,
+                pointer,
+              });
+            }}
           />
         )}
 

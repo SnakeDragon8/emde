@@ -158,16 +158,45 @@ fn has_header_include(code: &str, header_name: &str) -> bool {
     false
 }
 
+fn sanitize_default_header(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('<').trim_matches('>');
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('"')
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| b < 0x20)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Prepare an unanchored Markdown C/C++ snippet for `clangd` as an in-memory Virtual Translation Unit.
-/// Injects ONLY missing minimal standard headers (`<stdint.h>`, `<stdbool.h>`, `<stddef.h>`) so
-/// standalone doc snippets resolve standard scalar types (`uint32_t`, `size_t`, `bool`) through
-/// the exact same compiler/sysinc context as real `.c` files, while tracking exact line offsets.
+/// Injects ONLY missing minimal standard headers (`<stdint.h>`, `<stdbool.h>`, `<stddef.h>`) plus
+/// any workspace-configured `code.defaultHeaders`, tracking exact preamble line offsets.
 pub fn wrap_virtual_c_snippet(code: &str) -> VirtualSnippetDoc {
+    wrap_virtual_c_snippet_with_headers(code, &[])
+}
+
+pub fn wrap_virtual_c_snippet_with_headers(
+    code: &str,
+    default_headers: &[String],
+) -> VirtualSnippetDoc {
     let mut preamble = String::new();
     let mut preamble_lines = 0usize;
     for header in ["stdint.h", "stdbool.h", "stddef.h"] {
         if !has_header_include(code, header) {
             preamble.push_str(&format!("#include <{header}>\n"));
+            preamble_lines += 1;
+        }
+    }
+    for raw_hdr in default_headers {
+        let Some(hdr) = sanitize_default_header(raw_hdr) else {
+            continue;
+        };
+        if !has_header_include(code, hdr) {
+            preamble.push_str(&format!("#include \"{hdr}\"\n"));
             preamble_lines += 1;
         }
     }
@@ -215,18 +244,8 @@ pub fn remap_virtual_inactive_regions(
         .collect()
 }
 
-fn normalize_path_key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
-    if cfg!(windows) {
-        stripped.to_ascii_lowercase()
-    } else {
-        stripped.to_string()
-    }
-}
-
 fn same_path(a: &Path, b: &Path) -> bool {
-    normalize_path_key(a) == normalize_path_key(b)
+    emde_core::fs::paths_equal_norm(a, b)
 }
 
 /// Resolve inactive `#if`/`#ifdef`/`#if 0` regions through the unified Route B pipeline:
@@ -255,7 +274,7 @@ pub fn resolve_inactive_regions(
                 compile_info,
                 is_cpp_lang(language),
             );
-            let wrapped = wrap_virtual_c_snippet(code);
+            let wrapped = wrap_virtual_c_snippet_with_headers(code, &compile_info.default_headers);
             let raw_regions = client.with_virtual_tu_lock(|| {
                 client.inactive_regions(&vpath, lang_l, &wrapped.code)
             });
@@ -319,14 +338,11 @@ pub fn analyze_semantics(
             let file = rel_path.and_then(|path| {
                 resolve_code_anchor_path_in_scope(
                     Some(workspace_root),
+                    project_root,
                     None,
                     &compile_info.system_include_dirs,
                     path,
                 )
-                .or_else(|| {
-                    let cand = workspace_root.join(path);
-                    cand.is_file().then_some(cand)
-                })
             });
             resolve_inactive_regions(
                 workspace_root,
@@ -354,6 +370,95 @@ pub fn analyze_semantics(
         struct_layouts,
         engine_mode,
     }
+}
+
+/// Authoritative Rust resolver for clicking a `<!-- emde:src="..." symbol/region/lines="..." -->`
+/// anchor badge: enforces canonical workspace/`projectRoot` boundaries, supports GBK/UTF-16 files,
+/// extracts real Tree-sitter symbol/region/line ranges, and infers actual file language.
+pub fn inspect_source_anchor_in_scope(
+    workspace_root: &Path,
+    config: &emde_core::workspace::WorkspaceConfig,
+    current_doc_path: Option<&str>,
+    raw_comment: &str,
+) -> Option<SymbolLocation> {
+    let anchor = emde_core::anchor::parse_anchor_comment(raw_comment, 1)?;
+    let path = emde_core::anchor::resolve_anchor_source_path(
+        workspace_root,
+        config,
+        current_doc_path,
+        &anchor.src,
+    )?;
+    let source = get_or_load_file(&path)
+        .map(|f| f.content.as_str().to_string())
+        .or_else(|| emde_core::fs::read_text_auto_encoding(&path).ok())?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("c")
+        .to_ascii_lowercase();
+    let lang_label = match ext.as_str() {
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "s" | "asm" | "a51" | "armasm" | "gas" => "asm",
+        "ld" | "lds" | "sct" | "icf" => "ld",
+        "rs" => "rust",
+        "py" => "python",
+        other => other,
+    };
+
+    let (kind, name, start_line, end_line) = match &anchor.locator {
+        emde_core::anchor::AnchorLocator::Symbol(sym) => {
+            let (s, e) = crate::symbols::extract_symbol_source(lang_label, &source, sym)
+                .map(|(s, e, _)| (s, e))
+                .unwrap_or((1, source.lines().count().clamp(1, 20)));
+            ("symbol", sym.clone(), s, e)
+        }
+        emde_core::anchor::AnchorLocator::Region(reg) => {
+            let (s, e) = emde_core::anchor::extract_region(&source, reg)
+                .map(|(s, e, _)| (s, e))
+                .unwrap_or((1, source.lines().count().clamp(1, 20)));
+            ("region", format!("#{reg}"), s, e)
+        }
+        emde_core::anchor::AnchorLocator::Lines { start, end } => {
+            let (s, e) = emde_core::anchor::extract_lines(&source, *start, *end)
+                .map(|(s, e, _)| (s, e))
+                .unwrap_or((*start, *end));
+            ("lines", format!("L{s}-{e}"), s, e)
+        }
+    };
+
+    let proj_root = config
+        .project_root
+        .as_deref()
+        .map(|p| workspace_root.join(p))
+        .filter(|p| p.is_dir());
+    let mut roots: Vec<&Path> = vec![workspace_root];
+    if let Some(ref p) = proj_root {
+        roots.push(p.as_path());
+    }
+    let rel_path = crate::cache::relative_slash_path(&path, &roots);
+    let sig = source
+        .lines()
+        .nth(start_line.saturating_sub(1))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    Some(SymbolLocation {
+        name,
+        kind: kind.to_string(),
+        origin: SymbolOrigin::WorkspaceFile {
+            rel_path: rel_path.clone(),
+        },
+        file_path: emde_core::fs::normalize_slashes(&path),
+        rel_path,
+        start_line,
+        end_line,
+        signature: sig,
+        context_lines: build_context_lines(&source, start_line, end_line, 500),
+        source_engine: "tree-sitter".to_string(),
+        language: Some(lang_label.to_string()),
+    })
 }
 
 struct ClangdTargetDoc {
@@ -389,6 +494,7 @@ fn prepare_clangd_target(
     if let Some(src_rel) = input.anchor_src {
         let target_file = resolve_code_anchor_path_in_scope(
             Some(workspace_root),
+            project_root,
             None,
             &compile_info.system_include_dirs,
             src_rel,
@@ -423,7 +529,7 @@ fn prepare_clangd_target(
         compile_info,
         is_cpp_lang(input.language),
     );
-    let wrapped = wrap_virtual_c_snippet(input.code);
+    let wrapped = wrap_virtual_c_snippet_with_headers(input.code, &compile_info.default_headers);
     let abs_line0 = wrapped.preamble_lines + line.saturating_sub(1);
     Some(ClangdTargetDoc {
         path: vpath,
@@ -457,7 +563,8 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
     let clangd = input.scope.clangd();
 
     let anchor_file_entry = input.anchor_src.and_then(|src_rel| {
-        let resolved = resolve_code_anchor_path_in_scope(ws_root, doc_dir, sysinc_dirs, src_rel)?;
+        let resolved =
+            resolve_code_anchor_path_in_scope(ws_root, proj_root, doc_dir, sysinc_dirs, src_rel)?;
         get_or_load_file(&resolved)
     });
 

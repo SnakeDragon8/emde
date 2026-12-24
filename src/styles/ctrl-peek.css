@@ -1,7 +1,7 @@
 /* Unified Ctrl+Hover Micro-Dot Pure-Code Inspector Card */
 .emde-ctrl-peek {
   position: fixed;
-  z-index: 44;
+  z-index: var(--emde-z-popover);
   pointer-events: none;
   display: flex;
   flex-direction: column;

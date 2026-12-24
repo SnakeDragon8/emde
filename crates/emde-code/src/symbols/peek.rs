@@ -335,7 +335,7 @@ fn inspect_var_decl_ast(source: &str, symbol_name: &str, decl_line_1based: usize
                 return out;
             }
             "declaration" => {
-                let is_top = cur.parent().map_or(false, |p| {
+                let is_top = cur.parent().is_some_and(|p| {
                     matches!(p.kind(), "translation_unit" | "preproc_if" | "preproc_ifdef" | "preproc_else")
                 });
                 out.is_global = is_top;
@@ -472,7 +472,7 @@ fn strip_c_int_suffix(s: &str) -> &str {
         .trim_start_matches('(')
         .trim_end_matches(')')
         .trim()
-        .trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'))
+        .trim_end_matches(['u', 'U', 'l', 'L'])
 }
 
 /// Embedded-first bitmask / numeric meta formatter:
@@ -508,11 +508,7 @@ fn format_macro_or_enum_meta(
         let lo = u.trailing_zeros();
         let shifted = u >> lo;
         if shifted == 1 {
-            return Some(if is_enum {
-                format!("bit[{lo}] · {hex}")
-            } else {
-                format!("bit[{lo}] · {hex}")
-            });
+            return Some(format!("bit[{lo}] · {hex}"));
         }
         if (shifted & (shifted + 1)) == 0 {
             let hi = 63 - u.leading_zeros();
@@ -921,7 +917,7 @@ pub fn build_symbol_peek_info_in_scope(
 
     // 1. Macro or C enum constant
     if let Some(me) = macro_eval {
-        let is_enum = definition.map_or(false, |d| d.kind == "enum_value");
+        let is_enum = definition.is_some_and(|d| d.kind == "enum_value");
         let kind = if is_enum { "enum" } else { "macro" }.to_string();
         let meta_right = format_macro_or_enum_meta(&me.raw_body, &me.expanded, me.numeric_value, is_enum);
         let meta_tone = meta_right.as_ref().map(|_| "accent".to_string());
@@ -939,9 +935,7 @@ pub fn build_symbol_peek_info_in_scope(
             Some("#define".to_string())
         };
 
-        let sig = if is_enum {
-            me.name.clone()
-        } else if me.raw_body.is_empty() {
+        let sig = if is_enum || me.raw_body.is_empty() {
             me.name.clone()
         } else {
             format!("{}  {}", me.name, truncate_chars(me.raw_body.trim(), 240))
@@ -1031,7 +1025,7 @@ pub fn build_symbol_peek_info_in_scope(
                         .as_deref()
                         .zip(def_rel_line)
                         .and_then(|(txt, ln)| txt.lines().nth(ln.saturating_sub(1)))
-                        .map_or(false, |l| l.trim_start().starts_with("typedef"));
+                        .is_some_and(|l| l.trim_start().starts_with("typedef"));
                 let sig = if is_typedef {
                     format!("typedef {kw} {}", st.name)
                 } else {
@@ -1128,7 +1122,7 @@ pub fn build_symbol_peek_info_in_scope(
 
             let signature = if matches!(parsed.kind.as_str(), "local" | "global")
                 && !parsed.signature.contains('=')
-                && ast_details.full_decl.as_deref().map_or(false, |d| d.contains('='))
+                && ast_details.full_decl.as_deref().is_some_and(|d| d.contains('='))
             {
                 ast_details.full_decl.unwrap()
             } else {

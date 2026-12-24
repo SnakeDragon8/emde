@@ -6,8 +6,7 @@ import { buildEmbeddedLanguage, getEmbeddedCmLanguage } from "@/codeblock/embedd
 import { Language } from "@codemirror/language";
 import { emdeHighlightStyle } from "@/codeblock/treeSitterPlugin";
 import { fileLanguage } from "@/services/fileLanguage";
-import { highlightCLikeWithInlineAsm } from "@/utils/syntaxHighlight";
-import { identifierAt, scanReferences } from "@/services/references";
+import { identifierAt } from "@/services/references";
 
 function inspectHighlights(lang: string, doc: string) {
   const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -234,43 +233,12 @@ describe("Embedded Languages Highlighting & Folding", () => {
       "    BX lr",
       "}",
     ].join("\n");
-    const spans = highlightCLikeWithInlineAsm("c", cCode);
-    const spanAt = (needle: string, fromLast = false) => {
-      const idx = fromLast ? cCode.lastIndexOf(needle) : cCode.indexOf(needle);
-      return spans.find((s) => s.startByte === idx && s.endByte === idx + needle.length)?.kind;
-    };
-    expect(spanAt("mrs")).toBe("keyword");
-    expect(spanAt("%[out]")).toBe("preproc");
-    // Symbolic operand alias `[out]` in constraint list matches `%[out]` preproc color
+    // Symbolic operand alias `[out]` in constraint list is excluded from C identifierAt
     const aliasIdx = cCode.lastIndexOf("[out]") + 1;
-    expect(spans.find((s) => s.startByte === aliasIdx && s.endByte === aliasIdx + 3)?.kind).toBe("preproc");
     expect(identifierAt(cCode, aliasIdx + 1, "c")).toBeNull();
-    expect(spanAt("primask")).toBe("parameter");
-    expect(spanAt("dsb")).toBe("keyword");
-    expect(spanAt("0xF")).toBe("number");
-    expect(spanAt("PRESERVE8")).toBe("preproc");
-    expect(spanAt("MRS")).toBe("keyword");
-    expect(spanAt("psp")).toBe("parameter");
-    expect(spanAt("FOC_StepCurrentLoop")).toBe("function");
-    expect(spanAt("lr", true)).toBe("parameter");
   });
 
-  it("extracts ASM / Linker Script identifiers, references, and CodeMirror language instances", () => {
-    const asmSrc = [
-      ".equ SCB_CPACR_ADDR, 0xE000ED88 ; FPU CPACR",
-      ".type Reset_Handler, %function",
-      "Reset_Handler:",
-      "    ldr r0, =_estack",
-      "    bl  FOC_Step",
-    ].join("\n");
-    const ldSrc = [
-      "ENTRY(Reset_Handler)",
-      "_estack = ORIGIN(RAM) + LENGTH(RAM); /* 栈顶 */",
-      "MEMORY {",
-      "  RAM (xrw) : ORIGIN = 0x20000000, LENGTH = 128K",
-      "}",
-    ].join("\n");
-
+  it("extracts ASM / Linker Script identifiers and CodeMirror language instances", () => {
     // ASM registers/mnemonics are excluded from identifierAt; symbols are included
     expect(identifierAt("ldr r0, =_estack", 1, "asm")).toBeNull();
     expect(identifierAt("ldr r0, =_estack", 5, "asm")).toBeNull();
@@ -278,17 +246,9 @@ describe("Embedded Languages Highlighting & Folding", () => {
     expect(identifierAt("ENTRY(Reset_Handler)", 1, "ld")).toBeNull();
     expect(identifierAt("ENTRY(Reset_Handler)", 9, "ld")?.symbol).toBe("Reset_Handler");
 
-    const asmRefs = scanReferences("firmware/Core/Startup/startup.S", asmSrc, "Reset_Handler");
-    const ldRefs = scanReferences("firmware/STM32F407VG_FLASH.ld", ldSrc, "Reset_Handler");
-    expect(asmRefs.some((h) => h.definition)).toBe(true);
-    expect(ldRefs.some((h) => !h.definition)).toBe(true);
-
-    // GAS file-local `.L*` labels extract cleanly in identifierAt and scanReferences
+    // GAS file-local `.L*` labels extract cleanly in identifierAt
     const localAsm = "Reset_Handler:\n  bge .Lenter_main\n.Lenter_main: /* 进入入口 */\n  bl main\n";
     expect(identifierAt(localAsm, localAsm.indexOf(".Lenter_main") + 3, "asm")?.symbol).toBe(".Lenter_main");
-    const localRefs = scanReferences("firmware/Core/Startup/startup.S", localAsm, ".Lenter_main");
-    expect(localRefs).toHaveLength(2);
-    expect(localRefs.filter((r) => r.definition)).toHaveLength(1);
 
     // Nested Markdown fenced language helper returns real CodeMirror Language instances
     expect(getEmbeddedCmLanguage("asm")).toBeInstanceOf(Language);

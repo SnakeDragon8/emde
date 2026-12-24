@@ -455,10 +455,22 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     await expect(linkPop).toHaveCount(0);
     await expect(firstPara.locator("a[href='https://www.st.com']")).toBeVisible();
 
-    // 3. Close dirty tab -> non-modal toast offers "[恢复]" -> clicking restores exact edited tab
+    // 3. With auto-save disabled via TopBar menu: close dirty tab -> non-modal toast offers "[恢复]"
+    await page.getByTestId("topbar-more-btn").click();
+    await page.getByTestId("menu-toggle-autosave").click();
+    await page.keyboard.press("Escape");
     await page.locator(".emde-tab.active .emde-tab-close").click();
     await expect(page.getByTestId("toast-host")).toContainText("未保存");
     await page.getByTestId("toast-host").getByRole("button", { name: "恢复" }).click();
+    await expect(page.locator(".emde-tab.active")).toContainText("uart_design.md");
+
+    // 4. Re-enable auto-save -> closing dirty tab auto-saves cleanly and Ctrl+Shift+T reopens it
+    await page.getByTestId("topbar-more-btn").click();
+    await page.getByTestId("menu-toggle-autosave").click();
+    await page.keyboard.press("Escape");
+    await page.locator(".emde-tab.active .emde-tab-close").click();
+    await expect(page.locator(".emde-tab")).toHaveCount(0);
+    await page.keyboard.press("Control+Shift+T");
     await expect(page.locator(".emde-tab.active")).toContainText("uart_design.md");
   });
 

@@ -1,4 +1,4 @@
-import { expect, test } from "./fixtures";
+import { expect, testWithoutRustWorkspace as test } from "./fixtures";
 
 test("late save keeps newer edits dirty and offscreen C++ gets syntax and semantics", async ({ page }) => {
   await page.addInitScript(() => {
@@ -17,6 +17,7 @@ test("late save keeps newer edits dirty and offscreen C++ gets syntax and semant
           if (cmd === "open_workspace") return { workspaceRoot: root, config: {}, hasConfig: false };
           if (cmd === "open_workspace_bundle") {
             return {
+              status: "loaded",
               discovery: { workspaceRoot: root, config: {}, hasConfig: false },
               tree: [{ name: path, relPath: path, isDir: false, children: [] }],
               files: { [path]: doc },

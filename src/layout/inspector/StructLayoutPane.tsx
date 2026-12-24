@@ -7,7 +7,45 @@ import type {
   StructLayout,
 } from "@/types/emde";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
-import { buildStructFieldMenu } from "@/utils/contextMenuBuilder";
+
+export interface StructFieldMenuOptions {
+  fieldName: string;
+  structName: string;
+  nestedStruct?: string | null;
+  onCopyFieldInfo: () => void;
+  onCopyFieldName: () => void;
+  onCopyStructName: () => void;
+  onEnterNested?: () => void;
+}
+
+export function buildStructFieldMenu(opts: StructFieldMenuOptions): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = [
+    {
+      id: "struct-copy-info",
+      label: "复制",
+      run: opts.onCopyFieldInfo,
+    },
+    {
+      id: "struct-copy-name",
+      label: "复制名称",
+      run: opts.onCopyFieldName,
+    },
+    {
+      id: "struct-copy-type",
+      label: "复制结构体名",
+      run: opts.onCopyStructName,
+    },
+  ];
+  if (opts.nestedStruct && opts.onEnterNested) {
+    items.push({
+      id: "struct-enter-nested",
+      label: "查看布局",
+      dividerBefore: true,
+      run: opts.onEnterNested,
+    });
+  }
+  return items;
+}
 
 interface StructGridSegment {
   fieldKey: string;
@@ -68,7 +106,7 @@ function buildStructGridRows(
     .map(([rowOffset, segments]) => ({ rowOffset, segments }));
 }
 
-interface StructLayoutPaneProps {
+export interface StructLayoutPaneProps {
   structLayouts: StructLayout[];
   structSourceLabel: string;
   selectedStructName: string;
@@ -80,7 +118,7 @@ interface StructLayoutPaneProps {
   onClearFocusField: () => void;
   onChangeAbi: (abi: AbiSpec) => void;
   onCopyInline: (key: string, val: string) => void;
-  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
+  onOpenContextMenu?: (x: number, y: number, items: ContextMenuEntry[]) => void;
 }
 
 export const StructLayoutPane: React.FC<StructLayoutPaneProps> = React.memo(
@@ -318,6 +356,7 @@ export const StructLayoutPane: React.FC<StructLayoutPaneProps> = React.memo(
                                 );
                               }}
                               onContextMenu={(ev) => {
+                                if (!onOpenContextMenu) return;
                                 ev.preventDefault();
                                 ev.stopPropagation();
                                 const nested = resolveNestedStruct(f.typeName);
@@ -435,6 +474,7 @@ export const StructLayoutPane: React.FC<StructLayoutPaneProps> = React.memo(
                       onCopyInline(fk, `${offHex} ${f.name} (${f.typeName}, ${f.size}B)`);
                     }}
                     onContextMenu={(ev) => {
+                      if (!onOpenContextMenu) return;
                       ev.preventDefault();
                       ev.stopPropagation();
                       onOpenContextMenu(

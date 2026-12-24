@@ -142,15 +142,11 @@
   letter-spacing: 0.03em;
 }
 
-.emde-ctx-val-chip.kind-hex .emde-ctx-val-tag { color: #1d4ed8; }
-.emde-ctx-val-chip.kind-dec .emde-ctx-val-tag { color: #047857; }
-.emde-ctx-val-chip.kind-bin .emde-ctx-val-tag { color: #6d28d9; }
+.emde-ctx-val-chip.kind-hex .emde-ctx-val-tag { color: var(--emde-chip-hex); }
+.emde-ctx-val-chip.kind-dec .emde-ctx-val-tag { color: var(--emde-chip-dec); }
+.emde-ctx-val-chip.kind-bin .emde-ctx-val-tag { color: var(--emde-chip-bin); }
 .emde-ctx-val-chip.kind-i32 .emde-ctx-val-tag { color: var(--emde-amber); }
 .emde-ctx-val-chip.kind-ascii .emde-ctx-val-tag { color: var(--emde-rose); }
-
-:root[data-theme="dark"] .emde-ctx-val-chip.kind-hex .emde-ctx-val-tag { color: #93c5fd; }
-:root[data-theme="dark"] .emde-ctx-val-chip.kind-dec .emde-ctx-val-tag { color: #6ee7b7; }
-:root[data-theme="dark"] .emde-ctx-val-chip.kind-bin .emde-ctx-val-tag { color: #c4b5fd; }
 
 /* Responsive built-in per-bit 0/1 scratchpad inside Right Sidebar macro card */
 .emde-ctx-bit-inspector {
@@ -327,8 +323,8 @@
   transition: background-color 0.2s ease;
 }
 
-.emde-ctx-code .cm-cursor {
-  display: none !important;
+.emde-ctx-code .cm-editor .cm-cursor {
+  display: none;
 }
 
 @keyframes emdeCtxLineFlash {

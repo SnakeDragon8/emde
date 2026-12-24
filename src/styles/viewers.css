@@ -112,20 +112,20 @@
   font-size: 1.14em;
 }
 
-.emde-pm-surface .katex .mord.text,
-.emde-pm-surface .katex .mord.text *,
-.emde-pm-surface .katex .mathrm,
-.emde-pm-surface .katex .mathnormal,
-.emde-pm-surface .katex .mathit {
-  font-family: var(--emde-font-math) !important;
+.emde-pm-surface.emde-pm-surface .katex .mord.text,
+.emde-pm-surface.emde-pm-surface .katex .mord.text *,
+.emde-pm-surface.emde-pm-surface .katex .mathrm,
+.emde-pm-surface.emde-pm-surface .katex .mathnormal,
+.emde-pm-surface.emde-pm-surface .katex .mathit {
+  font-family: var(--emde-font-math);
   font-weight: var(--emde-weight-math, 400);
   font-feature-settings: "ss01" 1;
 }
 
-.emde-pm-surface .katex .textbf,
-.emde-pm-surface .katex .mathbf,
-.emde-pm-surface .katex .mord.text .textbf {
-  font-family: var(--emde-font-math) !important;
+.emde-pm-surface.emde-pm-surface .katex .textbf,
+.emde-pm-surface.emde-pm-surface .katex .mathbf,
+.emde-pm-surface.emde-pm-surface .katex .mord.text .textbf {
+  font-family: var(--emde-font-math);
   font-weight: var(--emde-weight-math-strong, 600);
   font-feature-settings: "ss01" 1;
 }
@@ -157,19 +157,22 @@
 
 /* Override ProseMirror's .ProseMirror-hideselection (*::selection { background: transparent })
    so text drag-selection inside math & frontmatter editors is always clearly visible */
-.ProseMirror-hideselection .emde-math-editor-block::selection,
-.ProseMirror-hideselection .emde-math-editor-inline::selection,
-.emde-math-editor-block::selection,
-.emde-math-editor-inline::selection {
-  background: var(--emde-selection-bg) !important;
-  color: transparent !important;
-  -webkit-text-fill-color: transparent !important;
+.emde-pm-surface .ProseMirror.ProseMirror-hideselection textarea.emde-math-editor-block::selection,
+.emde-pm-surface .ProseMirror.ProseMirror-hideselection textarea.emde-math-editor-inline::selection,
+.emde-pm-surface .ProseMirror textarea.emde-math-editor-block::selection,
+.emde-pm-surface .ProseMirror textarea.emde-math-editor-inline::selection,
+textarea.emde-math-editor-block::selection,
+textarea.emde-math-editor-inline::selection {
+  background: var(--emde-selection-bg);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
-.ProseMirror-hideselection .emde-fm-editor textarea::selection,
+.emde-pm-surface .ProseMirror.ProseMirror-hideselection .emde-fm-editor textarea::selection,
+.emde-pm-surface .ProseMirror .emde-fm-editor textarea::selection,
 .emde-fm-editor textarea::selection {
-  background: var(--emde-selection-bg) !important;
-  color: inherit !important;
+  background: var(--emde-selection-bg);
+  color: inherit;
 }
 
 .emde-math-block {
@@ -211,9 +214,9 @@
 }
 
 /* Override ProseMirror's default #8cf rectangular outline; unified chip ring handles selection */
-.emde-math-block.ProseMirror-selectednode,
-.emde-math-inline.ProseMirror-selectednode {
-  outline: none !important;
+.emde-pm-surface .ProseMirror .emde-math-block.ProseMirror-selectednode,
+.emde-pm-surface .ProseMirror .emde-math-inline.ProseMirror-selectednode {
+  outline: none;
 }
 
 /* Subtle translucent alpha hover ONLY when not inside a text selection and not chip-selected */
@@ -223,11 +226,11 @@
 }
 
 /* Never punch an opaque hole through the continuous text selection ribbon on hover */
-.emde-math-inline.is-range-selected,
-.emde-math-inline.is-range-selected:hover,
-.emde-math-block.is-range-selected,
-.emde-math-block.is-range-selected:hover {
-  background: transparent !important;
+.emde-pm-surface .emde-math-inline.is-range-selected,
+.emde-pm-surface .emde-math-inline.is-range-selected:hover,
+.emde-pm-surface .emde-math-block.is-range-selected,
+.emde-pm-surface .emde-math-block.is-range-selected:hover {
+  background: transparent;
 }
 
 /* Unified 2-stage Chip Selection:
@@ -251,11 +254,13 @@
 
 /* Unified Editing state: clean un-tinted interior (blue fill is strictly reserved for Stage 2 "Copied"),
    framed with the exact calm outer focus halo used by Frontmatter & Source Anchor editors */
-.emde-math-block.is-editing,
-.emde-math-inline.is-editing {
-  outline: none !important;
-  background: transparent !important;
-  box-shadow: 0 0 0 1.5px var(--emde-accent), 0 0 0 4px var(--emde-accent-soft) !important;
+.emde-pm-surface .ProseMirror .emde-math-block.is-editing,
+.emde-pm-surface .ProseMirror .emde-math-inline.is-editing,
+.emde-pm-surface .ProseMirror .emde-math-block.emde-chip-selected.is-editing,
+.emde-pm-surface .ProseMirror .emde-math-inline.emde-chip-selected.is-editing {
+  outline: none;
+  background: transparent;
+  box-shadow: 0 0 0 1.5px var(--emde-accent), 0 0 0 4px var(--emde-accent-soft);
 }
 
 .has-math-preview {

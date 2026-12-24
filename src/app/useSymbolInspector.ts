@@ -8,10 +8,8 @@ import {
   isRealFileOrigin,
   isSnippetOrDocumentOrigin,
 } from "@/utils/symbolOrigin";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  documentReferences,
-  scanReferences,
   identifierAt,
   markdownPath,
   type FindReferences,
@@ -31,7 +29,6 @@ import type {
   SymbolLocation,
   SymbolSummary,
   ToastItem,
-  TreeNode,
   ViewMode,
 } from "@/types/emde";
 
@@ -43,7 +40,6 @@ interface UseSymbolInspectorOptions {
   rightPanelTab: RightPanelTab;
   engineStatus: ClangdStatus | null;
   tabsRef: React.MutableRefObject<OpenTab[]>;
-  treeRef: React.MutableRefObject<TreeNode[]>;
   setViewMode: (mode: ViewMode) => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
   setRightSidebarOpen: (open: boolean) => void;
@@ -64,7 +60,6 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     rightPanelTab,
     engineStatus,
     tabsRef,
-    treeRef,
     setViewMode,
     setRightPanelTab,
     setRightSidebarOpen,
@@ -75,11 +70,13 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
   const [references, setReferences] = useState<ReferenceResults | null>(null);
   const referencesRef = useRef<ReferenceResults | null>(null);
-  referencesRef.current = references;
   const rightPanelTabRef = useRef<RightPanelTab>(rightPanelTab);
-  rightPanelTabRef.current = rightPanelTab;
   const selectionRef = useRef<InspectorSelection>(selection);
-  selectionRef.current = selection;
+  useLayoutEffect(() => {
+    referencesRef.current = references;
+    rightPanelTabRef.current = rightPanelTab;
+    selectionRef.current = selection;
+  }, [references, rightPanelTab, selection]);
   const referenceRequest = useRef(0);
   const openReferenceRequest = useRef(0);
 
@@ -318,39 +315,33 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
         setRightSidebarOpen(true);
       }
       setReferences({ symbol, hits: [], status: "查找中…" });
-      const open = new Map(tabsRef.current.map((tab) => [tab.relPath, tab.content]));
       const isFileScopedAsmLocal =
         isAsmLocalLabel(symbol) &&
         Boolean(query.origin?.path) &&
         !markdownPath.test(query.origin!.path);
-      const [code, docs] = await Promise.all([
-        bridge.findCodeReferences(query).catch(() => null),
-        isFileScopedAsmLocal
-          ? Promise.resolve([])
-          : documentReferences(symbol, treeRef.current, open, (path) => bridge.readMarkdownFile(path)),
-      ]);
+      // Pass unsaved buffers AND standalone (external / untitled) open buffers so Rust scans
+      // live in-memory content as the single source of truth without stale disk coordinates.
+      const dirtyOverrides: Record<string, string> = {};
+      for (const tab of tabsRef.current) {
+        const isMd = markdownPath.test(tab.relPath);
+        const isNavSource = isSymbolNavigableLang(fileLanguage(tab.relPath));
+        if (!isMd && !isNavSource) continue;
+        if (isFileScopedAsmLocal && tab.relPath !== query.origin?.path) continue;
+        if (tab.dirty || tab.externalPath || tab.isUntitled) {
+          dirtyOverrides[tab.relPath] = tab.content;
+        }
+      }
+      const hits = await bridge
+        .findCodeReferences(query, dirtyOverrides, !isFileScopedAsmLocal)
+        .catch(() => null);
       if (request !== referenceRequest.current) return;
-      // Edited buffers replace stale disk coordinates, never append duplicate hits.
-      const dirty = new Map(
-        tabsRef.current
-          .filter(
-            (tab) =>
-              tab.dirty &&
-              isSymbolNavigableLang(fileLanguage(tab.relPath)) &&
-              (!isFileScopedAsmLocal || tab.relPath === query.origin?.path)
-          )
-          .map((tab) => [tab.relPath, tab.content])
-      );
-      const hits = [
-        ...(code ?? []).filter(hit => !dirty.has(hit.relPath)),
-        ...[...dirty].flatMap(([path, text]) => scanReferences(path, text, symbol)),
-        ...docs,
-      ].sort(
-        (a, b) => a.relPath.localeCompare(b.relPath) || a.line - b.line || a.col - b.col
-      );
-      setReferences({ symbol, hits, status: !code ? "工程查询失败" : undefined });
+      setReferences({
+        symbol,
+        hits: hits ?? [],
+        status: !hits ? "工程查询失败" : undefined,
+      });
     },
-    [viewMode, onChangeViewMode, setRightPanelTab, setRightSidebarOpen, tabsRef, treeRef]
+    [viewMode, onChangeViewMode, setRightPanelTab, setRightSidebarOpen, tabsRef]
   );
 
   const findReferences: FindReferences = useCallback(

@@ -17,8 +17,13 @@ use emde_code::highlight::{
 };
 use emde_code::layout::AbiSpec;
 use emde_code::project::{ensure_compile_database, ensure_shared_sysinc_dir, ProjectCompileInfo};
-use emde_code::references::find_references_scoped;
-use emde_code::resolver::{analyze_semantics, resolve_symbol, AnalysisScope, ResolveSymbolInput};
+use emde_code::references::{
+    find_references_in_scope, ReferenceOriginInput, ReferenceSearchOptions,
+};
+use emde_code::resolver::{
+    analyze_semantics, inspect_source_anchor_in_scope, resolve_symbol, AnalysisScope,
+    ResolveSymbolInput,
+};
 use emde_code::symbols::{
     extract_symbol_source, list_project_symbols, resolve_code_anchor_path_in_scope,
 };
@@ -247,7 +252,7 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                     }
                 }
             }
-            Ok(json!({ "discovery": discovery, "tree": tree, "files": files }))
+            Ok(json!({ "status": "loaded", "discovery": discovery, "tree": tree, "files": files }))
         }
         "init_workspace_dir" => {
             let root = state.root()?;
@@ -617,26 +622,50 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
             Ok(serde_json::to_value(out).unwrap())
         }
         "find_code_references" => {
-            let Ok(root) = state.root() else {
-                return Ok(json!([]));
-            };
             let symbol = str_arg(args, "symbol")?;
-            let origin_path = args
+            let origin: Option<ReferenceOriginInput> = args
                 .get("origin")
-                .and_then(|o| o.get("path"))
-                .and_then(|v| v.as_str())
-                .and_then(|p| resolve_within_workspace(&root, p).ok());
-            let proj = state.project_root(&root);
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let dirty_overrides: HashMap<String, String> = args
+                .get("dirtyOverrides")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let include_markdown = args
+                .get("includeMarkdown")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let root = state.root().ok();
+            let proj = root.as_deref().and_then(|r| state.project_root(r));
             let refs = with_validation_scope(|| {
-                find_references_scoped(
-                    &root,
-                    proj.as_deref().unwrap_or(&root),
-                    &symbol,
-                    &[],
-                    origin_path.as_deref(),
-                )
+                find_references_in_scope(ReferenceSearchOptions {
+                    workspace_root: root.as_deref(),
+                    project_root: proj.as_deref(),
+                    symbol: &symbol,
+                    origin: origin.as_ref(),
+                    clangd: None,
+                    dirty_overrides: &dirty_overrides,
+                    include_markdown,
+                })
             });
             Ok(serde_json::to_value(refs).unwrap())
+        }
+        "inspect_source_anchor" => {
+            let Ok(root) = state.root() else {
+                return Ok(Value::Null);
+            };
+            let raw_comment = str_arg(args, "rawComment")?;
+            let current_doc_path = opt_str_arg(args, "currentDocPath");
+            let loc = with_validation_scope(|| {
+                inspect_source_anchor_in_scope(
+                    &root,
+                    &state.ws_config,
+                    current_doc_path.as_deref(),
+                    &raw_comment,
+                )
+            });
+            Ok(serde_json::to_value(loc).unwrap())
         }
         "list_workspace_symbols" => {
             let root = state.root()?;
@@ -666,20 +695,18 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
 
 fn resolve_anchor_file(state: &mut BridgeState, src_rel: &str) -> Option<PathBuf> {
     if let Ok(root) = state.root() {
+        let proj = state.project_root(&root);
         let info = state.compile_info(&root);
         return resolve_code_anchor_path_in_scope(
             Some(&root),
+            proj.as_deref(),
             None,
             &info.system_include_dirs,
             src_rel,
-        )
-        .or_else(|| {
-            let cand = root.join(src_rel);
-            cand.is_file().then_some(cand)
-        });
+        );
     }
     let sysinc = state.shared_sysinc();
-    resolve_code_anchor_path_in_scope(None, None, &sysinc, src_rel)
+    resolve_code_anchor_path_in_scope(None, None, None, &sysinc, src_rel)
 }
 
 fn build_abi(args: &Value, cfg: &WorkspaceConfig) -> AbiSpec {
@@ -692,7 +719,7 @@ fn build_abi(args: &Value, cfg: &WorkspaceConfig) -> AbiSpec {
             .or_else(|| hw_abi.map(|a| a.pointer_bits))
             .unwrap_or(32),
         endian: opt_str_arg(args, "abiEndian")
-            .or_else(|| hw_abi.map(|a| a.endian.clone()))
+            .or_else(|| hw_abi.map(|a| a.endian.as_str().to_string()))
             .unwrap_or_else(|| "little".to_string()),
         pack: opt_usize_arg(args, "abiPack"),
     }

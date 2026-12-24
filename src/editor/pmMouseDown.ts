@@ -10,6 +10,7 @@ import {
   type createInlineCodeNavController,
 } from "./inlineCodeNav";
 import { claimInteractionFocus } from "./interactionBus";
+import { parseImageFragment } from "./markdownRoundtrip";
 import { findChipNodePos, openProseBitCalculator } from "./pmContextMenu";
 import { emdeSchema } from "./schema";
 
@@ -25,7 +26,6 @@ export interface ProseMouseDownDeps {
   getViewMode: () => ViewMode;
   onSelectInspector: (sel: InspectorSelection) => void;
   onOpenLink?: (href: string) => void;
-  onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
   onInspectSourceAnchor: (raw: string) => void;
   onTrackSymbol?: (symbolName: string, contextCode?: string) => void;
 }
@@ -195,31 +195,38 @@ export function handleProseEditorMouseDown(
 
   // Unified Class-B Atom click handler:
   // - Single-click (detail === 1) deterministically focuses & selects the atom (preventing stray carets on `:` / `,`).
-  // - Double-click (detail >= 2) opens edit/preview (Math, Frontmatter & Source Anchor handle their own edit/inspect; Image opens Lightbox).
+  // - Double-click (detail >= 2) opens edit/preview (Math, Frontmatter & Source Anchor handle their own edit/inspect; Image Lightbox is handled by ProseMirrorEditor's `dblclick` listener).
   if (event.button === 0 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
     const atomEl = target.closest(
       ".emde-math-inline, .emde-math-block, .emde-fm-bar, .emde-src-anchor, img.emde-inline-image"
     ) as HTMLElement | null;
     if (atomEl && !atomEl.classList.contains("is-editing")) {
-      if (event.detail >= 2 && atomEl.matches("img.emde-inline-image")) {
-        const img = atomEl as HTMLImageElement;
-        if (img.src) {
-          event.preventDefault();
-          deps.onOpenLightbox?.(
-            img.src,
-            img.alt || "",
-            img.getAttribute("data-raw-src") || "",
-            img.getAttribute("data-adapt-key") || ""
-          );
-          return true;
-        }
-      }
       if (event.detail <= 1) {
         try {
           const nodePos = findChipNodePos(v, atomEl);
           if (nodePos !== undefined) {
             event.preventDefault();
             v.dispatch(v.state.tr.setSelection(NodeSelection.create(v.state.doc, nodePos)));
+            if (atomEl.matches("img.emde-inline-image")) {
+              const img = atomEl as HTMLImageElement;
+              const rawSrc = img.getAttribute("data-raw-src") || img.getAttribute("src") || "";
+              const route = parseImageFragment(rawSrc);
+              if (route.kind === "annotation") {
+                deps.onSelectInspector({
+                  kind: "annotation",
+                  pos: nodePos,
+                  src: rawSrc,
+                  annFile: route.annFile,
+                });
+              } else {
+                deps.onSelectInspector({
+                  kind: "image",
+                  pos: nodePos,
+                  alt: img.alt || "",
+                  src: rawSrc,
+                });
+              }
+            }
             v.focus();
             return true;
           }

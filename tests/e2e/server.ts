@@ -41,7 +41,10 @@ function guessMime(filePath: string): string {
 class RustRpcClient {
   private proc: ChildProcessByStdio<Writable, Readable, null>;
   private queue: Promise<unknown> = Promise.resolve();
-  private waiters: Array<(line: string) => void> = [];
+  private waiters: Array<{
+    resolve: (line: string) => void;
+    reject: (err: Error) => void;
+  }> = [];
 
   constructor(binPath: string) {
     this.proc = spawn(binPath, [], {
@@ -49,9 +52,24 @@ class RustRpcClient {
       stdio: ["pipe", "pipe", "inherit"],
     });
     const rl = readline.createInterface({ input: this.proc.stdout });
+    const rejectAll = (err: Error) => {
+      while (this.waiters.length > 0) {
+        this.waiters.shift()!.reject(err);
+      }
+    };
     rl.on("line", (line) => {
       const next = this.waiters.shift();
-      if (next) next(line);
+      if (next) next.resolve(line);
+    });
+    this.proc.on("error", (err) => {
+      rejectAll(err instanceof Error ? err : new Error(String(err)));
+    });
+    this.proc.on("exit", (code, signal) => {
+      rejectAll(
+        new Error(
+          `e2e_bridge process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`
+        )
+      );
     });
   }
 
@@ -67,12 +85,15 @@ class RustRpcClient {
             reject(new Error("e2e_bridge process exited"));
             return;
           }
-          this.waiters.push((line) => {
-            try {
-              resolve(JSON.parse(line));
-            } catch (err) {
-              reject(err);
-            }
+          this.waiters.push({
+            resolve: (line) => {
+              try {
+                resolve(JSON.parse(line));
+              } catch (err) {
+                reject(err);
+              }
+            },
+            reject,
           });
           this.proc.stdin.write(JSON.stringify({ session, cmd, args }) + "\n");
         })

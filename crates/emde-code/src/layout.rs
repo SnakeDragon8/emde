@@ -173,10 +173,20 @@ fn extract_field_declarator(
                 .map(|c| extract_field_declarator(c, src, defines))
                 .unwrap_or_else(|| ("arr".to_string(), false, None));
             let size_node = node.child_by_field_name("size");
-            let len = size_node
-                .and_then(|s| parse_array_len(node_text(s, src), defines))
-                .unwrap_or(1);
-            let combined = Some(inner.2.unwrap_or(1) * len);
+            // Distinguish C99 flexible array member `uint8_t payload[];` (`size_node.is_none()` -> 0)
+            // from fixed-length arrays whose constant expression is resolved via macros.
+            let len = match size_node {
+                None => 0,
+                Some(s) => {
+                    let raw = node_text(s, src).trim();
+                    if raw.is_empty() {
+                        0
+                    } else {
+                        parse_array_len(raw, defines).unwrap_or(1)
+                    }
+                }
+            };
+            let combined = Some(if len == 0 { 0 } else { inner.2.unwrap_or(1) * len });
             (inner.0, inner.1, combined)
         }
         "parenthesized_declarator" => {
@@ -405,11 +415,76 @@ fn collect_structs(
     }
 }
 
+fn collect_typedef_aliases(node: Node, bytes: &[u8], out: &mut HashMap<String, String>) {
+    if node.kind() == "type_definition" {
+        if let (Some(ty), Some(decl)) = (
+            node.child_by_field_name("type"),
+            node.child_by_field_name("declarator"),
+        ) {
+            // Skip struct definitions with bodies (handled as struct layouts directly)
+            if !(ty.kind() == "struct_specifier" && ty.child_by_field_name("body").is_some()) {
+                let target_ty = node_text(ty, bytes).trim().to_string();
+                let alias = node_text(decl, bytes)
+                    .trim()
+                    .trim_start_matches('*')
+                    .trim()
+                    .to_string();
+                let is_ptr = node_text(decl, bytes).contains('*');
+                if !alias.is_empty() && !target_ty.is_empty() && alias != target_ty {
+                    let resolved = if is_ptr {
+                        format!("{target_ty}*")
+                    } else {
+                        target_ty
+                    };
+                    out.insert(alias, resolved);
+                }
+            }
+        }
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        collect_typedef_aliases(ch, bytes, out);
+    }
+}
+
+fn resolve_typedef_chain(
+    raw_type: &str,
+    aliases: &HashMap<String, String>,
+) -> (String, bool) {
+    let mut cur = strip_c_type_qualifiers(raw_type);
+    let mut is_ptr = false;
+    for _ in 0..8 {
+        let trimmed = cur.trim();
+        if let Some(base) = trimmed.strip_suffix('*') {
+            is_ptr = true;
+            cur = base.trim().to_string();
+            continue;
+        }
+        if let Some(next) = aliases.get(trimmed) {
+            cur = strip_c_type_qualifiers(next);
+            continue;
+        }
+        break;
+    }
+    (cur, is_ptr)
+}
+
 /// Compute ABI-accurate memory layouts for all C `struct` definitions in `code`.
 pub fn compute_struct_layouts(
     code: &str,
     abi: &AbiSpec,
     defines: &HashMap<String, MacroDef>,
+) -> Vec<StructLayout> {
+    compute_struct_layouts_with_known(code, abi, defines, None)
+}
+
+/// Compute ABI-accurate memory layouts with optional pre-populated external struct `(size, align)`
+/// definitions (e.g. from workspace headers or cross-file Phase 3 `hex` struct bindings).
+pub fn compute_struct_layouts_with_known(
+    code: &str,
+    abi: &AbiSpec,
+    defines: &HashMap<String, MacroDef>,
+    external_known: Option<&HashMap<String, (usize, usize)>>,
 ) -> Vec<StructLayout> {
     if !code.contains("struct") {
         return Vec::new();
@@ -419,10 +494,12 @@ pub fn compute_struct_layouts(
     };
 
     let pragma_timeline = compute_pragma_pack_timeline(code);
+    let mut typedef_aliases = HashMap::new();
+    collect_typedef_aliases(tree.root_node(), code.as_bytes(), &mut typedef_aliases);
     let mut parsed_structs = Vec::new();
     collect_structs(tree.root_node(), code, &pragma_timeline, defines, &mut parsed_structs);
 
-    let mut known: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut known: HashMap<String, (usize, usize)> = external_known.cloned().unwrap_or_default();
     let mut layouts = Vec::new();
 
     for st in parsed_structs {
@@ -439,7 +516,10 @@ pub fn compute_struct_layouts(
         let mut bf_state: Option<(usize, usize, usize)> = None;
 
         for f in &st.fields {
-            let (elem_size, nat_align) = type_size_align(&f.type_name, f.is_pointer, abi, &known);
+            let (resolved_type, alias_is_ptr) = resolve_typedef_chain(&f.type_name, &typedef_aliases);
+            let effective_is_ptr = f.is_pointer || alias_is_ptr;
+            let (elem_size, nat_align) =
+                type_size_align(&resolved_type, effective_is_ptr, abi, &known);
             let field_align = effective_pack.map(|p| nat_align.min(p)).unwrap_or(nat_align).max(1);
             max_align = max_align.max(field_align);
 
@@ -522,10 +602,10 @@ pub fn compute_struct_layouts(
             let total_field_size = elem_size * count;
             fields_out.push(StructFieldLayout {
                 name: f.name.clone(),
-                type_name: if let Some(n) = f.array_len {
-                    format!("{}[{n}]", f.type_name)
-                } else {
-                    f.type_name.clone()
+                type_name: match f.array_len {
+                    Some(0) => format!("{}[]", f.type_name),
+                    Some(n) => format!("{}[{n}]", f.type_name),
+                    None => f.type_name.clone(),
                 },
                 offset,
                 size: total_field_size,
@@ -680,5 +760,32 @@ typedef struct __attribute__((packed)) {
         assert_eq!(strip_c_type_qualifiers("const volatile __IO uint32_t"), "uint32_t");
         assert_eq!(strip_c_type_qualifiers("const struct_hdr_t"), "struct_hdr_t");
         assert_eq!(strip_c_type_qualifiers("__I GPIO__Input"), "GPIO__Input");
+    }
+
+    #[test]
+    fn supports_flexible_array_members_and_typedef_aliases() {
+        let code = r#"
+typedef uint16_t crc16_t;
+typedef uint8_t *buf_ptr_t;
+
+typedef struct {
+    uint16_t magic;
+    crc16_t crc;
+    buf_ptr_t owner;
+    uint8_t payload[];
+} FlexPacket_t;
+"#;
+        let defs = HashMap::new();
+        let layouts = compute_struct_layouts(code, &AbiSpec::default(), &defs);
+        assert_eq!(layouts.len(), 1);
+        let pkt = &layouts[0];
+        assert_eq!(pkt.name, "FlexPacket_t");
+        // magic(2) + crc(2) + owner(4) + payload[](0) = 8 bytes total (not 9 or 12!)
+        assert_eq!(pkt.total_size, 8);
+        let payload = pkt.fields.iter().find(|f| f.name == "payload").unwrap();
+        assert_eq!(payload.offset, 8);
+        assert_eq!(payload.size, 0);
+        assert_eq!(payload.array_len, Some(0));
+        assert_eq!(payload.type_name, "uint8_t[]");
     }
 }

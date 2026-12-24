@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef } from "react";
-import { Annotation, Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { Annotation, Compartment, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -54,6 +54,7 @@ export interface SourceEditorHandle {
   replaceCurrent: (query: string, activeIndex: number, replacement: string) => number;
   replaceAll: (query: string, replacement: string) => number;
   clearSearch: () => void;
+  applyContentUndoable: (nextContent: string) => void;
   undo: () => boolean;
   redo: () => boolean;
 }
@@ -143,15 +144,18 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
   } = props;
   const file = language !== "markdown";
   const callbacks = useRef(props);
-  callbacks.current = props;
   const wrap = useRef(new Compartment());
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const syncedValue = useRef(value);
   const onChangeRef = useRef(onChange);
   const onOpenMenuRef = useRef(onOpenContextMenu);
-  onChangeRef.current = onChange;
-  onOpenMenuRef.current = onOpenContextMenu;
+
+  useLayoutEffect(() => {
+    callbacks.current = props;
+    onChangeRef.current = onChange;
+    onOpenMenuRef.current = onOpenContextMenu;
+  });
 
   const wrapSelection = useCallback((prefix: string, suffix: string) => {
     const view = viewRef.current;
@@ -401,13 +405,11 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
           }
           const clampedIdx =
             matches.length > 0 ? ((activeIndex % matches.length) + matches.length) % matches.length : -1;
-          const effects = [
+          const effects: StateEffect<unknown>[] = [
             setSourceSearchEffect.of({ matches, activeIndex: clampedIdx }),
           ];
           if (clampedIdx >= 0) {
-            effects.push(
-              EditorView.scrollIntoView(matches[clampedIdx].from, { y: "center" }) as never
-            );
+            effects.push(EditorView.scrollIntoView(matches[clampedIdx].from, { y: "center" }));
           }
           view.dispatch({ effects });
           return matches.length;
@@ -452,6 +454,15 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
         clearSearch() {
           view.dispatch({
             effects: setSourceSearchEffect.of({ matches: [], activeIndex: -1 }),
+          });
+        },
+        applyContentUndoable(nextContent: string) {
+          const nextDoc = view.state.toText(nextContent);
+          const nextEndings = endingsOf(nextContent);
+          if (view.state.doc.eq(nextDoc) && view.state.field(endings) === nextEndings) return;
+          view.dispatch({
+            changes: { from: 0, to: view.state.doc.length, insert: nextDoc },
+            effects: setEndings.of(nextEndings),
           });
         },
         undo(): boolean {
@@ -499,7 +510,7 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: next },
         effects: setEndings.of(endingsOf(value)),
-        annotations: fromTab.of(true),
+        annotations: [fromTab.of(true), Transaction.addToHistory.of(false)],
       });
     }
   }, [value]);

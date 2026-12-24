@@ -105,8 +105,10 @@ describe("Typography & Monospace Guardrails", () => {
     }
 
     const mainTsx = fs.readFileSync(path.join(ROOT, "src/main.tsx"), "utf8");
-    expect(mainTsx).toContain("@fontsource/ibm-plex-sans/latin-400-italic.css");
-    expect(mainTsx).toContain("@fontsource/ibm-plex-sans/latin-600.css");
+    const mathViewTs = fs.readFileSync(path.join(ROOT, "src/viewers/MathNodeView.ts"), "utf8");
+    expect(mainTsx).not.toContain("@fontsource/ibm-plex-sans/");
+    expect(mathViewTs).toContain("@fontsource/ibm-plex-sans/latin-400-italic.css");
+    expect(mathViewTs).toContain("@fontsource/ibm-plex-sans/latin-600.css");
   });
 
   it("keeps classic fine-grid tables stripe-free with unified neutral hover tokens across all themes", () => {

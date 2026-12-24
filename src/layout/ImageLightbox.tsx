@@ -91,8 +91,10 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   } | null>(null);
   const suppressBackdropClickRef = useRef(false);
 
-  scaleRef.current = scale;
-  offsetRef.current = offset;
+  useLayoutEffect(() => {
+    scaleRef.current = scale;
+    offsetRef.current = offset;
+  }, [scale, offset]);
 
   const resetView = useCallback(() => {
     setScale(initialScaleRef.current);

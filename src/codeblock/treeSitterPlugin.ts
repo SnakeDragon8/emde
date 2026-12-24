@@ -10,12 +10,14 @@ import {
   syntaxHighlighting,
 } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
-import { cpp } from "@codemirror/lang-cpp";
 import type { FoldRange, HighlightSpan, SyntaxNavRole } from "@/types/emde";
 import { bridge } from "@/services/bridge";
 import { isAsmLang, isLinkerLang } from "@/utils/asmLdShared";
+import { buildByteToUtf16Table } from "@/utils/utf8";
 import { isCLikeLang } from "./peerCode";
 import { createBracketGuidesExtension } from "./bracketGuidesPlugin";
+
+export { buildByteToUtf16Table };
 
 export interface ResolvedSyntaxToken {
   from: number;
@@ -48,6 +50,59 @@ export const emdeCodeTheme = EditorView.theme({
   ".cm-content, .cm-line, .cm-gutters": {
     fontFamily: "var(--emde-font-mono)",
   },
+  ".cm-cursor, .cm-dropCursor": {
+    borderLeft: "none",
+    width: "2.2px",
+    borderRadius: "2px",
+    background: "var(--emde-caret-color)",
+    boxShadow: "0 0 8px rgba(var(--emde-caret-rgb), 0.36)",
+    transition:
+      "left 68ms cubic-bezier(0.22, 1, 0.36, 1), top 68ms cubic-bezier(0.22, 1, 0.36, 1), height 75ms ease, width 90ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease",
+  },
+  ".cm-cursorLayer": {
+    animation: "none",
+  },
+  "&.cm-focused .cm-cursor": {
+    animation: "emdeCaretBreathe 1.15s ease-in-out infinite",
+  },
+  ":root.emde-caret-moving &.cm-focused .cm-cursor": {
+    animation: "none",
+    opacity: "1",
+  },
+  ":root[data-caret-mode='overtype'] & .cm-cursor": {
+    width: "0.62em",
+    borderRadius: "3px",
+    background: "rgba(var(--emde-caret-rgb), 0.24)",
+    border: "1.5px solid var(--emde-caret-color)",
+    boxShadow: "0 0 10px rgba(var(--emde-caret-rgb), 0.28)",
+  },
+  "::selection": {
+    background: "transparent",
+    color: "inherit",
+  },
+  ".cm-selectionBackground, &:not(.cm-focused) .cm-selectionBackground": {
+    background: "transparent",
+  },
+  "&.cm-focused .cm-selectionBackground": {
+    background: "var(--emde-selection-bg)",
+    borderRadius: "2px",
+  },
+  ".cm-activeLine, &.cm-has-selection .cm-activeLine": {
+    backgroundColor: "transparent",
+  },
+  "&.cm-focused:not(.cm-has-selection) .cm-activeLine": {
+    backgroundColor: "rgba(127, 135, 152, 0.085)",
+  },
+  ".cm-activeLineGutter": {
+    background: "transparent",
+    color: "var(--emde-fg-muted)",
+    fontWeight: "400",
+  },
+  "&.cm-focused .cm-activeLineGutter": {
+    background: "transparent",
+    color: "var(--emde-fg)",
+    fontWeight: "500",
+  },
 });
 
 export const emdeHighlightStyle = HighlightStyle.define([
@@ -70,21 +125,6 @@ export const emdeHighlightStyle = HighlightStyle.define([
   { tag: [t.emphasis], fontStyle: "italic" },
   { tag: [t.link, t.url], color: "var(--emde-accent)" },
 ]);
-
-export function buildByteToUtf16Table(text: string): Uint32Array | null {
-  if (!/[^\x00-\x7f]/.test(text)) return null;
-  const table = new Uint32Array(new TextEncoder().encode(text).length + 1);
-  let byte = 0;
-  for (let i = 0; i < text.length;) {
-    const cp = text.codePointAt(i)!;
-    const bytes = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
-    table.fill(i, byte, byte + bytes);
-    byte += bytes;
-    i += cp > 65535 ? 2 : 1;
-  }
-  table[byte] = text.length;
-  return table;
-}
 
 function buildTsState(text: string, spans: HighlightSpan[]): TsFieldState {
   if (!spans.length) return { decos: Decoration.none, tokens: [] };
@@ -214,7 +254,7 @@ function resolveMarkdownCodeLanguage(info: string): Language | LanguageDescripti
     case "hh":
     case "hxx":
     case "hpp":
-      return cpp().language;
+      return getCachedMdDesc("cpp", async () => (await import("@codemirror/lang-cpp")).cpp());
     case "rs":
     case "rust":
       return getCachedMdDesc("rust", async () => (await import("@codemirror/lang-rust")).rust());
@@ -290,7 +330,7 @@ function resolveMarkdownCodeLanguage(info: string): Language | LanguageDescripti
     case "patch":
       return getCachedMdDesc(`emb:${token}`, async () => {
         const lang = (await import("./embeddedLanguages")).getEmbeddedCmLanguage(token);
-        return lang ? new LanguageSupport(lang) : new LanguageSupport(cpp().language);
+        return lang ? new LanguageSupport(lang) : (await import("@codemirror/lang-cpp")).cpp();
       });
     default:
       return null;
@@ -321,7 +361,7 @@ export function getFallbackCmLanguage(lang: string): Extension[] {
     case "hh":
     case "hxx":
     case "hpp":
-      return [cpp()];
+      return deferredLanguage(async () => (await import("@codemirror/lang-cpp")).cpp());
     case "rs":
     case "rust":
       return deferredLanguage(async () => (await import("@codemirror/lang-rust")).rust());

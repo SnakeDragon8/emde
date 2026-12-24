@@ -88,14 +88,26 @@
   --emde-caret-rgb: 37, 99, 235;
 
   /* UI & Inspector typography floor tokens (NEVER drop below 11.5px anywhere in the app) */
-  --emde-ui-font-base: 13px;
   --emde-ui-font-sm: 12px;
   --emde-ui-mono-base: 13px;
   --emde-ui-mono-sm: 11.5px;
 
+  /* Semantic caret & numeric radix tokens */
+  --emde-caret-en: #2563eb;
+  --emde-caret-zh: #e11d48;
+  --emde-caret-caps: #059669;
+  --emde-chip-hex: #1d4ed8;
+  --emde-chip-dec: #047857;
+  --emde-chip-bin: #6d28d9;
+
   /* Unified global stacking scale (every fixed/floating layer MUST reference these tokens) */
   --emde-z-topbar: 20;
+  --emde-z-findbar: 30;
   --emde-z-floating: 35;
+  --emde-z-drawer: 40;
+  --emde-z-popover: 44;
+  --emde-z-editor-popover: 46;
+  --emde-z-dropdown: 48;
   --emde-z-palette: 50;
   --emde-z-modal: 65;
   --emde-z-context-menu: 75;
@@ -155,6 +167,12 @@
 :root[data-theme="dark"] {
   --emde-caret-color: #60a5fa;
   --emde-caret-rgb: 96, 165, 250;
+  --emde-caret-en: #60a5fa;
+  --emde-caret-zh: #fb7185;
+  --emde-caret-caps: #34d399;
+  --emde-chip-hex: #93c5fd;
+  --emde-chip-dec: #6ee7b7;
+  --emde-chip-bin: #c4b5fd;
 }
 
 :root[data-theme="dark"][data-input-state="zh"] {

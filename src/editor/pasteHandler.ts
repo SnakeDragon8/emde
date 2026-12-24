@@ -60,7 +60,7 @@ export function createSmartPastePlugin(callbacks: SmartPasteCallbacks): Plugin {
           if (file) {
             event.preventDefault();
             void callbacks.onPasteImage(file).then((markdownPath) => {
-              if (!markdownPath) return;
+              if (!markdownPath || view.isDestroyed) return;
               const imgNode = emdeSchema.nodes.image.create({
                 src: markdownPath,
                 alt: file.name.replace(/\.[^.]+$/, "") || "pasted-image",
@@ -85,6 +85,7 @@ export function createSmartPastePlugin(callbacks: SmartPasteCallbacks): Plugin {
         if (htmlKind) {
           event.preventDefault();
           const info = `${htmlKind} live`;
+          const trimmed = text.trim();
           const codeNode = emdeSchema.nodes.code_block.create(
             {
               language: htmlKind,
@@ -92,15 +93,30 @@ export function createSmartPastePlugin(callbacks: SmartPasteCallbacks): Plugin {
               fence: "```",
               live: true,
             },
-            emdeSchema.text(text.trim())
+            emdeSchema.text(trimmed)
           );
-          const insertPos = view.state.selection.from;
+          const oldFrom = view.state.selection.from;
           const tr = view.state.tr.replaceSelectionWith(codeNode);
+          let insertPos: number | null = null;
+          const searchFrom = Math.max(0, Math.min(oldFrom, tr.selection.from) - 2);
+          const searchTo = Math.min(tr.doc.content.size, tr.selection.to + codeNode.nodeSize + 2);
+          tr.doc.nodesBetween(searchFrom, searchTo, (node, pos) => {
+            if (insertPos !== null) return false;
+            if (
+              node === codeNode ||
+              (node.type === emdeSchema.nodes.code_block &&
+                node.attrs.language === htmlKind &&
+                node.textContent === trimmed)
+            ) {
+              insertPos = pos;
+              return false;
+            }
+          });
           view.dispatch(tr.scrollIntoView());
 
-          const lineCount = text.trim().split(/\r?\n/).length;
-          if (lineCount > 80) {
-            callbacks.onLargeHtmlPasted(insertPos, htmlKind, text.trim(), lineCount);
+          const lineCount = trimmed.split(/\r?\n/).length;
+          if (lineCount > 80 && insertPos !== null) {
+            callbacks.onLargeHtmlPasted(insertPos, htmlKind, trimmed, lineCount);
           }
           return true;
         }

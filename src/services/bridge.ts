@@ -20,6 +20,7 @@ import type {
   ProjectCompileInfo,
   ProofreadIssue,
   SavedAsset,
+  SymbolLocation,
   SymbolLookupResult,
   SymbolSummary,
   TextDiffResult,
@@ -41,9 +42,19 @@ export interface WorkspaceBundle {
   files: Record<string, string>;
 }
 
+export type WorkspaceBundleResponse =
+  | ({ status: "loaded" } & WorkspaceBundle)
+  | { status: "skippedPendingLaunch" };
+
 export interface CodeSyntaxResult {
   spans: HighlightSpan[];
   folds: FoldRange[];
+}
+
+export interface BinarySourceInfo {
+  handle: string;
+  size: number;
+  relPath: string;
 }
 
 interface TauriInternalsShape {
@@ -185,16 +196,18 @@ export const bridge = {
     tabPaths: string[] = [],
     fallbackIfEmpty = true,
     skipIfPendingLaunch = false
-  ): Promise<WorkspaceBundle> {
-    const bundle = await invokeTauri<WorkspaceBundle>("open_workspace_bundle", {
+  ): Promise<WorkspaceBundleResponse> {
+    const res = await invokeTauri<WorkspaceBundleResponse>("open_workspace_bundle", {
       path,
       tabPaths,
       fallbackIfEmpty,
       skipIfPendingLaunch,
     });
-    projectRequests.clear();
-    syntaxRequests.clear();
-    return bundle;
+    if (res.status === "loaded") {
+      projectRequests.clear();
+      syntaxRequests.clear();
+    }
+    return res;
   },
 
   async initWorkspaceDir(): Promise<WorkspaceDiscovery> {
@@ -397,9 +410,10 @@ export const bridge = {
       .split("/")
       .map((s) => encodeURIComponent(s))
       .join("/");
-    return isAbs
-      ? `http://emde-asset.localhost/__abs__/${encoded}`
-      : `http://emde-asset.localhost/${encoded}`;
+    const isWindows =
+      typeof navigator === "undefined" || /Windows/i.test(navigator.userAgent);
+    const origin = isWindows ? "http://emde-asset.localhost" : "emde-asset://localhost";
+    return isAbs ? `${origin}/__abs__/${encoded}` : `${origin}/${encoded}`;
   },
 
   /* ==================== Anchors, Diff, History, Watcher & Code Semantics ==================== */
@@ -497,26 +511,29 @@ export const bridge = {
       undefined,
       current
     );
-    if (params.allowClangd && result.engineMode === "clangd") {
+    if (params.allowClangd && result.engineMode === "clangd" && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("emde:engine-status-dirty"));
     }
     return result;
   },
 
-  async lookupCodeSymbol(params: {
-    relPath?: string;
-    symbolName: string;
-    code: string;
-    peerCode?: string | null;
-    docPath?: string | null;
-    language: string;
-    line?: number;
-    col?: number;
-    anchorSrc?: string | null;
-    anchorStartLine?: number | null;
-    allowClangd?: boolean;
-    abi?: AbiSpec;
-  }): Promise<SymbolLookupResult> {
+  async lookupCodeSymbol(
+    params: {
+      relPath?: string;
+      symbolName: string;
+      code: string;
+      peerCode?: string | null;
+      docPath?: string | null;
+      language: string;
+      line?: number;
+      col?: number;
+      anchorSrc?: string | null;
+      anchorStartLine?: number | null;
+      allowClangd?: boolean;
+      abi?: AbiSpec;
+    },
+    current?: () => boolean
+  ): Promise<SymbolLookupResult> {
     const args = {
       symbolName: params.symbolName,
       code: params.code,
@@ -535,7 +552,9 @@ export const bridge = {
     };
     const result = await projectRequests.run(
       JSON.stringify(["lookup_code_symbol", args]),
-      () => invokeTauri<SymbolLookupResult>("lookup_code_symbol", args)
+      () => invokeTauri<SymbolLookupResult>("lookup_code_symbol", args),
+      undefined,
+      current
     );
     if (params.allowClangd && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("emde:engine-status-dirty"));
@@ -543,11 +562,44 @@ export const bridge = {
     return result;
   },
 
-  async findCodeReferences(query: ReferenceQuery): Promise<ReferenceHit[]> {
+  async findCodeReferences(
+    query: ReferenceQuery,
+    dirtyOverrides?: Record<string, string>,
+    includeMarkdown = true
+  ): Promise<ReferenceHit[]> {
     return invokeTauri<ReferenceHit[]>("find_code_references", {
       symbol: query.symbol,
       origin: query.origin ?? null,
+      dirtyOverrides: dirtyOverrides && Object.keys(dirtyOverrides).length > 0 ? dirtyOverrides : null,
+      includeMarkdown,
     });
+  },
+
+  async inspectSourceAnchor(
+    rawComment: string,
+    currentDocPath?: string | null
+  ): Promise<SymbolLocation | null> {
+    return invokeTauri<SymbolLocation | null>("inspect_source_anchor", {
+      rawComment,
+      currentDocPath: currentDocPath ?? null,
+    });
+  },
+
+  async openBinarySource(path: string): Promise<BinarySourceInfo> {
+    return invokeTauri<BinarySourceInfo>("open_binary_source", { path });
+  },
+
+  async readBinarySlice(handle: string, offset: number, length: number): Promise<Uint8Array> {
+    const raw = await invokeTauri<ArrayBuffer | number[]>("read_binary_slice", {
+      handle,
+      offset,
+      length,
+    });
+    return raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+  },
+
+  async closeBinarySource(handle: string): Promise<boolean> {
+    return invokeTauri<boolean>("close_binary_source", { handle });
   },
 
   async listWorkspaceSymbols(): Promise<SymbolSummary[]> {

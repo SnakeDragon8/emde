@@ -1,31 +1,34 @@
 import React, { useMemo, useState } from "react";
 import { Check, Copy, Pin } from "lucide-react";
-import type { MacroEvalResult, SymbolLocation } from "@/types/emde";
+import type { MacroEvalResult } from "@/types/emde";
 import {
   formatNumberRadices,
   formatSetBitsSummary,
   inferNumericFormatOptions,
-  openFloatingBitCalculator,
+  resolveMacroBigInt,
+  type AnchorBox,
   type FormatRadixOptions,
-} from "@/codeblock/engineeringDashboard";
-import { hideCtrlHoverPeek } from "@/codeblock/ctrlHoverPeek";
+} from "@/codeblock/numericFormat";
 
-interface MacroBitCardProps {
+export interface MacroBitCardTearOffPayload {
+  activeValue: bigint | null;
+  anchorBox: AnchorBox;
+  pointer: { x: number; y: number };
+}
+
+export interface MacroBitCardProps {
   macroEval: MacroEvalResult;
-  definition: SymbolLocation | null;
   copiedKey: string | null;
   onCopyInline: (key: string, val: string) => void;
-  renderInteractiveLine: (text: string) => React.ReactNode;
+  renderInteractiveLine?: (text: string) => React.ReactNode;
+  onTearOff?: (payload: MacroBitCardTearOffPayload) => void;
 }
 
 export const MacroBitCard: React.FC<MacroBitCardProps> = React.memo(
-  ({ macroEval, definition, copiedKey, onCopyInline, renderInteractiveLine }) => {
-    const hasNumeric =
-      macroEval.numericValue !== null && Number.isFinite(macroEval.numericValue);
-
+  ({ macroEval, copiedKey, onCopyInline, renderInteractiveLine, onTearOff }) => {
     const initialValue = useMemo(
-      () => (hasNumeric ? BigInt(Math.trunc(macroEval.numericValue!)) : null),
-      [hasNumeric, macroEval.numericValue]
+      () => resolveMacroBigInt(macroEval),
+      [macroEval]
     );
 
     const fmtOpts = useMemo(
@@ -72,7 +75,7 @@ export const MacroBitCard: React.FC<MacroBitCardProps> = React.memo(
     const modified = initialValue !== null && activeValue !== null && activeValue !== initialValue;
     const showExpr = Boolean(
       macroEval.expanded &&
-        (!initRadices || macroEval.expanded.trim() !== String(macroEval.numericValue))
+        (initialValue === null || macroEval.expanded.trim() !== initialValue.toString(10))
     );
 
     const uVal =
@@ -111,17 +114,12 @@ export const MacroBitCard: React.FC<MacroBitCardProps> = React.memo(
     };
 
     const handleTearOff = (e: React.MouseEvent<HTMLButtonElement>) => {
+      if (!onTearOff) return;
       e.preventDefault();
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
-      hideCtrlHoverPeek();
-      openFloatingBitCalculator({
-        parsed: null,
-        macroEval,
-        definition,
-        initialPinned: true,
-        initialValueOverride: activeValue,
-        rawCopyText: macroEval.name,
+      onTearOff({
+        activeValue,
         anchorBox: {
           left: rect.left,
           right: rect.right,
@@ -132,30 +130,33 @@ export const MacroBitCard: React.FC<MacroBitCardProps> = React.memo(
       });
     };
 
-    const tools = radices ? (
-      <div className="emde-ctx-macro-tools">
-        {modified && (
-          <button
-            type="button"
-            className="emde-nh-reset-btn"
-            data-testid="ctx-bit-reset-btn"
-            onClick={handleReset}
-          >
-            重置
-          </button>
-        )}
-        <button
-          type="button"
-          className="emde-ctx-tool-btn"
-          data-testid="ctx-macro-tearoff-btn"
-          onClick={handleTearOff}
-          title="固定为浮窗"
-          aria-label="固定为浮窗"
-        >
-          <Pin size={12} />
-        </button>
-      </div>
-    ) : null;
+    const tools =
+      radices && (modified || onTearOff) ? (
+        <div className="emde-ctx-macro-tools">
+          {modified && (
+            <button
+              type="button"
+              className="emde-nh-reset-btn"
+              data-testid="ctx-bit-reset-btn"
+              onClick={handleReset}
+            >
+              重置
+            </button>
+          )}
+          {onTearOff && (
+            <button
+              type="button"
+              className="emde-ctx-tool-btn"
+              data-testid="ctx-macro-tearoff-btn"
+              onClick={handleTearOff}
+              title="固定为浮窗"
+              aria-label="固定为浮窗"
+            >
+              <Pin size={12} />
+            </button>
+          )}
+        </div>
+      ) : null;
 
     return (
       <div
@@ -164,7 +165,9 @@ export const MacroBitCard: React.FC<MacroBitCardProps> = React.memo(
       >
         {showExpr && (
           <div className="emde-ctx-macro-head">
-            <div className="emde-ctx-macro-expr">{renderInteractiveLine(macroEval.expanded)}</div>
+            <div className="emde-ctx-macro-expr">
+              {renderInteractiveLine ? renderInteractiveLine(macroEval.expanded) : macroEval.expanded}
+            </div>
             {tools}
           </div>
         )}

@@ -28,6 +28,25 @@ async function rpcCall<T = unknown>(
   return body.data as T;
 }
 
+/**
+ * Lightweight Playwright fixture for self-mocked E2E tests that override `__TAURI_INTERNALS__`
+ * directly and do not need a temporary Rust workspace session spun up by `e2e_bridge`.
+ * Still enforces the zero-console-error/warning gate.
+ */
+export const testWithoutRustWorkspace = base.extend({
+  page: async ({ page }, use) => {
+    const issues: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "warning" || message.type() === "error") {
+        issues.push(`[${message.type()}] ${message.text()}`);
+      }
+    });
+    page.on("pageerror", (error) => issues.push(String(error)));
+    await use(page);
+    expect(issues, "Browser console and uncaught errors").toEqual([]);
+  },
+});
+
 export const test = base.extend<{ workspace: E2EWorkspace }>({
   page: async ({ page }, use) => {
     const issues: string[] = [];

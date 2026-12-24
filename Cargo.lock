@@ -892,7 +892,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
 name = "emde-app"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "emde-code",
  "emde-core",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "emde-code"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "emde-core",
  "encoding_rs",
@@ -927,10 +927,11 @@ dependencies = [
 
 [[package]]
 name = "emde-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "encoding_rs",
  "notify",
  "regex",
  "serde",
@@ -943,8 +944,9 @@ dependencies = [
 
 [[package]]
 name = "emde-hw"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
+ "emde-core",
  "serde",
 ]
 

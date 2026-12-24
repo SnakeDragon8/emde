@@ -11,6 +11,7 @@ import { toggleDriftDrawerForAnchor } from "@/codeblock/CodeBlockNodeView";
 import { parseSourceAnchorMeta } from "@/utils/anchorComment";
 import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
 import { inputCaretController } from "@/utils/inputCaretController";
+import { registerBlockingOverlay } from "@/utils/overlayBus";
 
 function parseSimpleYamlPairs(raw: string): Array<[string, string]> {
   const pairs: Array<[string, string]> = [];
@@ -35,6 +36,7 @@ export class FrontmatterNodeView implements NodeView {
   private getPos: () => number | undefined;
   private expanded = false;
   private cleanupOutside: (() => void) | null = null;
+  private releaseOverlay: (() => void) | null = null;
 
   constructor(node: PMNode, view: EditorView, getPos: () => number | undefined) {
     this.node = node;
@@ -69,6 +71,10 @@ export class FrontmatterNodeView implements NodeView {
     if (this.cleanupOutside) {
       this.cleanupOutside();
       this.cleanupOutside = null;
+    }
+    if (this.releaseOverlay) {
+      this.releaseOverlay();
+      this.releaseOverlay = null;
     }
   }
 
@@ -181,7 +187,18 @@ export class FrontmatterNodeView implements NodeView {
       commit();
     });
 
+    const cancelEdit = () => {
+      if (done) return;
+      done = true;
+      this.clearOutside();
+      this.expanded = false;
+      this.render(true);
+      this.view.focus();
+    };
     this.cleanupOutside = bindOutsideDismiss(this.dom, commit);
+    this.releaseOverlay = registerBlockingOverlay("frontmatter-edit", {
+      onEscape: cancelEdit,
+    });
     ta.addEventListener("blur", () => {
       if (document.hasFocus()) commit();
     });
@@ -189,11 +206,7 @@ export class FrontmatterNodeView implements NodeView {
       ev.stopPropagation();
       if (ev.key === "Escape") {
         ev.preventDefault();
-        done = true;
-        this.clearOutside();
-        this.expanded = false;
-        this.render(true);
-        this.view.focus();
+        cancelEdit();
       } else if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
         ev.preventDefault();
         commit();
@@ -287,6 +300,7 @@ export class HtmlCommentNodeView implements NodeView {
   private statusBadge: HTMLButtonElement | null = null;
   private editing = false;
   private cleanupOutside: (() => void) | null = null;
+  private releaseOverlay: (() => void) | null = null;
 
   constructor(
     node: PMNode,
@@ -302,6 +316,7 @@ export class HtmlCommentNodeView implements NodeView {
     this.dom.setAttribute("data-emde-comment", "true");
     isolateAtomNodeView(this.dom, () => this.editing);
     this.dom.addEventListener("emde-open-edit", () => {
+      if (!this.view.editable) return;
       if (!this.editing) {
         clearChipSelection(this.view);
         this.editing = true;
@@ -337,6 +352,10 @@ export class HtmlCommentNodeView implements NodeView {
     if (this.cleanupOutside) {
       this.cleanupOutside();
       this.cleanupOutside = null;
+    }
+    if (this.releaseOverlay) {
+      this.releaseOverlay();
+      this.releaseOverlay = null;
     }
   }
 
@@ -381,7 +400,22 @@ export class HtmlCommentNodeView implements NodeView {
         }
       };
 
+      const cancelEdit = () => {
+        if (done) return;
+        done = true;
+        this.clearOutside();
+        this.editing = false;
+        this.render();
+        const cachedResults = latestAnchorResultsByEditor.get(this.view);
+        if (this.view.editable && cachedResults && cachedResults.length > 0) {
+          this.applyAnchorResults(cachedResults);
+        }
+        this.view.focus();
+      };
       this.cleanupOutside = bindOutsideDismiss(this.dom, commit);
+      this.releaseOverlay = registerBlockingOverlay("comment-edit", {
+        onEscape: cancelEdit,
+      });
       input.addEventListener("blur", () => {
         if (document.hasFocus()) commit();
       });
@@ -393,15 +427,7 @@ export class HtmlCommentNodeView implements NodeView {
           this.view.focus();
         } else if (ev.key === "Escape") {
           ev.preventDefault();
-          done = true;
-          this.clearOutside();
-          this.editing = false;
-          this.render();
-          const cachedResults = latestAnchorResultsByEditor.get(this.view);
-          if (this.view.editable && cachedResults && cachedResults.length > 0) {
-            this.applyAnchorResults(cachedResults);
-          }
-          this.view.focus();
+          cancelEdit();
         }
       });
       this.dom.appendChild(input);

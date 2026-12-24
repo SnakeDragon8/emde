@@ -1,0 +1,463 @@
+/* ==================== In-Document Find & Replace Bar (Ctrl+F / Ctrl+H) ==================== */
+.emde-findbar {
+  position: absolute;
+  top: 10px;
+  right: 18px;
+  z-index: var(--emde-z-findbar);
+  display: flex;
+  flex-direction: column;
+  padding: 5px 7px;
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  border-radius: 10px;
+  box-shadow: var(--emde-shadow-popover);
+  will-change: transform, opacity;
+  animation: emdeSlideDown var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-findbar-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.emde-findbar-replace-row {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--emde-border);
+}
+
+.emde-find-spacer {
+  width: 24px;
+  flex-shrink: 0;
+}
+
+.emde-findbar input {
+  width: 180px;
+  border: none;
+  background: transparent;
+  font-size: 12.5px;
+  padding: 2px 4px;
+  outline: none;
+}
+
+.emde-find-count {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+  min-width: 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-find-btn {
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.emde-find-btn:hover:not(:disabled) {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-find-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.emde-find-match {
+  background: rgba(250, 204, 21, 0.35);
+  border-radius: 2px;
+}
+
+.emde-find-match.active {
+  background: rgba(249, 115, 22, 0.55);
+  outline: 1px solid rgba(234, 88, 12, 0.75);
+}
+
+/* ==================== Floating Selection Quick Bar ==================== */
+.emde-selection-bubble {
+  position: fixed;
+  z-index: var(--emde-z-floating);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  border-radius: 9px;
+  box-shadow: var(--emde-shadow-popover);
+  transition: left 130ms cubic-bezier(0.22, 1, 0.36, 1), top 130ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-bubble-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.1s ease;
+}
+
+.emde-bubble-btn:active {
+  transform: scale(0.92);
+}
+
+.emde-bubble-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-bubble-btn.active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+}
+
+.emde-bubble-btn.is-f8-active {
+  color: var(--emde-fg);
+}
+
+.emde-bubble-btn.copied,
+.emde-bubble-btn.copied:hover {
+  background: transparent;
+  color: var(--emde-ok);
+}
+
+.emde-bubble-btn.danger:hover {
+  background: rgba(217, 45, 32, 0.1);
+  color: var(--emde-danger);
+}
+
+.emde-bubble-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--emde-border);
+  margin: 0 2px;
+}
+
+/* ==================== Floating Link Editor Popover (from Context Menu) ==================== */
+.emde-link-popover {
+  position: fixed;
+  z-index: var(--emde-z-editor-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px 5px 9px;
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  border-radius: 9px;
+  box-shadow: var(--emde-shadow-popover);
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-link-popover-icon {
+  color: var(--emde-fg-muted);
+  flex-shrink: 0;
+}
+
+.emde-link-popover input {
+  width: 205px;
+  border: none;
+  background: transparent;
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg);
+  outline: none;
+}
+
+/* ==================== Jump Highlight Flash ==================== */
+@keyframes emdePopIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes emdePopOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -3px, 0) scale(0.97);
+  }
+}
+
+.emde-selection-bubble.is-closing,
+.emde-code-popover.is-closing {
+  pointer-events: none;
+  animation: emdePopOut 100ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes emdeFadeOnlyIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+/* ==================== Zero-Reflow Floating LaTeX Editor Popover ==================== */
+.emde-math-popover {
+  position: fixed;
+  z-index: var(--emde-z-editor-popover);
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  border-radius: 10px;
+  box-shadow: var(--emde-shadow-popover);
+  overflow: hidden;
+  /* Pure opacity fade (zero scale/translate shift) so the smooth caret locks pixel-exact on frame 0 */
+  animation: emdeFadeOnlyIn var(--emde-motion-duration) var(--emde-motion-ease);
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 12px;
+  width: min(732px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 58px);
+}
+
+.emde-math-popover-inline {
+  width: min(440px, calc(100vw - 24px));
+  height: 54px;
+}
+
+.emde-math-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+}
+
+.emde-math-popover-inline .emde-math-tools {
+  align-self: center;
+}
+
+.emde-math-resize {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  user-select: none;
+  touch-action: none;
+  color: var(--emde-fg-muted);
+}
+
+.emde-math-resize::after {
+  content: "";
+  position: absolute;
+  inset: 3px 4px 4px 3px;
+  background: linear-gradient(135deg, transparent 45%, currentColor 46% 53%,
+    transparent 54% 69%, currentColor 70% 77%, transparent 78%);
+  opacity: 0.65;
+}
+
+.emde-math-resize:hover {
+  color: var(--emde-accent);
+}
+
+@keyframes emdeSlideDown {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes emdeToastIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes emdeJumpFlash {
+  0% { background-color: var(--emde-accent-soft); }
+  100% { background-color: transparent; }
+}
+
+.emde-selection-bubble,
+.emde-context-menu {
+  will-change: transform, opacity;
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+@keyframes emdePaletteIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.emde-palette-box {
+  animation: emdePaletteIn 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.emde-toast,
+.emde-log-drawer {
+  will-change: transform, opacity;
+  animation: emdeToastIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-jump-flash {
+  animation: emdeJumpFlash 1.05s ease-out;
+  border-radius: 6px;
+}
+
+/* ==================== Slash Command Block-Insert Menu (/) ==================== */
+.emde-slash-menu {
+  position: fixed;
+  z-index: var(--emde-z-dropdown);
+  width: 236px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  box-shadow: var(--emde-shadow-popover);
+  will-change: transform, opacity;
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-slash-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 6px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--emde-fg);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.emde-slash-item.active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+}
+
+.emde-slash-icon {
+  display: inline-flex;
+  opacity: 0.78;
+}
+
+.emde-slash-label {
+  flex: 1;
+}
+
+.emde-slash-hint {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}
+
+/* ==================== CodeBlock Language Picker Popover ==================== */
+.emde-lang-picker {
+  position: fixed;
+  z-index: var(--emde-z-dropdown);
+  width: 128px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  box-shadow: var(--emde-shadow-popover);
+  will-change: transform, opacity;
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-lang-picker input {
+  width: 100%;
+  border: 1px solid var(--emde-border);
+  border-radius: 6px;
+  background: var(--emde-bg);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  padding: 4px 7px;
+  margin-bottom: 4px;
+  outline: none;
+}
+
+.emde-lang-picker input:focus {
+  border-color: var(--emde-accent);
+}
+
+.emde-lang-picker-list {
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.emde-lang-option {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 5px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg);
+  cursor: pointer;
+  text-align: left;
+}
+
+.emde-lang-option:hover,
+.emde-lang-option.active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+}
+
+.emde-lang-option-tag {
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}

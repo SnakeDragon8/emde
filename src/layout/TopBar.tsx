@@ -1,6 +1,8 @@
 import { markdownPath } from "@/services/fileLanguage";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
+  Check,
   Code2,
   Command,
   Eye,
@@ -15,6 +17,7 @@ import {
   PanelRight,
   Plus,
   Printer,
+  RotateCcw,
   Save,
   SaveAll,
   Search,
@@ -77,6 +80,10 @@ interface TopBarProps {
   onPrintDocument: () => void;
   onOpenFind: () => void;
   onOpenHistory: () => void;
+  autoSaveEnabled?: boolean;
+  onToggleAutoSave?: () => void;
+  canReopenClosedTab?: boolean;
+  onReopenClosedTab?: () => void;
 }
 
 function useNativeWindow(): DesktopWindowHandle | null {
@@ -131,6 +138,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onPrintDocument,
     onOpenFind,
     onOpenHistory,
+    autoSaveEnabled,
+    onToggleAutoSave,
+    canReopenClosedTab,
+    onReopenClosedTab,
   }) => {
     const [moreOpen, setMoreOpen] = useState(false);
     const [isMaximized, setIsMaximized] = useState(false);
@@ -140,8 +151,16 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
     const cancelDrag = useRef<(() => void) | null>(null);
+    const cancelTitlebarDragRef = useRef<(() => void) | null>(null);
+    const syncMaximizedRef = useRef<() => void>(() => {});
     const dragged = useRef(false);
-    useEffect(() => () => cancelDrag.current?.(), []);
+    useEffect(
+      () => () => {
+        cancelDrag.current?.();
+        cancelTitlebarDragRef.current?.();
+      },
+      []
+    );
 
     const beginTabDrag = (e: React.PointerEvent<HTMLDivElement>, id: string) => {
       if (e.button !== 0 || !e.isPrimary) return;
@@ -247,6 +266,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           })
           .catch(() => {});
       };
+      syncMaximizedRef.current = syncMaximized;
 
       document.documentElement.setAttribute("data-frameless", "true");
       syncMaximized();
@@ -262,6 +282,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
       return () => {
         disposed = true;
+        syncMaximizedRef.current = () => {};
         unlisten?.();
         document.documentElement.removeAttribute("data-frameless");
         document.documentElement.removeAttribute("data-window-maximized");
@@ -269,6 +290,26 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     }, [nativeWin]);
 
     // Close `⋯` document menu on Escape (via LIFO overlay stack) or outside click
+    const [moreMenuPos, setMoreMenuPos] = useState<{ top: number; right: number } | null>(null);
+
+    useLayoutEffect(() => {
+      if (!moreOpen) {
+        setMoreMenuPos(null);
+        return;
+      }
+      const updatePos = () => {
+        const rect = moreBtnRef.current?.getBoundingClientRect();
+        if (!rect) return;
+        setMoreMenuPos({
+          top: Math.round(rect.bottom + 6),
+          right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+        });
+      };
+      updatePos();
+      window.addEventListener("resize", updatePos);
+      return () => window.removeEventListener("resize", updatePos);
+    }, [moreOpen]);
+
     useEffect(() => {
       if (!moreOpen) return;
       const release = registerBlockingOverlay("topbar-more-menu", {
@@ -291,8 +332,30 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       };
     }, [moreOpen]);
 
+    const handleMinimize = () => {
+      void nativeWin?.minimize().catch(() => {});
+    };
+
+    const handleToggleMaximize = () => {
+      if (!nativeWin) return;
+      void nativeWin
+        .toggleMaximize()
+        .then(() => syncMaximizedRef.current())
+        .catch(() => {});
+    };
+
+    const handleCloseWindow = () => {
+      void nativeWin?.close().catch(() => {});
+    };
+
+    // Single source of truth for frameless titlebar drag & maximize (zero `data-tauri-drag-region`
+    // conflict with Tauri's injected document listener):
+    // - Double-click & rapid even clicks (2, 4, 6...) toggle maximize cleanly once per pair.
+    // - Dragging only engages after >= 4px pointer movement (measured in screen coords so window
+    //   resizes never false-trigger drag), keeping stationary clicks/rapid clicks out of Win32's
+    //   modal WM_NCLBUTTONDOWN drag loop.
     const handleTitlebarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
-      if (!isDesktopWindow || e.button !== 0) return;
+      if (!isDesktopWindow || !nativeWin || e.button !== 0) return;
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
@@ -301,25 +364,44 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       ) {
         return;
       }
-      if (!nativeWin) return;
-      if (e.detail === 2) {
-        e.preventDefault();
-        void nativeWin.toggleMaximize().catch(() => {});
-      } else if (!target?.hasAttribute("data-tauri-drag-region")) {
-        void nativeWin.startDragging().catch(() => {});
+      cancelTitlebarDragRef.current?.();
+      e.preventDefault();
+      if (e.detail >= 2 && e.detail % 2 === 0) {
+        handleToggleMaximize();
+        return;
       }
-    };
-
-    const handleMinimize = () => {
-      void nativeWin?.minimize().catch(() => {});
-    };
-
-    const handleToggleMaximize = () => {
-      void nativeWin?.toggleMaximize().catch(() => {});
-    };
-
-    const handleCloseWindow = () => {
-      void nativeWin?.close().catch(() => {});
+      const startScreenX = e.screenX;
+      const startScreenY = e.screenY;
+      const startClientX = e.clientX;
+      const startClientY = e.clientY;
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        window.removeEventListener("contextmenu", cleanup);
+        if (cancelTitlebarDragRef.current === cleanup) {
+          cancelTitlebarDragRef.current = null;
+        }
+      };
+      const onMove = (ev: MouseEvent) => {
+        if ((ev.buttons & 1) === 0) {
+          cleanup();
+          return;
+        }
+        const useClientFallback =
+          startScreenX === 0 && startScreenY === 0 && ev.screenX === 0 && ev.screenY === 0;
+        const dx = useClientFallback ? ev.clientX - startClientX : ev.screenX - startScreenX;
+        const dy = useClientFallback ? ev.clientY - startClientY : ev.screenY - startScreenY;
+        if (Math.hypot(dx, dy) >= 4) {
+          cleanup();
+          void nativeWin.startDragging().catch(() => {});
+        }
+      };
+      cancelTitlebarDragRef.current = cleanup;
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+      window.addEventListener("contextmenu", cleanup);
     };
 
     const runMoreAction = (fn: () => void) => {
@@ -331,11 +413,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       <header
         className={`emde-topbar ${isDesktopWindow ? "is-desktop" : ""}`}
         data-testid="topbar"
-        data-tauri-drag-region
         onMouseDown={handleTitlebarMouseDown}
       >
         <div className="emde-topbar-left">
-          <img src="/emde-icon.svg" alt="EMDE" className="emde-topbar-brand-icon" data-tauri-drag-region />
+          <img src="/emde-icon.svg" alt="EMDE" className="emde-topbar-brand-icon" />
           <button
             type="button"
             className={`emde-icon-btn ${sidebarOpen ? "active" : ""}`}
@@ -356,12 +437,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           </button>
         </div>
 
-        <div className="emde-topbar-divider" data-tauri-drag-region />
+        <div className="emde-topbar-divider" />
 
         <div
           className="emde-tabs"
           role="tablist"
-          data-tauri-drag-region
           onWheel={(e) => {
             if (!e.deltaX && !e.shiftKey && !e.ctrlKey) e.currentTarget.scrollLeft += e.deltaY;
           }}
@@ -450,10 +530,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           >
             <Plus size={13} />
           </button>
-          <div className="emde-tabs-drag-spacer" data-tauri-drag-region />
+          <div className="emde-tabs-drag-spacer" data-testid="topbar-drag-spacer" />
         </div>
 
-        <div className="emde-topbar-divider" data-tauri-drag-region />
+        <div className="emde-topbar-divider" />
 
         <div className="emde-topbar-right">
           <div className="emde-mode-segment" role="group" aria-label="三态视图切换">
@@ -532,13 +612,17 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <MoreHorizontal size={15} />
             </button>
 
-            {moreOpen && (
-              <div
-                ref={moreMenuRef}
-                className="emde-more-menu"
-                data-testid="topbar-more-menu"
-                role="menu"
-              >
+            {moreOpen &&
+              moreMenuPos &&
+              typeof document !== "undefined" &&
+              createPortal(
+                <div
+                  ref={moreMenuRef}
+                  className="emde-more-menu"
+                  data-testid="topbar-more-menu"
+                  role="menu"
+                  style={{ top: `${moreMenuPos.top}px`, right: `${moreMenuPos.right}px` }}
+                >
                 <button
                   type="button"
                   role="menuitem"
@@ -569,6 +653,19 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="emde-more-label">打开目录…</span>
                   <kbd className="emde-more-kbd">{modKey("Shift+O")}</kbd>
                 </button>
+                {onReopenClosedTab && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="emde-more-item"
+                    disabled={!canReopenClosedTab}
+                    onClick={() => runMoreAction(onReopenClosedTab)}
+                  >
+                    <RotateCcw size={13.5} className="emde-more-icon" />
+                    <span className="emde-more-label">重新打开已关闭标签</span>
+                    <kbd className="emde-more-kbd">{modKey("Shift+T")}</kbd>
+                  </button>
+                )}
 
                 <div className="emde-more-divider" />
 
@@ -594,6 +691,24 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="emde-more-label">另存为…</span>
                   <kbd className="emde-more-kbd">{modKey("Shift+S")}</kbd>
                 </button>
+                {onToggleAutoSave && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={Boolean(autoSaveEnabled)}
+                    data-testid="menu-toggle-autosave"
+                    className="emde-more-item"
+                    onClick={onToggleAutoSave}
+                  >
+                    <Check
+                      size={13.5}
+                      className="emde-more-icon"
+                      style={{ opacity: autoSaveEnabled ? 1 : 0 }}
+                    />
+                    <span className="emde-more-label">自动保存</span>
+                    <kbd className="emde-more-kbd">{autoSaveEnabled ? "已开" : "已关"}</kbd>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -730,14 +845,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="emde-more-label">全部命令</span>
                   <kbd className="emde-more-kbd">{modKey("K")}</kbd>
                 </button>
-              </div>
-            )}
+              </div>,
+                document.body
+              )}
           </div>
         </div>
 
         {isDesktopWindow && (
           <>
-            <div className="emde-topbar-divider emde-win-divider" data-tauri-drag-region />
+            <div className="emde-topbar-divider emde-win-divider" />
             <div className="emde-win-controls" data-testid="window-controls">
               <button
                 type="button"

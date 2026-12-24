@@ -1,4 +1,5 @@
 import type { ContextMenuAction, ContextMenuEntry, ContextMenuIconButton } from "@/types/emde";
+import { getPluginInsertItems } from "@/codeblock/codeBlockPlugins";
 import {
   HEADING_LABELS,
   type HeadingLevel,
@@ -620,17 +621,12 @@ export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMen
           label: "YAML Front Matter",
           run: () => opts.insert.onInsertBlock("frontmatter"),
         },
-        {
-          id: "ins-mermaid",
-          label: "Mermaid 图表",
-          dividerBefore: true,
-          run: () => opts.insert.onInsertBlock("mermaid"),
-        },
-        {
-          id: "ins-html",
-          label: "HTML 交互沙箱",
-          run: () => opts.insert.onInsertBlock("html_sandbox"),
-        },
+        ...getPluginInsertItems().map((item, idx) => ({
+          id: `ins-plugin-${item.kind}`,
+          label: item.label,
+          dividerBefore: item.dividerBefore ?? idx === 0,
+          run: () => opts.insert.onInsertBlock(item.kind as InsertBlockKind),
+        })),
         {
           id: "ins-para-above",
           label: "段落（上方）",
@@ -673,53 +669,63 @@ export function buildProseContextMenu(opts: ProseContextMenuOptions): ContextMen
 }
 
 export interface ChipContextMenuOptions {
+  readOnly?: boolean;
   copyLabel?: string;
   editLabel?: string;
   onCopy: () => void;
-  onCut: () => void;
-  onDelete: () => void;
+  onCut?: () => void;
+  onDelete?: () => void;
   onEdit?: () => void;
   extras?: ContextMenuAction[];
 }
 
 export function buildChipContextMenu(opts: ChipContextMenuOptions): ContextMenuEntry[] {
-  const items: ContextMenuEntry[] = [
-    {
-      kind: "icon-row",
-      id: "edit-strip",
-      columns: 3,
-      buttons: [
-        {
-          id: "chip-cut",
-          label: "剪切",
-          shortcut: "Ctrl+X",
-          icon: "cut",
-          run: opts.onCut,
-        },
+  const items: ContextMenuEntry[] = opts.readOnly
+    ? [
         {
           id: "chip-copy",
           label: opts.copyLabel || "复制",
           shortcut: "Ctrl+C",
-          icon: "copy",
           run: opts.onCopy,
         },
+      ]
+    : [
         {
-          id: "chip-delete",
-          label: "删除",
-          shortcut: "Delete",
-          icon: "delete",
-          danger: true,
-          run: opts.onDelete,
+          kind: "icon-row",
+          id: "edit-strip",
+          columns: 3,
+          buttons: [
+            {
+              id: "chip-cut",
+              label: "剪切",
+              shortcut: "Ctrl+X",
+              icon: "cut",
+              run: () => opts.onCut?.(),
+            },
+            {
+              id: "chip-copy",
+              label: opts.copyLabel || "复制",
+              shortcut: "Ctrl+C",
+              icon: "copy",
+              run: opts.onCopy,
+            },
+            {
+              id: "chip-delete",
+              label: "删除",
+              shortcut: "Delete",
+              icon: "delete",
+              danger: true,
+              run: () => opts.onDelete?.(),
+            },
+          ],
         },
-      ],
-    },
-  ];
+      ];
 
   if (opts.onEdit) {
     items.push({
       id: "chip-edit",
       label: opts.editLabel || "编辑",
-      shortcut: "双击",
+      shortcut: opts.readOnly ? undefined : "双击",
       dividerBefore: true,
       run: opts.onEdit,
     });
@@ -1136,44 +1142,10 @@ export function buildFileTreeContextMenu(opts: FileTreeContextMenuOptions): Cont
   return items;
 }
 
-export interface StructFieldMenuOptions {
-  fieldName: string;
-  structName: string;
-  nestedStruct?: string | null;
-  onCopyFieldInfo: () => void;
-  onCopyFieldName: () => void;
-  onCopyStructName: () => void;
-  onEnterNested?: () => void;
-}
-
-export function buildStructFieldMenu(opts: StructFieldMenuOptions): ContextMenuEntry[] {
-  const items: ContextMenuEntry[] = [
-    {
-      id: "struct-copy-info",
-      label: "复制",
-      run: opts.onCopyFieldInfo,
-    },
-    {
-      id: "struct-copy-name",
-      label: "复制名称",
-      run: opts.onCopyFieldName,
-    },
-    {
-      id: "struct-copy-type",
-      label: "复制结构体名",
-      run: opts.onCopyStructName,
-    },
-  ];
-  if (opts.nestedStruct && opts.onEnterNested) {
-    items.push({
-      id: "struct-enter-nested",
-      label: "查看布局",
-      dividerBefore: true,
-      run: opts.onEnterNested,
-    });
-  }
-  return items;
-}
+export {
+  buildStructFieldMenu,
+  type StructFieldMenuOptions,
+} from "@/layout/inspector/StructLayoutPane";
 
 export interface TabContextMenuOptions {
   tabName: string;

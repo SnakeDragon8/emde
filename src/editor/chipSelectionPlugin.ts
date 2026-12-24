@@ -278,6 +278,7 @@ export function createChipSelectionPlugin(): Plugin<ChipSelectionState | null> {
           return copyActiveChip(view, event as ClipboardEvent);
         },
         cut(view, event) {
+          if (!view.editable) return false;
           const chip = getChipSelection(view.state);
           if (!chip) return false;
           copyActiveChip(view, event as ClipboardEvent);

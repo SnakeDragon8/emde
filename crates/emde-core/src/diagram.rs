@@ -1,4 +1,4 @@
-use crate::fs::{relative_posix_path, resolve_within_workspace};
+use crate::fs::{atomic_write, relative_posix_path, resolve_within_workspace};
 use crate::workspace::{ensure_emde_layout, normalize_slashes};
 use crate::{EmdeError, Result};
 use base64::Engine;
@@ -70,7 +70,7 @@ pub fn extract_html_diagram(
     let html_path = diagrams_dir.join(&html_file_name);
     let png_path = diagrams_dir.join(&png_file_name);
 
-    fs::write(&html_path, html_content)?;
+    atomic_write(&html_path, html_content.as_bytes())?;
 
     let png_bytes = match png_base64 {
         Some(data) if !data.trim().is_empty() => {
@@ -84,7 +84,7 @@ pub fn extract_html_diagram(
         }
         _ => FALLBACK_PNG_BYTES.to_vec(),
     };
-    fs::write(&png_path, png_bytes)?;
+    atomic_write(&png_path, &png_bytes)?;
 
     let doc_dir = match current_doc_path {
         Some(doc) => {

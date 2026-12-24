@@ -9,10 +9,15 @@ import {
 } from "prosemirror-inputrules";
 import { isInTable } from "prosemirror-tables";
 import type { Node as PMNode } from "prosemirror-model";
-import type { OutlineItem } from "@/types/emde";
 import { emdeSchema, normalizeCalloutKind } from "./schema";
 import { isImeComposing } from "./imeGuard";
-import { META_AUTO_FOCUS_CODE, META_AUTO_OPEN_LANG_PICKER } from "./typoraKeymap";
+import {
+  extractOutline,
+  META_AUTO_FOCUS_CODE,
+  META_AUTO_OPEN_LANG_PICKER,
+} from "./pmMeta";
+
+export { extractOutline };
 
 export interface SearchState {
   query: string;
@@ -93,24 +98,6 @@ export function createSearchPlugin(): Plugin<SearchState> {
       },
     },
   });
-}
-
-export function extractOutline(doc: PMNode): OutlineItem[] {
-  const items: OutlineItem[] = [];
-  let idx = 0;
-  doc.descendants((node, pos) => {
-    if (node.type === emdeSchema.nodes.heading) {
-      items.push({
-        id: `h-${idx++}-${pos}`,
-        level: Number(node.attrs.level) || 1,
-        text: node.textContent.trim() || "—",
-        pos,
-      });
-      return false;
-    }
-    return !node.isTextblock;
-  });
-  return items;
 }
 
 function markRule(regex: RegExp, markType: typeof emdeSchema.marks.strong): InputRule {
@@ -365,9 +352,3 @@ export function findInitialSafeSelection(doc: PMNode): Selection {
   }
   return Selection.atStart(doc);
 }
-
-export {
-  isSourceAnchorComment,
-  parseSourceAnchorMeta,
-  type SourceAnchorMeta,
-} from "@/utils/anchorComment";

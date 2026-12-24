@@ -1,5 +1,5 @@
 use crate::anchor::check_document_anchors;
-use crate::fs::resolve_within_workspace;
+use crate::fs::{canonical_normalized, resolve_within_roots, resolve_within_workspace};
 use crate::workspace::WorkspaceConfig;
 use crate::Result;
 use regex::Regex;
@@ -108,6 +108,26 @@ fn proofread_fence_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^(\s*)(`{3,}|~{3,})(.*)$").unwrap())
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
 fn scan_markdown_proofread_inner(
     workspace_root: &Path,
     current_doc_path: Option<&str>,
@@ -115,12 +135,13 @@ fn scan_markdown_proofread_inner(
     check_raw_anchor_existence: bool,
 ) -> Result<Vec<ProofreadIssue>> {
     let mut issues = Vec::new();
+    let ws_canon = canonical_normalized(workspace_root);
     let doc_dir = match current_doc_path {
         Some(doc) => resolve_within_workspace(workspace_root, doc)
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| workspace_root.to_path_buf()),
-        None => workspace_root.to_path_buf(),
+            .unwrap_or_else(|| ws_canon.clone()),
+        None => ws_canon.clone(),
     };
 
     let link_re = proofread_link_re();
@@ -222,10 +243,14 @@ fn scan_markdown_proofread_inner(
                 if path_part.is_empty() {
                     continue;
                 }
-                let candidate = doc_dir.join(path_part);
+                let decoded = percent_decode_utf8(path_part);
+                let candidate = doc_dir.join(&decoded);
                 let exists = *exists_cache
                     .entry(candidate.clone())
-                    .or_insert_with(|| candidate.exists());
+                    .or_insert_with(|| {
+                        resolve_within_roots(&[ws_canon.as_path()], &candidate)
+                            .is_some_and(|p| p.exists())
+                    });
                 if !exists {
                     issues.push(ProofreadIssue {
                         id: format!("broken-link-{line_no}-{path_part}"),
@@ -264,5 +289,22 @@ mod tests {
         assert!(issues.iter().any(|i| i.category == "broken_link"));
         assert!(issues.iter().any(|i| i.category == "source_anchor"));
         assert!(issues.iter().any(|i| i.category == "large_html"));
+    }
+
+    #[test]
+    fn decodes_percent_encoded_links_and_blocks_workspace_escape() {
+        let outer = tempdir().unwrap();
+        let ws = outer.path().join("workspace");
+        fs::create_dir_all(ws.join("assets")).unwrap();
+        fs::write(ws.join("assets/my diagram.png"), b"png").unwrap();
+        fs::write(outer.path().join("outside.txt"), b"secret").unwrap();
+
+        let md = "![ok](assets/my%20diagram.png)\n[escape](../outside.txt)\n";
+        fs::write(ws.join("doc.md"), md).unwrap();
+
+        let issues = scan_markdown_proofread(&ws, Some("doc.md"), md).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].category, "broken_link");
+        assert!(issues[0].title.contains("../outside.txt"));
     }
 }

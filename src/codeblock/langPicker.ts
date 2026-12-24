@@ -1,11 +1,12 @@
 import { registerBlockingOverlay } from "@/utils/overlayBus";
+import { getPluginLangPresets } from "./codeBlockPlugins";
 
 export interface LanguagePreset {
   info: string;
   aliases?: string[];
 }
 
-export const LANGUAGE_PRESETS: LanguagePreset[] = [
+const CORE_LANGUAGE_PRESETS: LanguagePreset[] = [
   { info: "c", aliases: ["h"] },
   { info: "cpp", aliases: ["c++", "cc", "cxx", "hpp"] },
   { info: "asm", aliases: ["s", "armasm", "gas"] },
@@ -26,14 +27,29 @@ export const LANGUAGE_PRESETS: LanguagePreset[] = [
   { info: "javascript", aliases: ["js"] },
   { info: "typescript", aliases: ["ts"] },
   { info: "css" },
-  { info: "mermaid", aliases: ["mmd"] },
-  { info: "html" },
-  { info: "html live" },
-  { info: "svg" },
-  { info: "svg live" },
   { info: "markdown", aliases: ["md"] },
   { info: "text", aliases: ["txt", "plain"] },
 ];
+
+export function getLanguagePresets(): LanguagePreset[] {
+  const seen = new Set<string>();
+  const merged: LanguagePreset[] = [];
+  const pushUnique = (preset: LanguagePreset) => {
+    const key = preset.info.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(preset);
+  };
+  for (const p of CORE_LANGUAGE_PRESETS) {
+    if (p.info === "markdown") {
+      for (const pp of getPluginLangPresets()) pushUnique(pp);
+    }
+    pushUnique(p);
+  }
+  return merged;
+}
+
+export const LANGUAGE_PRESETS: LanguagePreset[] = getLanguagePresets();
 
 export interface OpenLangPickerOptions {
   anchorEl: HTMLElement;
@@ -51,11 +67,12 @@ export interface OpenLangPickerOptions {
 }
 
 export function matchLanguagePresets(filter: string): LanguagePreset[] {
+  const presets = getLanguagePresets();
   const q = filter.trim().toLowerCase();
-  if (!q) return LANGUAGE_PRESETS.slice();
+  if (!q) return presets;
 
   const scored: Array<{ preset: LanguagePreset; rank: number; order: number }> = [];
-  LANGUAGE_PRESETS.forEach((preset, order) => {
+  presets.forEach((preset, order) => {
     const infoLower = preset.info.toLowerCase();
     const aliases = preset.aliases ?? [];
     if (infoLower === q) {

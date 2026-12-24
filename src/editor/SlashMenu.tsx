@@ -1,8 +1,10 @@
 import React, { useEffect, useRef } from "react";
 import {
   AlertTriangle,
+  Binary,
   CheckSquare,
   Code2,
+  Cpu,
   GitBranch,
   Heading2,
   Heading3,
@@ -12,7 +14,9 @@ import {
   Quote,
   Sigma,
   Table2,
+  Waves,
 } from "lucide-react";
+import { getPluginSlashItems, type PluginSlashItemSpec } from "@/codeblock/codeBlockPlugins";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
 
 export interface SlashMenuItem {
@@ -23,7 +27,22 @@ export interface SlashMenuItem {
   icon: React.ReactNode;
 }
 
-export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
+function renderPluginSlashIcon(kind: PluginSlashItemSpec["iconKind"]): React.ReactNode {
+  switch (kind) {
+    case "mermaid":
+      return <GitBranch size={14} />;
+    case "html":
+      return <LayoutTemplate size={14} />;
+    case "hex":
+      return <Binary size={14} />;
+    case "reg":
+      return <Cpu size={14} />;
+    case "wavedrom":
+      return <Waves size={14} />;
+  }
+}
+
+const CORE_SLASH_BEFORE_PLUGINS: SlashMenuItem[] = [
   {
     id: "code",
     label: "代码块",
@@ -45,20 +64,9 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
     hint: "| | |",
     icon: <Table2 size={14} />,
   },
-  {
-    id: "mermaid",
-    label: "Mermaid 流程图",
-    keywords: ["mermaid", "flow", "diagram", "lct"],
-    hint: "mermaid",
-    icon: <GitBranch size={14} />,
-  },
-  {
-    id: "html",
-    label: "交互 HTML 沙盒",
-    keywords: ["html", "live", "sandbox", "sh"],
-    hint: "html live",
-    icon: <LayoutTemplate size={14} />,
-  },
+];
+
+const CORE_SLASH_AFTER_PLUGINS: SlashMenuItem[] = [
   {
     id: "h2",
     label: "二级标题",
@@ -110,10 +118,24 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
   },
 ];
 
+export function getSlashMenuItems(): SlashMenuItem[] {
+  const pluginItems: SlashMenuItem[] = getPluginSlashItems().map((item) => ({
+    id: item.id,
+    label: item.label,
+    keywords: item.keywords,
+    hint: item.hint,
+    icon: renderPluginSlashIcon(item.iconKind),
+  }));
+  return [...CORE_SLASH_BEFORE_PLUGINS, ...pluginItems, ...CORE_SLASH_AFTER_PLUGINS];
+}
+
+export const SLASH_MENU_ITEMS: SlashMenuItem[] = getSlashMenuItems();
+
 export function filterSlashItems(query: string): SlashMenuItem[] {
+  const all = getSlashMenuItems();
   const q = query.trim().toLowerCase();
-  if (!q) return SLASH_MENU_ITEMS;
-  return SLASH_MENU_ITEMS.filter(
+  if (!q) return all;
+  return all.filter(
     (item) =>
       item.label.toLowerCase().includes(q) ||
       item.id.includes(q) ||
@@ -149,7 +171,7 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({
 
   useEffect(() => {
     if (!state) return;
-    const release = registerBlockingOverlay("slash-menu");
+    const release = registerBlockingOverlay("slash-menu", { onEscape: onClose });
     const onDown = (e: MouseEvent) => {
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
         onClose();

@@ -3,10 +3,11 @@ use tauri::window::Color;
 use tauri::{AppHandle, Manager};
 
 fn theme_bg_color(theme: &str) -> Color {
+    // Matches `--emde-bg-chrome` in `src/themes/{light,sepia,dark}.css` and `THEME_WINDOW_BG`
     match theme {
-        "dark" => Color(20, 23, 29, 255),
-        "sepia" => Color(237, 230, 217, 255),
-        _ => Color(247, 248, 250, 255),
+        "dark" => Color(22, 22, 24, 255),
+        "sepia" => Color(237, 234, 224, 255),
+        _ => Color(245, 245, 247, 255),
     }
 }
 
@@ -248,10 +249,19 @@ mod win_ime {
 }
 
 #[tauri::command]
-pub fn get_input_method_state() -> InputMethodState {
+pub async fn get_input_method_state() -> InputMethodState {
     #[cfg(target_os = "windows")]
     {
-        win_ime::query()
+        tauri::async_runtime::spawn_blocking(win_ime::query)
+            .await
+            .unwrap_or(InputMethodState {
+                mode: "en".to_string(),
+                caps_lock: false,
+                ime_chinese: false,
+                hkl: 0,
+                open_status: 0,
+                conv_mode: 0,
+            })
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -313,8 +323,8 @@ mod win_shell {
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim().to_string();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return Err("无效的链接地址".to_string());
     }
@@ -326,24 +336,28 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         return Err("仅支持打开 http/https/mailto 外部链接".to_string());
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        win_shell::open_url(trimmed)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("无法打开外部链接：{e}"))?;
-        Ok(())
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("无法打开外部链接：{e}"))?;
-        Ok(())
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            win_shell::open_url(&trimmed)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&trimmed)
+                .spawn()
+                .map_err(|e| format!("无法打开外部链接：{e}"))?;
+            Ok(())
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&trimmed)
+                .spawn()
+                .map_err(|e| format!("无法打开外部链接：{e}"))?;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

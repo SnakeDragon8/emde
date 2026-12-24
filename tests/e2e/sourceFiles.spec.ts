@@ -145,19 +145,22 @@ test("external writes, review and dirty close target the correct tab", async ({ 
   await external("int remote;\r\n");
   const review = page.getByRole("button", { name: "按块审查" });
   await expect(review).toBeVisible();
+  await expect(page.getByTestId("status-external-conflict")).toBeVisible();
   await page.locator(".emde-tab-title", { hasText: "uart_design.md" }).click();
   await review.click();
   await page.getByTestId("hunk-apply-all").click();
   await expect(editor).toContainText("int remote;");
+  await expect(page.getByTestId("status-external-conflict")).toHaveCount(0);
   await editor.locator(".cm-content").click();
   await page.keyboard.press("Control+z");
   await expect(editor).toContainText("int local;");
+  // Closing dirty tab with default auto-save ON persists edits straight to disk, and Ctrl+Shift+T reopens it
   await page.getByLabel("关闭 uart.c", { exact: true }).click();
   await expect(page.locator(".ProseMirror")).toBeVisible();
-  await page.getByTestId("toast-host").getByText("恢复", { exact: true }).click();
-  await expect(editor).toContainText("int local;");
   await expect.poll(() => workspace.readFile(file))
     .toBe("int fresh;\r\nint local;");
+  await page.keyboard.press("Control+Shift+T");
+  await expect(editor).toContainText("int local;");
 });
 
 test("restores the active non-Markdown file and scrolling, with no rendered outline", async ({ page, workspace }) => {

@@ -3,9 +3,12 @@ import type { MediaDarkOverride } from "@/utils/darkMediaAdapt";
 import { ICON_CODE_13, ICON_EYE_13, ICON_MOON_13, ICON_SUN_13 } from "@/utils/icons";
 import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
 import { generateStaticFallbackPng } from "@/viewers/htmlSandboxUtils";
+import {
+  getCodeBlockPlugin,
+  type InteractiveCodeBlockSpec,
+  type MountedInteractiveViewer,
+} from "./codeBlockPlugins";
 import { CODEBLOCK_SCROLL_ROOT_SELECTOR } from "./codeBlockRegistry";
-import { mountHtmlSandboxPreview, type HtmlSandboxHandle } from "./htmlSandboxPreview";
-import { getCachedMermaidSvg, mountMermaidSvgInto, renderMermaidToSvg } from "./mermaidPreview";
 
 export interface CodeBlockPreviewHost {
   dom: HTMLElement;
@@ -13,11 +16,13 @@ export interface CodeBlockPreviewHost {
   cmContainer: HTMLElement;
   previewContainer: HTMLElement;
   cspBadge: HTMLSpanElement;
-  escBtn: HTMLButtonElement | null;
-  toggleBtn: HTMLButtonElement | null;
-  darkAdaptBtn: HTMLButtonElement | null;
+  getEscBtn: () => HTMLButtonElement | null;
+  getToggleBtn: () => HTMLButtonElement | null;
+  getDarkAdaptBtn: () => HTMLButtonElement | null;
   isReadOnly: boolean;
   getLang: () => string;
+  getInfo: () => string;
+  isLiveAttr: () => boolean;
   getCode: () => string;
   getTheme: () => ThemeMode;
   getPos: () => number | undefined;
@@ -41,10 +46,9 @@ export class CodeBlockPreviewController {
   private destroyed = false;
   private observer: IntersectionObserver | null = null;
   private attachRaf = 0;
-  private mermaidCache: { key: string; svg: string } | null = null;
   private previewRenderSeq = 0;
-  private lastSandboxHeight = 140;
-  private sandboxHandle: HtmlSandboxHandle | null = null;
+  private lastViewerHeight = 140;
+  private activeViewer: MountedInteractiveViewer | null = null;
   private darkOverride: MediaDarkOverride | undefined;
 
   constructor(host: CodeBlockPreviewHost) {
@@ -55,36 +59,58 @@ export class CodeBlockPreviewController {
     return this.showingPreview;
   }
 
+  public activePlugin(): InteractiveCodeBlockSpec | null {
+    return getCodeBlockPlugin(this.host.getLang());
+  }
+
   public isHtmlOrSvg(): boolean {
-    const l = this.host.getLang();
-    return l === "html" || l === "svg";
+    return Boolean(this.activePlugin()?.supportsExtract);
   }
 
   public isPreviewable(): boolean {
-    return this.isHtmlOrSvg() || this.host.getLang() === "mermaid";
+    return this.activePlugin() !== null;
+  }
+
+  public shouldDefaultPreview(): boolean {
+    const spec = this.activePlugin();
+    if (!spec) return false;
+    return spec.defaultPreview({
+      language: this.host.getLang(),
+      info: this.host.getInfo(),
+      live: this.host.isLiveAttr(),
+      hasContent: this.host.getCode().trim().length > 0,
+    });
   }
 
   public get darkAdaptLabel(): string {
-    return this.sandboxHandle?.darkAdapt === "invert" ? "显示原色" : "暗色适配";
+    return this.activeViewer?.darkAdapt === "invert" ? "显示原色" : "暗色适配";
   }
 
   public canToggleDarkAdapt(): boolean {
-    return (
-      this.isHtmlOrSvg() &&
-      this.showingPreview &&
-      this.host.getTheme() === "dark" &&
-      Boolean(this.sandboxHandle?.autoDarkCandidate || this.darkOverride !== undefined)
+    const spec = this.activePlugin();
+    return Boolean(
+      spec?.supportsDarkAdapt &&
+        this.showingPreview &&
+        this.host.getTheme() === "dark" &&
+        (this.activeViewer?.autoDarkCandidate || this.darkOverride !== undefined)
     );
   }
 
   public deactivateSandbox(): void {
-    this.sandboxHandle?.deactivate();
+    this.activeViewer?.deactivate?.();
   }
 
   public setupIntersectionObserver(): void {
-    if (!this.isPreviewable() || typeof IntersectionObserver === "undefined") return;
+    if (!this.isPreviewable()) {
+      this.observer?.disconnect();
+      this.observer = null;
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined" || this.observer) return;
     const attach = () => {
-      if (this.destroyed || !this.host.dom.isConnected || this.observer) return;
+      if (this.destroyed || !this.host.dom.isConnected || this.observer || !this.isPreviewable()) {
+        return;
+      }
       const scrollRoot = this.host.dom.closest(CODEBLOCK_SCROLL_ROOT_SELECTOR) as HTMLElement | null;
       const margin = this.host.isReadOnly ? "320px 0px 320px 0px" : "900px 0px 900px 0px";
       this.observer = new IntersectionObserver(
@@ -98,7 +124,11 @@ export class CodeBlockPreviewController {
           if (visible !== this.inViewport) {
             this.inViewport = visible;
             if (this.showingPreview && !this.host.isCollapsed()) {
-              this.renderPreview(false);
+              if (this.activeViewer?.onViewportChange) {
+                this.activeViewer.onViewportChange(visible);
+              } else {
+                this.renderPreview(false);
+              }
             }
           }
         },
@@ -118,11 +148,53 @@ export class CodeBlockPreviewController {
     });
   }
 
+  /** Synchronizes observer, toggle button text, and preview mode when block language/live attrs change dynamically. */
+  public syncCapabilities(prevPluginId: string | null, liveChanged: boolean): void {
+    const nextSpec = this.activePlugin();
+    if (!nextSpec) {
+      this.observer?.disconnect();
+      this.observer = null;
+      if (this.showingPreview) {
+        this.setPreviewMode(false, false);
+      } else {
+        this.cleanupActiveViewer();
+        this.refreshDarkAdaptBtn();
+      }
+      return;
+    }
+
+    this.setupIntersectionObserver();
+    this.refreshToggleButtonLabel();
+
+    if (prevPluginId !== nextSpec.id || liveChanged) {
+      const wantAuto = this.shouldDefaultPreview();
+      if (wantAuto) {
+        this.setPreviewMode(true, false);
+      } else if (this.showingPreview) {
+        this.renderPreview(false);
+      } else {
+        this.refreshDarkAdaptBtn();
+      }
+    }
+  }
+
+  private refreshToggleButtonLabel(): void {
+    const toggleBtn = this.host.getToggleBtn();
+    if (!toggleBtn) return;
+    toggleBtn.innerHTML = this.showingPreview
+      ? `${ICON_CODE_13}<span>源码</span>`
+      : `${ICON_EYE_13}<span>预览</span>`;
+    toggleBtn.title = this.showingPreview ? "查看源码" : "返回预览";
+    toggleBtn.setAttribute("aria-label", this.showingPreview ? "源码" : "预览");
+  }
+
   public setPreviewMode(show: boolean, animate = true): void {
-    const nextPreview = show && this.isPreviewable();
+    const spec = this.activePlugin();
+    const nextPreview = Boolean(show && spec);
     const fromHeight = animate ? this.host.bodyEl.getBoundingClientRect().height : 0;
     this.showingPreview = nextPreview;
-    if (this.host.escBtn) this.host.escBtn.style.display = "none";
+    const escBtn = this.host.getEscBtn();
+    if (escBtn) escBtn.style.display = "none";
     this.host.cspBadge.style.display = "none";
 
     // Switching preview/source while collapsed automatically unfolds smoothly
@@ -130,39 +202,31 @@ export class CodeBlockPreviewController {
       this.host.uncollapseSilently();
     }
 
-    if (this.host.toggleBtn) {
-      this.host.toggleBtn.innerHTML = this.showingPreview
-        ? `${ICON_CODE_13}<span>源码</span>`
-        : `${ICON_EYE_13}<span>预览</span>`;
-      this.host.toggleBtn.title = this.showingPreview ? "查看源码" : "返回预览";
-      this.host.toggleBtn.setAttribute("aria-label", this.showingPreview ? "源码" : "预览");
-    }
+    this.refreshToggleButtonLabel();
     this.host.refreshWrapBtnVisibility();
 
-    if (this.showingPreview) {
-      if (this.host.getLang() === "mermaid") {
-        // Zero-flicker Mermaid handoff: uses synchronous SVG cache when unchanged,
-        // or pre-renders off-screen BEFORE hiding CodeMirror when edited!
-        const cachedSvg = getCachedMermaidSvg(this.host.getCode(), this.host.getTheme());
-        if (this.inViewport || cachedSvg !== undefined) {
-          this.renderMermaidPreview(animate, fromHeight);
+    if (this.showingPreview && spec) {
+      if (spec.defersVisibilitySwap) {
+        const hasWarm = spec.hasWarmCache?.(this.host.getCode(), this.host.getTheme()) ?? false;
+        if (this.inViewport || hasWarm) {
+          this.renderPreview(animate, fromHeight);
         } else {
           this.host.cmContainer.style.display = "none";
           this.host.previewContainer.style.display = "block";
-          this.renderPreview(animate);
+          this.renderPreview(animate, fromHeight);
         }
         return;
       }
       this.host.cmContainer.style.display = "none";
       this.host.previewContainer.style.display = "block";
-      this.renderPreview(animate);
+      this.renderPreview(animate, fromHeight);
       if (animate) {
         animateHeightTransition(this.host.bodyEl, fromHeight);
         replayViewFadeIn(this.host.previewContainer);
       }
     } else {
       this.previewRenderSeq += 1;
-      this.cleanupSandboxListeners();
+      this.cleanupActiveViewer();
       this.refreshDarkAdaptBtn();
       this.host.previewContainer.innerHTML = "";
       this.host.previewContainer.style.display = "none";
@@ -175,14 +239,14 @@ export class CodeBlockPreviewController {
   }
 
   public toggleDarkAdapt(): void {
-    if (!this.isHtmlOrSvg() || !this.showingPreview) return;
-    const isInverted = this.sandboxHandle?.darkAdapt === "invert";
+    const spec = this.activePlugin();
+    if (!spec?.supportsDarkAdapt || !this.showingPreview) return;
+    const isInverted = this.activeViewer?.darkAdapt === "invert";
     this.darkOverride = isInverted ? "original" : "invert";
     this.renderPreview(false);
   }
 
   public onThemeChanged(): void {
-    this.mermaidCache = null;
     if (this.showingPreview && !this.host.isCollapsed()) {
       this.renderPreview(false);
     } else {
@@ -191,7 +255,6 @@ export class CodeBlockPreviewController {
   }
 
   public onContentChanged(): void {
-    this.mermaidCache = null;
     if (this.showingPreview && !this.host.isCollapsed()) {
       this.renderPreview(false);
     }
@@ -212,143 +275,90 @@ export class CodeBlockPreviewController {
     await this.host.onExtractDiagram(pos, lang, code, pngBase64);
   }
 
-  private cleanupSandboxListeners(): void {
-    this.sandboxHandle?.destroy();
-    this.sandboxHandle = null;
+  private cleanupActiveViewer(): void {
+    this.activeViewer?.destroy();
+    this.activeViewer = null;
   }
 
   private refreshDarkAdaptBtn(): void {
-    const btn = this.host.darkAdaptBtn;
+    const btn = this.host.getDarkAdaptBtn();
     if (!btn) return;
-    const handle = this.sandboxHandle;
-    const show =
-      this.isHtmlOrSvg() &&
-      this.showingPreview &&
-      this.host.getTheme() === "dark" &&
-      Boolean(handle && (handle.autoDarkCandidate || this.darkOverride !== undefined));
-    if (!show || !handle) {
+    const spec = this.activePlugin();
+    const viewer = this.activeViewer;
+    const show = Boolean(
+      spec?.supportsDarkAdapt &&
+        this.showingPreview &&
+        this.host.getTheme() === "dark" &&
+        viewer &&
+        (viewer.autoDarkCandidate || this.darkOverride !== undefined)
+    );
+    if (!show || !viewer) {
       btn.style.display = "none";
       return;
     }
-    const isInverted = handle.darkAdapt === "invert";
+    const isInverted = viewer.darkAdapt === "invert";
     btn.style.display = "inline-flex";
     btn.innerHTML = isInverted ? ICON_SUN_13 : ICON_MOON_13;
     btn.title = isInverted ? "显示原色" : "暗色适配";
     btn.setAttribute("aria-label", isInverted ? "显示原色" : "暗色适配");
   }
 
-  private renderPreview(animate = false): void {
-    this.cleanupSandboxListeners();
+  private renderPreview(animate = false, fromHeight?: number): void {
+    const spec = this.activePlugin();
+    const seq = ++this.previewRenderSeq;
+    this.cleanupActiveViewer();
+    if (!spec) {
+      this.refreshDarkAdaptBtn();
+      return;
+    }
 
+    const hasWarm = spec.hasWarmCache?.(this.host.getCode(), this.host.getTheme()) ?? false;
     // Off-screen skeleton without noisy technical copy (avoids eager WebView2 OOPIF creation off-screen)
-    if (!this.inViewport) {
+    if (!this.inViewport && !hasWarm) {
       this.refreshDarkAdaptBtn();
       this.host.previewContainer.innerHTML = "";
       const skeleton = document.createElement("div");
       skeleton.className = "emde-lazy-skeleton";
-      skeleton.style.height = `${this.lastSandboxHeight}px`;
+      skeleton.style.height = `${this.lastViewerHeight}px`;
       this.host.previewContainer.appendChild(skeleton);
       return;
     }
 
-    if (this.host.getLang() === "mermaid") {
-      this.refreshDarkAdaptBtn();
-      this.renderMermaidPreview(animate, this.host.bodyEl.getBoundingClientRect().height);
-      return;
-    }
-
-    this.host.previewContainer.innerHTML = "";
-    if (this.isHtmlOrSvg()) {
-      this.sandboxHandle = mountHtmlSandboxPreview({
-        code: this.host.getCode(),
-        lang: this.host.getLang() as "html" | "svg",
-        theme: this.host.getTheme(),
-        darkOverride: this.darkOverride,
-        previewContainer: this.host.previewContainer,
-        cspBadge: this.host.cspBadge,
-        escBtn: this.host.escBtn,
-        initialHeight: this.lastSandboxHeight,
-        onHeightChange: (h) => {
-          this.lastSandboxHeight = h;
-        },
-        onNotifyInspector: () => this.host.onNotifyInspector(),
-        onDoubleClickToSource: () => {
-          this.setPreviewMode(false);
-          this.host.onFocusCode();
-        },
-      });
-    }
-    this.refreshDarkAdaptBtn();
-  }
-
-  private mountMermaidSvg(svgHtml: string, isError: boolean, animate: boolean, fromHeight: number): void {
-    mountMermaidSvgInto({
+    const measureFrom = fromHeight ?? this.host.bodyEl.getBoundingClientRect().height;
+    this.activeViewer = spec.mountViewer({
+      code: this.host.getCode(),
+      language: this.host.getLang(),
+      info: this.host.getInfo(),
+      live: this.host.isLiveAttr(),
+      theme: this.host.getTheme(),
+      isReadOnly: this.host.isReadOnly,
       previewContainer: this.host.previewContainer,
       cmContainer: this.host.cmContainer,
       bodyEl: this.host.bodyEl,
-      svgHtml,
-      isError,
+      cspBadge: this.host.cspBadge,
+      escBtn: this.host.getEscBtn(),
+      darkAdaptBtn: this.host.getDarkAdaptBtn(),
+      inViewport: this.inViewport,
+      lastHeight: this.lastViewerHeight,
       animate,
-      fromHeight,
+      fromHeight: measureFrom,
+      darkOverride: this.darkOverride,
+      onHeightChange: (h) => {
+        this.lastViewerHeight = h;
+      },
+      onNotifyInspector: () => this.host.onNotifyInspector(),
       onDoubleClickToSource: () => {
         this.setPreviewMode(false);
         this.host.onFocusCode();
       },
+      isStillActive: () =>
+        !this.destroyed &&
+        seq === this.previewRenderSeq &&
+        this.showingPreview &&
+        !this.host.isCollapsed() &&
+        this.host.dom.isConnected,
     });
-  }
-
-  private renderMermaidPreview(animate = false, fromHeight = 0): void {
-    const seq = ++this.previewRenderSeq;
-    const theme = this.host.getTheme();
-    const code = this.host.getCode();
-    const cacheKey = `${theme}\0${code}`;
-
-    // Instant 0ms synchronous path when SVG is already cached locally or globally -> ZERO blank flash!
-    if (this.mermaidCache && this.mermaidCache.key === cacheKey) {
-      this.mountMermaidSvg(this.mermaidCache.svg, false, animate, fromHeight);
-      return;
-    }
-    const sharedCached = getCachedMermaidSvg(code, theme);
-    if (sharedCached !== undefined) {
-      this.mermaidCache = { key: cacheKey, svg: sharedCached };
-      this.mountMermaidSvg(sharedCached, false, animate, fromHeight);
-      return;
-    }
-
-    if (!animate) {
-      this.host.cmContainer.style.display = "none";
-      this.host.previewContainer.style.display = "block";
-    }
-
-    void (async () => {
-      try {
-        const svg = await renderMermaidToSvg(code, theme);
-        if (
-          this.destroyed ||
-          seq !== this.previewRenderSeq ||
-          !this.showingPreview ||
-          this.host.isCollapsed() ||
-          !this.host.dom.isConnected
-        ) {
-          return;
-        }
-        this.mermaidCache = { key: cacheKey, svg };
-        const liveFromHeight = animate ? this.host.bodyEl.getBoundingClientRect().height : 0;
-        this.mountMermaidSvg(svg, false, animate, liveFromHeight);
-      } catch (err) {
-        if (
-          this.destroyed ||
-          seq !== this.previewRenderSeq ||
-          !this.showingPreview ||
-          this.host.isCollapsed() ||
-          !this.host.dom.isConnected
-        ) {
-          return;
-        }
-        const liveFromHeight = animate ? this.host.bodyEl.getBoundingClientRect().height : 0;
-        this.mountMermaidSvg(String(err), true, animate, liveFromHeight);
-      }
-    })();
+    this.refreshDarkAdaptBtn();
   }
 
   public destroy(): void {
@@ -358,7 +368,7 @@ export class CodeBlockPreviewController {
       cancelAnimationFrame(this.attachRaf);
       this.attachRaf = 0;
     }
-    this.cleanupSandboxListeners();
+    this.cleanupActiveViewer();
     this.observer?.disconnect();
     this.observer = null;
   }

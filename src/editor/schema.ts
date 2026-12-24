@@ -42,7 +42,15 @@ const nodes: Record<string, NodeSpec> = {
       content: { default: "" },
       ...blockMetaAttrs,
     },
-    parseDOM: [{ tag: "pre[data-emde-frontmatter]" }],
+    parseDOM: [
+      {
+        tag: "pre[data-emde-frontmatter]",
+        preserveWhitespace: "full",
+        getAttrs(dom) {
+          return { content: (dom as HTMLElement).textContent ?? "" };
+        },
+      },
+    ],
     toDOM(node) {
       return [
         "pre",
@@ -59,7 +67,14 @@ const nodes: Record<string, NodeSpec> = {
       content: { default: "" },
       ...blockMetaAttrs,
     },
-    parseDOM: [{ tag: "div[data-emde-comment]" }],
+    parseDOM: [
+      {
+        tag: "div[data-emde-comment]",
+        getAttrs(dom) {
+          return { content: (dom as HTMLElement).textContent ?? "" };
+        },
+      },
+    ],
     toDOM(node) {
       const content = String(node.attrs.content || "");
       const isEmdeSrc = isSourceAnchorComment(content);
@@ -217,13 +232,27 @@ const nodes: Record<string, NodeSpec> = {
       emdeFile: { default: "" },
       ...blockMetaAttrs,
     },
-    parseDOM: [{ tag: "div[data-emde-diagram]" }],
+    parseDOM: [
+      {
+        tag: "div[data-emde-diagram]",
+        getAttrs(dom) {
+          const el = dom as HTMLElement;
+          return {
+            alt: el.getAttribute("data-emde-alt") ?? el.textContent ?? "",
+            src: el.getAttribute("data-emde-src") ?? "",
+            emdeFile: el.getAttribute("data-emde-file") ?? "",
+          };
+        },
+      },
+    ],
     toDOM(node) {
       return [
         "div",
         {
           "data-emde-diagram": "true",
           "data-emde-file": node.attrs.emdeFile,
+          "data-emde-src": node.attrs.src,
+          "data-emde-alt": node.attrs.alt,
         },
         node.attrs.alt || node.attrs.emdeFile,
       ];
@@ -270,7 +299,17 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       checked: { default: null as boolean | null },
     },
-    parseDOM: [{ tag: "li" }],
+    parseDOM: [
+      {
+        tag: "li",
+        getAttrs(dom) {
+          const raw = (dom as HTMLElement).getAttribute("data-checked");
+          if (raw === "true") return { checked: true };
+          if (raw === "false") return { checked: false };
+          return { checked: null };
+        },
+      },
+    ],
     toDOM(node) {
       if (typeof node.attrs.checked === "boolean") {
         return [
@@ -317,7 +356,22 @@ const nodes: Record<string, NodeSpec> = {
       colwidth: { default: null },
       align: { default: null as string | null },
     },
-    parseDOM: [{ tag: "th" }],
+    parseDOM: [
+      {
+        tag: "th",
+        getAttrs(dom) {
+          const el = dom as HTMLElement;
+          const rawAlign = (el.style.textAlign || el.getAttribute("align") || "").toLowerCase();
+          const align =
+            rawAlign === "left" || rawAlign === "center" || rawAlign === "right" ? rawAlign : null;
+          return {
+            colspan: Number(el.getAttribute("colspan")) || 1,
+            rowspan: Number(el.getAttribute("rowspan")) || 1,
+            align,
+          };
+        },
+      },
+    ],
     toDOM(node) {
       const attrs: Record<string, string> = {};
       if (node.attrs.align) attrs.style = `text-align:${node.attrs.align}`;
@@ -335,7 +389,22 @@ const nodes: Record<string, NodeSpec> = {
       colwidth: { default: null },
       align: { default: null as string | null },
     },
-    parseDOM: [{ tag: "td" }],
+    parseDOM: [
+      {
+        tag: "td",
+        getAttrs(dom) {
+          const el = dom as HTMLElement;
+          const rawAlign = (el.style.textAlign || el.getAttribute("align") || "").toLowerCase();
+          const align =
+            rawAlign === "left" || rawAlign === "center" || rawAlign === "right" ? rawAlign : null;
+          return {
+            colspan: Number(el.getAttribute("colspan")) || 1,
+            rowspan: Number(el.getAttribute("rowspan")) || 1,
+            align,
+          };
+        },
+      },
+    ],
     toDOM(node) {
       const attrs: Record<string, string> = {};
       if (node.attrs.align) attrs.style = `text-align:${node.attrs.align}`;

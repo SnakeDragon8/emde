@@ -192,7 +192,7 @@ pub(crate) fn strip_comments_per_line(content: &str, is_asm: bool) -> Vec<String
                             && rest
                                 .as_bytes()
                                 .get(kw.len())
-                                .map_or(true, |&c| !is_ident_continue(c))
+                                .is_none_or(|&c| !is_ident_continue(c))
                     });
                     if !is_preproc {
                         break;
@@ -373,8 +373,13 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
             || t.to_ascii_lowercase().starts_with(".thumb_func\t")
         {
             // Marks the next label definition as a Thumb function
-            for j in (idx + 1)..clean_lines.len().min(idx + 5) {
-                let nt = clean_lines[j].trim();
+            for (j, next_line) in clean_lines
+                .iter()
+                .enumerate()
+                .take(clean_lines.len().min(idx + 5))
+                .skip(idx + 1)
+            {
+                let nt = next_line.trim();
                 if nt.is_empty() || nt.starts_with('.') {
                     continue;
                 }
@@ -422,8 +427,8 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
         let raw_sig = raw_lines.get(idx).copied().unwrap_or("").trim().to_string();
 
         // 1. Preprocessor `#define NAME ...` in `.S`
-        if t.starts_with('#') {
-            let rest = t[1..].trim_start();
+        if let Some(after_hash) = t.strip_prefix('#') {
+            let rest = after_hash.trim_start();
             if let Some(after_def) = rest.strip_prefix("define") {
                 if after_def
                     .as_bytes()
@@ -482,8 +487,8 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
                 .trim_end_matches(',');
             if is_valid_ident(name) && seen.insert(name.to_string()) {
                 let mut end_line = line_no;
-                for j in (idx + 1)..clean_lines.len() {
-                    let jt = clean_lines[j].trim().to_ascii_lowercase();
+                for (j, next_line) in clean_lines.iter().enumerate().skip(idx + 1) {
+                    let jt = next_line.trim().to_ascii_lowercase();
                     if jt == ".endm" || jt.starts_with(".endm ") || jt.starts_with(".endm\t") {
                         end_line = j + 1;
                         break;
@@ -566,8 +571,8 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
                 "proc" => {
                     if seen.insert(name.to_string()) {
                         let mut end_line = line_no;
-                        for j in (idx + 1)..clean_lines.len() {
-                            if clean_lines[j]
+                        for (j, next_line) in clean_lines.iter().enumerate().skip(idx + 1) {
+                            if next_line
                                 .split_whitespace()
                                 .any(|tok| tok.eq_ignore_ascii_case("endp"))
                             {
@@ -595,11 +600,11 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
                         });
                     }
                 }
-                "macro" => {
-                    if seen.insert(name.to_string()) {
+                "macro"
+                    if seen.insert(name.to_string()) => {
                         let mut end_line = line_no;
-                        for j in (idx + 1)..clean_lines.len() {
-                            if clean_lines[j]
+                        for (j, next_line) in clean_lines.iter().enumerate().skip(idx + 1) {
+                            if next_line
                                 .split_whitespace()
                                 .any(|tok| tok.eq_ignore_ascii_case("mend"))
                             {
@@ -615,7 +620,6 @@ pub(crate) fn extract_asm_symbols(content: &str) -> Vec<CachedSymbol> {
                             signature: raw_sig,
                         });
                     }
-                }
                 _ => {}
             }
         }
@@ -1443,8 +1447,13 @@ pub(crate) fn extract_keil_asm_functions(content: &str) -> Vec<CachedSymbol> {
                 let mut open_found = false;
                 let mut depth = 0i32;
                 let mut end_line = i + 1;
-                for j in i..lines.len().min(i + 400) {
-                    for ch in lines[j].chars() {
+                for (j, line_j) in lines
+                    .iter()
+                    .enumerate()
+                    .take(lines.len().min(i + 400))
+                    .skip(i)
+                {
+                    for ch in line_j.chars() {
                         if ch == '{' {
                             depth += 1;
                             open_found = true;
@@ -1452,7 +1461,7 @@ pub(crate) fn extract_keil_asm_functions(content: &str) -> Vec<CachedSymbol> {
                             depth -= 1;
                         }
                     }
-                    if !open_found && lines[j].contains(';') {
+                    if !open_found && line_j.contains(';') {
                         break;
                     }
                     if open_found && depth == 0 {

@@ -1,6 +1,36 @@
+import type { ThemeMode } from "@/types/emde";
+
 export const FONT_SIZE_MIN = 12;
 export const FONT_SIZE_MAX = 24;
 export const FONT_SIZE_DEFAULT = 16;
+
+export const LEFT_WIDTH_DEFAULT = 248;
+export const LEFT_WIDTH_MIN = 200;
+export const LEFT_WIDTH_MAX = 380;
+
+export const RIGHT_WIDTH_DEFAULT = 460;
+export const RIGHT_WIDTH_MIN = 340;
+export const RIGHT_WIDTH_MAX = 720;
+export const RIGHT_WIDTH_EXPANDED_MIN = 600;
+
+export const F8_PALETTE_SIZE = 6;
+
+export const AUTO_SAVE_DEBOUNCE_MS = 2500;
+export const LARGE_DOC_DEBOUNCE_MS = 120;
+export const PROOFREAD_DEBOUNCE_MS = 150;
+
+/**
+ * Single source of truth for window chrome backdrop colors across:
+ * - `src/themes/{light,sepia,dark}.css` (`--emde-bg-chrome`)
+ * - `index.html` boot script
+ * - `src/app/usePreferencesAndToasts.ts`
+ * - `src-tauri/src/commands/platform.rs` (`theme_bg_color`)
+ */
+export const THEME_WINDOW_BG: Record<ThemeMode, string> = {
+  light: "#f5f5f7",
+  sepia: "#edeae0",
+  dark: "#161618",
+};
 
 export function nowClock(): string {
   return new Date().toTimeString().slice(0, 8);

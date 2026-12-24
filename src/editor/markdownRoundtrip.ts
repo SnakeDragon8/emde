@@ -2,6 +2,8 @@ import MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
 import { Fragment, Mark, Node as PMNode } from "prosemirror-model";
 import { emdeSchema, normalizeCalloutKind, type CalloutKind } from "./schema";
+import { serializeBlockFresh } from "./markdownSerializer";
+export { serializeBlockFresh };
 
 const md = new MarkdownIt({
   html: true,
@@ -357,10 +359,17 @@ function registerPairedScriptRule(
 registerPairedScriptRule("emde_sup", 0x5e /* ^ */, "sup_open", "sup_close", "sup");
 registerPairedScriptRule("emde_sub", 0x7e /* ~ */, "sub_open", "sub_close", "sub");
 
+export interface RawOriginEntry {
+  rawSource: string;
+  rawHash: string;
+}
+
 export interface RoundtripContext {
   eol: "\r\n" | "\n";
   trailingNewline: boolean;
   referenceDefs?: string[];
+  /** Per-document roundtrip origin table (isolated per tab; never globally evicted across open tabs). */
+  rawOrigins?: Map<number, RawOriginEntry>;
 }
 
 /**
@@ -414,17 +423,15 @@ function mapToLineRange(
     endLine: lineOffset + actualEnd,
   };
 }
-const MAX_RAW_ORIGIN_ENTRIES = 20_000;
 let nextRawOriginId = 1;
-const rawOriginRegistry = new Map<number, { rawSource: string; rawHash: string }>();
 
-function registerRawOrigin(rawSource: string, rawHash: string): number {
+function registerRawOrigin(
+  origins: Map<number, RawOriginEntry>,
+  rawSource: string,
+  rawHash: string
+): number {
   const id = nextRawOriginId++;
-  if (rawOriginRegistry.size >= MAX_RAW_ORIGIN_ENTRIES) {
-    const oldest = rawOriginRegistry.keys().next().value;
-    if (oldest !== undefined) rawOriginRegistry.delete(oldest);
-  }
-  rawOriginRegistry.set(id, { rawSource, rawHash });
+  origins.set(id, { rawSource, rawHash });
   return id;
 }
 
@@ -437,16 +444,21 @@ function fingerprint(node: PMNode, serialized: string): string {
   return `${node.type.name}:${(h >>> 0).toString(16)}:${serialized.length}`;
 }
 
-function attachRoundtripMeta(node: PMNode, rawSource: string | null, skipHash = false): PMNode {
+function attachRoundtripMeta(
+  node: PMNode,
+  rawSource: string | null,
+  skipHash = false,
+  rawOrigins?: Map<number, RawOriginEntry>
+): PMNode {
   if (!rawSource || !("rawId" in node.type.spec.attrs!)) {
     return node;
   }
-  if (skipHash) {
+  if (skipHash || !rawOrigins) {
     blockSources.set(node, rawSource);
     return node;
   }
   const rawHash = computeNodeFingerprint(node);
-  const rawId = registerRawOrigin(rawSource, rawHash);
+  const rawId = registerRawOrigin(rawOrigins, rawSource, rawHash);
   const tagged = node.type.create(
     {
       ...node.attrs,
@@ -474,6 +486,7 @@ export function parseMarkdownToDoc(
   ctx: RoundtripContext;
 } {
   const skipHash = Boolean(opts?.readOnly);
+  const rawOrigins = skipHash ? undefined : new Map<number, RawOriginEntry>();
   const eol: "\r\n" | "\n" = markdown.includes("\r\n") ? "\r\n" : "\n";
   const trailingNewline = markdown.endsWith("\n");
   const normalized = markdown.replace(/\r\n/g, "\n");
@@ -497,7 +510,8 @@ export function parseMarkdownToDoc(
       const fmNode = attachRoundtripMeta(
         emdeSchema.nodes.frontmatter.create({ content: inner }),
         rawFm,
-        skipHash
+        skipHash,
+        rawOrigins
       );
       attachLineRange(fmNode, { startLine: 1, endLine: endIdx + 1 });
       topBlocks.push(fmNode);
@@ -516,7 +530,7 @@ export function parseMarkdownToDoc(
   if (bodyText.trim().length > 0) {
     const env: { references?: Record<string, unknown> } = {};
     const tokens = md.parse(bodyText, env);
-    const nodes = tokensToBlocks(tokens, bodyLines, true, skipHash, bodyStartLine);
+    const nodes = tokensToBlocks(tokens, bodyLines, true, skipHash, bodyStartLine, rawOrigins);
     topBlocks.push(...nodes);
 
     if (env.references && Object.keys(env.references).length > 0) {
@@ -554,7 +568,12 @@ export function parseMarkdownToDoc(
 
   return {
     doc: emdeSchema.nodes.doc.create(null, Fragment.fromArray(topBlocks)),
-    ctx: referenceDefs ? { eol, trailingNewline, referenceDefs } : { eol, trailingNewline },
+    ctx: {
+      eol,
+      trailingNewline,
+      ...(referenceDefs ? { referenceDefs } : {}),
+      ...(rawOrigins ? { rawOrigins } : {}),
+    },
   };
 }
 
@@ -575,7 +594,8 @@ function tokensToBlocks(
   segLines: string[],
   isTopLevel: boolean,
   skipHash = false,
-  lineOffset = 0
+  lineOffset = 0,
+  rawOrigins?: Map<number, RawOriginEntry>
 ): PMNode[] {
   const result: PMNode[] = [];
   let i = 0;
@@ -588,7 +608,7 @@ function tokensToBlocks(
       const inlineTok = tokens[i + 1];
       const inlineContent = inlineTok ? parseInlineTokens(inlineTok.children || []) : [];
       let node = emdeSchema.nodes.heading.create({ level }, inlineContent);
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
       attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 3;
@@ -605,7 +625,7 @@ function tokensToBlocks(
       const diagramMatch = tryExtractDiagramEmbed(inlineChildren);
       if (isTopLevel && diagramMatch) {
         let node = emdeSchema.nodes.diagram_embed.create(diagramMatch);
-        node = attachRoundtripMeta(node, rawSlice, skipHash);
+        node = attachRoundtripMeta(node, rawSlice, skipHash, rawOrigins);
         attachLineRange(node, paraRange);
         result.push(node);
         i += 3;
@@ -619,7 +639,7 @@ function tokensToBlocks(
         inlineChildren[0].markup === "$$"
       ) {
         let node = emdeSchema.nodes.math_block.create({ latex: inlineChildren[0].content });
-        if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash);
+        if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash, rawOrigins);
         attachLineRange(node, paraRange);
         result.push(node);
         i += 3;
@@ -628,7 +648,7 @@ function tokensToBlocks(
 
       const inlineContent = inlineTok ? parseInlineTokens(inlineChildren) : [];
       let node = emdeSchema.nodes.paragraph.create(null, inlineContent);
-      if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, rawSlice, skipHash, rawOrigins);
       attachLineRange(node, paraRange);
       result.push(node);
       i += 3;
@@ -637,7 +657,7 @@ function tokensToBlocks(
 
     if (tok.type === "math_block") {
       let node = emdeSchema.nodes.math_block.create({ latex: tok.content });
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
       attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 1;
@@ -655,7 +675,7 @@ function tokensToBlocks(
         { language, info, fence, live },
         textNode ? [textNode] : []
       );
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
       const codeRange = mapToLineRange(tok.map, lineOffset, segLines);
       if (codeRange) {
         codeRange.contentStartLine =
@@ -669,7 +689,7 @@ function tokensToBlocks(
 
     if (tok.type === "hr") {
       let node = emdeSchema.nodes.horizontal_rule.create();
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
       attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 1;
@@ -679,7 +699,7 @@ function tokensToBlocks(
     if (tok.type === "emde_html_comment" || tok.type === "html_block") {
       const raw = (isTopLevel ? sliceLines(segLines, tok.map) : null) ?? tok.content.trimEnd();
       let node = emdeSchema.nodes.html_comment.create({ content: raw.trim() });
-      if (isTopLevel) node = attachRoundtripMeta(node, raw, skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, raw, skipHash, rawOrigins);
       attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i += 1;
@@ -700,7 +720,7 @@ function tokensToBlocks(
         { callout },
         blocks.length ? blocks : [emdeSchema.nodes.paragraph.create()]
       );
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
       attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i = closeIdx + 1;
@@ -726,7 +746,7 @@ function tokensToBlocks(
         const order = startAttr ? Number(startAttr) : 1;
         node = emdeSchema.nodes.ordered_list.create({ order }, listItems);
       }
-      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+      if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
       attachLineRange(node, mapToLineRange(tok.map, lineOffset, segLines));
       result.push(node);
       i = closeIdx + 1;
@@ -744,7 +764,7 @@ function tokensToBlocks(
       );
       if (rows.length > 0) {
         let node = emdeSchema.nodes.table.create(null, rows);
-        if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash);
+        if (isTopLevel) node = attachRoundtripMeta(node, sliceLines(segLines, tok.map), skipHash, rawOrigins);
         attachLineRange(node, tableRange);
         result.push(node);
       }
@@ -758,18 +778,90 @@ function tokensToBlocks(
   return result;
 }
 
+export type ImageFragmentRoute =
+  | { kind: "diagram"; baseSrc: string; emdeFile: string; rawFragment: string }
+  | { kind: "annotation"; baseSrc: string; annFile: string; rawFragment: string }
+  | { kind: "eda"; baseSrc: string; edaRef: string; rawFragment: string }
+  | {
+      kind: "pdf_crop";
+      baseSrc: string;
+      page: number;
+      rect?: [number, number, number, number];
+      rawFragment: string;
+    }
+  | { kind: "plain"; baseSrc: string; rawFragment: string | null };
+
+/**
+ * Unified `#fragment` image router covering:
+ * - `#emde=<file>` (sidecar interactive HTML diagram)
+ * - `#emde-ann=<file>` (Phase 3 `.emde.ann.json` layered annotation sidecar)
+ * - `#emde-eda=<ref>` (Phase 4 EasyEDA schematic/PCB reference)
+ * - `#page=<n>[&rect=x,y,w,h]` (Phase 4 PDF datasheet snippet crop)
+ */
+export function parseImageFragment(src: string): ImageFragmentRoute {
+  const hashIdx = src.indexOf("#");
+  if (hashIdx < 0) {
+    return { kind: "plain", baseSrc: src, rawFragment: null };
+  }
+  const baseSrc = src.slice(0, hashIdx);
+  const rawFragment = src.slice(hashIdx + 1);
+  if (!rawFragment) {
+    return { kind: "plain", baseSrc, rawFragment: null };
+  }
+
+  const params = new Map<string, string>();
+  for (const seg of rawFragment.split("&")) {
+    const eq = seg.indexOf("=");
+    if (eq > 0) {
+      const key = seg.slice(0, eq).trim().toLowerCase();
+      const val = seg.slice(eq + 1).trim();
+      if (val) params.set(key, val);
+    }
+  }
+
+  const emdeFile = params.get("emde");
+  if (emdeFile && !/\s/.test(emdeFile)) {
+    return { kind: "diagram", baseSrc, emdeFile, rawFragment };
+  }
+  const annFile = params.get("emde-ann");
+  if (annFile && !/\s/.test(annFile)) {
+    return { kind: "annotation", baseSrc, annFile, rawFragment };
+  }
+  const edaRef = params.get("emde-eda");
+  if (edaRef && !/\s/.test(edaRef)) {
+    return { kind: "eda", baseSrc, edaRef, rawFragment };
+  }
+  const pageRaw = params.get("page");
+  if (pageRaw && /^\d+$/.test(pageRaw)) {
+    const page = Number(pageRaw);
+    if (page >= 1) {
+      let rect: [number, number, number, number] | undefined;
+      const rectRaw = params.get("rect");
+      if (rectRaw) {
+        const parts = rectRaw.split(",").map((v) => Number(v.trim()));
+        if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+          rect = [parts[0], parts[1], parts[2], parts[3]];
+        }
+      }
+      return { kind: "pdf_crop", baseSrc, page, ...(rect ? { rect } : {}), rawFragment };
+    }
+  }
+
+  return { kind: "plain", baseSrc, rawFragment };
+}
+
 function tryExtractDiagramEmbed(
   children: Token[]
 ): { alt: string; src: string; emdeFile: string } | null {
   if (children.length !== 1 || children[0].type !== "image") return null;
   const img = children[0];
   const src = img.attrGet("src") || "";
-  const match = src.match(/#emde=([^&#\s]+)$/);
-  if (!match) return null;
+  const route = parseImageFragment(src);
+  if (route.kind !== "diagram") return null;
   return {
     alt: img.content || "",
     src,
-    emdeFile: match[1],
+    emdeFile: route.emdeFile,
   };
 }
 
@@ -1145,12 +1237,12 @@ function popMark(stack: Mark[], name: string) {
  * original `rawSource` ONLY if its `rawHash` still matches the current node fingerprint.
  * Shared by both serialization and `scrollToLine` so line mapping never reads stale `rawSource`.
  */
-export function getBlockSource(child: PMNode): string {
+export function getBlockSource(child: PMNode, ctx?: RoundtripContext): string {
   let source = blockSources.get(child);
   if (source === undefined) {
     const fresh = serializeBlockFresh(child);
     const rawId = child.attrs.rawId as number | null | undefined;
-    const entry = rawId != null ? rawOriginRegistry.get(rawId) : undefined;
+    const entry = rawId != null ? ctx?.rawOrigins?.get(rawId) : undefined;
     source =
       entry && fingerprint(child, fresh) === entry.rawHash
         ? entry.rawSource
@@ -1170,7 +1262,7 @@ export function serializeDocToMarkdown(doc: PMNode, ctx?: RoundtripContext): str
   let previousComment = false;
   for (let i = 0; i < doc.childCount; i++) {
     const child = doc.child(i);
-    const source = getBlockSource(child);
+    const source = getBlockSource(child, ctx);
     // A source anchor stays directly attached to its fenced block.
     if (i) joined += previousComment && child.type === emdeSchema.nodes.code_block ? "\n" : "\n\n";
     joined += source;
@@ -1191,295 +1283,3 @@ export function serializeDocToMarkdown(doc: PMNode, ctx?: RoundtripContext): str
   return joined;
 }
 
-export function serializeBlockFresh(node: PMNode, indent = ""): string {
-  switch (node.type.name) {
-    case "frontmatter":
-      return `---\n${node.attrs.content}\n---`;
-    case "html_comment":
-      return String(node.attrs.content || "");
-    case "paragraph":
-      return indent + serializeInline(node);
-    case "heading": {
-      const hashes = "#".repeat(Number(node.attrs.level) || 1);
-      return `${indent}${hashes} ${serializeInline(node)}`;
-    }
-    case "horizontal_rule":
-      return `${indent}---`;
-    case "math_block":
-      return `$$\n${node.attrs.latex}\n$$`;
-    case "diagram_embed":
-      return `![${node.attrs.alt || ""}](${node.attrs.src})`;
-    case "code_block": {
-      const fenceChar = String(node.attrs.fence || "```").startsWith("~") ? "~" : "`";
-      const info = String(node.attrs.info || node.attrs.language || "").trim();
-      const body = node.textContent;
-      const fenceRe = fenceChar === "~" ? /~+/g : /`+/g;
-      let maxRun = 2;
-      for (const m of body.matchAll(fenceRe)) {
-        if (m[0].length > maxRun) maxRun = m[0].length;
-      }
-      const fence = fenceChar.repeat(maxRun + 1);
-      return `${indent}${fence}${info}\n${body}\n${indent}${fence}`;
-    }
-    case "blockquote": {
-      const innerLines: string[] = [];
-      const callout = normalizeCalloutKind(node.attrs.callout as string | null);
-      if (callout) {
-        innerLines.push(`> [!${callout.toUpperCase()}]`);
-      }
-      node.forEach((child, _offset, idx) => {
-        if (idx > 0) innerLines.push(">");
-        const rendered = serializeBlockFresh(child);
-        for (const line of rendered.split("\n")) {
-          innerLines.push(line ? `> ${line}` : ">");
-        }
-      });
-      return innerLines.map((l) => indent + l).join("\n");
-    }
-    case "bullet_list": {
-      const marker = String(node.attrs.marker || "-");
-      const lines: string[] = [];
-      node.forEach((item) => {
-        lines.push(serializeListItem(item, `${marker} `, indent));
-      });
-      return lines.join("\n");
-    }
-    case "ordered_list": {
-      let num = Number(node.attrs.order) || 1;
-      const lines: string[] = [];
-      node.forEach((item) => {
-        lines.push(serializeListItem(item, `${num}. `, indent));
-        num++;
-      });
-      return lines.join("\n");
-    }
-    case "table":
-      return serializeTable(node);
-    default:
-      return node.textContent;
-  }
-}
-
-function serializeListItem(item: PMNode, prefix: string, indent: string): string {
-  const checked = item.attrs.checked as boolean | null;
-  const taskPrefix =
-    typeof checked === "boolean" ? (checked ? "[x] " : "[ ] ") : "";
-  const lines: string[] = [];
-  const subIndent = indent + " ".repeat(prefix.length);
-
-  item.forEach((child, _offset, idx) => {
-    if (idx === 0) {
-      lines.push(`${indent}${prefix}${taskPrefix}${serializeInline(child)}`);
-    } else {
-      lines.push(serializeBlockFresh(child, subIndent));
-    }
-  });
-  return lines.join("\n");
-}
-
-function serializeTable(table: PMNode): string {
-  const rows: string[][] = [];
-  const aligns: (string | null)[] = [];
-
-  table.forEach((row, _off, rowIdx) => {
-    const cells: string[] = [];
-    row.forEach((cell) => {
-      if (rowIdx === 0) aligns.push((cell.attrs.align as string | null) ?? null);
-      const cellParts: string[] = [];
-      for (let k = 0; k < cell.childCount; k++) {
-        cellParts.push(serializeInline(cell.child(k), true));
-      }
-      cells.push(cellParts.join("<br>"));
-    });
-    rows.push(cells);
-  });
-
-  if (rows.length === 0) return "";
-  const colCount = rows[0].length;
-  const sep = Array.from({ length: colCount }, (_, i) => {
-    const a = aligns[i];
-    if (a === "center") return ":---:";
-    if (a === "right") return "---:";
-    if (a === "left") return ":---";
-    return "---";
-  });
-
-  const fmtRow = (r: string[]) => `| ${r.join(" | ")} |`;
-  return [fmtRow(rows[0]), fmtRow(sep), ...rows.slice(1).map(fmtRow)].join("\n");
-}
-
-const INLINE_MARK_ORDER: Record<string, number> = {
-  link: 0,
-  strike: 1,
-  highlight: 2,
-  strong: 3,
-  em: 4,
-  underline: 5,
-  kbd: 6,
-  sub: 7,
-  sup: 8,
-};
-
-function orderContainerMarks(marks: readonly Mark[]): Mark[] {
-  return marks
-    .filter((m) => m.type.name in INLINE_MARK_ORDER)
-    .sort((a, b) => INLINE_MARK_ORDER[a.type.name] - INLINE_MARK_ORDER[b.type.name]);
-}
-
-function markOpenToken(mark: Mark): string {
-  switch (mark.type.name) {
-    case "link":
-      return "[";
-    case "strike":
-      return "~~";
-    case "highlight":
-      return "==";
-    case "strong":
-      return "**";
-    case "em":
-      return "*";
-    case "underline":
-      return "<u>";
-    case "kbd":
-      return "<kbd>";
-    case "sub":
-      return "<sub>";
-    case "sup":
-      return "<sup>";
-    default:
-      return "";
-  }
-}
-
-function markCloseToken(mark: Mark): string {
-  switch (mark.type.name) {
-    case "link": {
-      const titlePart = mark.attrs.title ? ` "${mark.attrs.title}"` : "";
-      return `](${mark.attrs.href}${titlePart})`;
-    }
-    case "strike":
-      return "~~";
-    case "highlight":
-      return "==";
-    case "strong":
-      return "**";
-    case "em":
-      return "*";
-    case "underline":
-      return "</u>";
-    case "kbd":
-      return "</kbd>";
-    case "sub":
-      return "</sub>";
-    case "sup":
-      return "</sup>";
-    default:
-      return "";
-  }
-}
-
-function formatInlineCode(raw: string, inTableCell: boolean): string {
-  // GFM splits table cell pipes before inline code parsing, and unescapes `\|` inside code spans.
-  const text = inTableCell ? raw.replace(/\|/g, "\\|") : raw;
-  let maxRun = 0;
-  for (const m of text.matchAll(/`+/g)) {
-    if (m[0].length > maxRun) maxRun = m[0].length;
-  }
-  const delim = "`".repeat(maxRun + 1);
-  const needsPadding =
-    text.startsWith("`") ||
-    text.endsWith("`") ||
-    (text.length > 0 && text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0);
-  return needsPadding ? `${delim} ${text} ${delim}` : `${delim}${text}${delim}`;
-}
-
-function escapeMarkdownText(text: string, inTableCell: boolean): string {
-  let s = text
-    // Escape backslashes before ASCII punctuation (including `\`) so literal escapes round-trip
-    .replace(/\\(?=[\\`*_{}[\]()#+\-.!~=|<>:$])/g, "\\\\")
-    // Escape literal `*`, `` ` ``, `[`, `]`
-    .replace(/([*`[\]])/g, "\\$1")
-    // Escape `_` outside intraword snake_case identifiers (`UART_Init` stays clean, `_em_` is escaped)
-    .replace(/(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "\\_")
-    // Escape strikethrough `~~`
-    .replace(/~~/g, "\\~\\~")
-    // Escape supported inline HTML tags so literal text `<u>` / `<br>` never morphs into marks
-    .replace(/<(\/?(?:u|kbd|sub|sup|mark|br)\b)/gi, "\\<$1");
-
-  // Escape `==` only when it could otherwise form a `==highlight==` pair (keeps `a == 0 && b == 1` clean)
-  if (/(?<!=)==(?![=\s])[^\n]*?(?<![=\s])==(?!=)/.test(s)) {
-    s = s.replace(/==/g, "\\=\\=");
-  }
-
-  // Escape `$` only when it could otherwise be parsed as math (`$$` or balanced `$...$`)
-  if (/\$\$|\$[^\n$]+\$/.test(s)) {
-    s = s.replace(/\$/g, "\\$");
-  }
-  if (inTableCell) {
-    s = s.replace(/\|/g, "\\|");
-  }
-  return s;
-}
-
-const FLANKING_MARKS = new Set(["strong", "em", "strike", "highlight"]);
-
-function serializeInlineLeaf(child: PMNode, inTableCell: boolean): string {
-  if (child.type === emdeSchema.nodes.hard_break) {
-    return inTableCell || child.attrs.asHtml ? "<br>" : "  \n";
-  }
-  if (child.type === emdeSchema.nodes.image) {
-    const titlePart = child.attrs.title ? ` "${child.attrs.title}"` : "";
-    return `![${child.attrs.alt || ""}](${child.attrs.src}${titlePart})`;
-  }
-  if (child.type === emdeSchema.nodes.math_inline) {
-    const rawLatex = String(child.attrs.latex || "");
-    const latex = inTableCell ? rawLatex.replace(/(?<!\\)\|/g, "\\|") : rawLatex;
-    return `$${latex}$`;
-  }
-  if (child.isText && child.text) {
-    const hasCode = child.marks.some((m) => m.type === emdeSchema.marks.code);
-    return hasCode
-      ? formatInlineCode(child.text, inTableCell)
-      : escapeMarkdownText(child.text, inTableCell);
-  }
-  return "";
-}
-
-function serializeInline(parent: PMNode, inTableCell = false): string {
-  const items: Array<{ node: PMNode; marks: Mark[] }> = [];
-  parent.forEach((child) => {
-    items.push({ node: child, marks: orderContainerMarks(child.marks) });
-  });
-
-  const renderRange = (start: number, end: number, depth: number): string => {
-    let out = "";
-    let i = start;
-    while (i < end) {
-      const mark = items[i].marks[depth];
-      if (!mark) {
-        out += serializeInlineLeaf(items[i].node, inTableCell);
-        i++;
-        continue;
-      }
-      let j = i + 1;
-      while (j < end && items[j].marks[depth]?.eq(mark)) {
-        j++;
-      }
-      const inner = renderRange(i, j, depth + 1);
-      if (FLANKING_MARKS.has(mark.type.name)) {
-        const m = inner.match(/^(\s*)([\s\S]*?)(\s*)$/);
-        if (!m || !m[2]) {
-          out += inner;
-        } else {
-          out += `${m[1]}${markOpenToken(mark)}${m[2]}${markCloseToken(mark)}${m[3]}`;
-        }
-      } else {
-        out += `${markOpenToken(mark)}${inner}${markCloseToken(mark)}`;
-      }
-      i = j;
-    }
-    return out;
-  };
-
-  return renderRange(0, items.length, 0);
-}

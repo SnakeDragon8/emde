@@ -1,0 +1,384 @@
+/* Unified Code Selection Popover (Compact Quick Bar + Optional Numeric Conversion Drawer) */
+.emde-code-popover {
+  position: fixed;
+  z-index: var(--emde-z-popover);
+  background: var(--emde-surface-glass);
+  backdrop-filter: blur(14px) saturate(1.25);
+  -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  color: var(--emde-fg);
+  border-radius: 9px;
+  box-shadow: var(--emde-shadow-popover);
+  padding: 4px;
+  font-family: var(--emde-font-ui);
+  will-change: transform, opacity;
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-code-popover.is-numeric {
+  animation-name: emdeFadeOnlyIn;
+  border-radius: 10px;
+  padding: 6px 8px 8px;
+  min-width: 296px;
+  max-width: 440px;
+}
+
+/* A flip can add ASCII or i32. Reserve one shared line and keep every
+   pointer target stationary, even when the card is anchored below the token. */
+.emde-code-popover[data-bits] {
+  width: 400px;
+}
+
+.emde-code-popover[data-bits="8"]:not(.emde-macro-popover) {
+  width: 296px;
+}
+
+.emde-code-popover[data-bits] .emde-number-hover-list {
+  min-height: 117px;
+  justify-content: space-evenly;
+}
+
+.emde-code-popover[data-bits="32"] .emde-number-hover-list {
+  min-height: 137px;
+}
+
+.emde-code-popover[data-bits] .emde-nh-row {
+  line-height: 19px;
+  padding-block: 3px;
+}
+
+.emde-code-popover.is-pinned {
+  box-shadow: 0 0 0 1.5px var(--emde-chip-ring), var(--emde-shadow-popover);
+}
+
+.emde-code-popover.emde-code-popover.is-dragging {
+  cursor: grabbing;
+  transition: none;
+  user-select: none;
+}
+
+.emde-selection-bubble.emde-selection-bubble.is-scrolling {
+  transition: none;
+}
+
+.emde-code-popover-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+}
+
+.emde-code-popover.is-numeric .emde-code-popover-bar {
+  cursor: grab;
+  gap: 10px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--emde-border);
+  margin-bottom: 6px;
+}
+
+.emde-code-popover.is-dragging .emde-code-popover-bar {
+  cursor: grabbing;
+}
+
+.emde-pin-btn {
+  color: var(--emde-fg-muted);
+  opacity: 0.72;
+  cursor: grab;
+}
+
+.emde-pin-btn:hover {
+  opacity: 1;
+}
+
+.emde-pin-btn.active {
+  opacity: 1;
+  color: var(--emde-accent);
+  background: var(--emde-accent-soft);
+}
+
+.emde-code-popover-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.emde-nh-reset-btn {
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-accent);
+  font-family: var(--emde-font-ui);
+  font-size: var(--emde-ui-font-sm);
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-nh-reset-btn:hover {
+  background: var(--emde-accent-soft);
+  border-color: var(--emde-accent);
+}
+
+.emde-code-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.emde-number-hover-meta {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: var(--emde-fg-muted);
+  background: var(--emde-bg-subtle);
+  border: 1px solid var(--emde-border);
+  border-radius: 99px;
+  padding: 1px 8px;
+  flex-shrink: 0;
+}
+
+.emde-number-hover-meta.kind-macro {
+  color: var(--emde-amber);
+  background: color-mix(in srgb, currentColor 9%, var(--emde-bg-elevated));
+  border-color: color-mix(in srgb, currentColor 36%, transparent);
+}
+
+/* Distinct Macro Expansion formula strip above HEX / DEC / BIN */
+.emde-nh-macro-strip {
+  display: grid;
+  grid-template-columns: 44px 1fr 16px;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  border: 1px solid var(--emde-border);
+  border-left: 3px solid var(--emde-accent);
+  background: var(--emde-bg-subtle);
+  padding: 6px 8px;
+  margin-bottom: 7px;
+  border-radius: 6px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-nh-macro-strip:hover {
+  background: var(--emde-bg-hover);
+  border-color: var(--emde-accent);
+}
+
+.emde-nh-macro-tag {
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--emde-accent);
+  text-align: center;
+}
+
+.emde-nh-macro-code {
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--emde-fg);
+  word-break: break-all;
+}
+
+.emde-nh-macro-strip:hover .emde-nh-copy {
+  opacity: 0.85;
+}
+
+.emde-nh-macro-strip.copied .emde-nh-copy {
+  opacity: 1;
+  color: var(--emde-ok);
+}
+
+.emde-number-hover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.emde-nh-row {
+  display: grid;
+  grid-template-columns: 46px 1fr 16px;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: 6px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, transform 0.08s ease;
+}
+
+.emde-nh-row:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-nh-row:active {
+  transform: scale(0.99);
+}
+
+.emde-nh-row.copied {
+  background: var(--emde-accent-soft);
+}
+
+/* Color-coded high-distinction radix pills (HEX blue / DEC emerald / BIN violet / i32 amber / ASCII rose) */
+.emde-nh-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--emde-font-ui);
+  font-size: var(--emde-ui-font-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--emde-fg-muted);
+  background: color-mix(in srgb, currentColor 10%, var(--emde-bg-elevated));
+}
+
+.emde-nh-key.kind-hex { color: var(--emde-blue); }
+.emde-nh-key.kind-dec { color: var(--emde-green); }
+.emde-nh-key.kind-bin { color: var(--emde-violet); }
+.emde-nh-key.kind-i32 { color: var(--emde-amber); }
+.emde-nh-key.kind-ascii { color: var(--emde-rose); }
+.emde-nh-key.kind-sci { color: var(--emde-cyan); }
+.emde-nh-key.kind-f32 { color: var(--emde-blue); }
+.emde-nh-key.kind-f64 { color: var(--emde-violet); }
+
+.emde-nh-val {
+  font-family: var(--emde-font-mono);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--emde-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.emde-nh-val.kind-bin {
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+  word-spacing: 3px;
+}
+
+.emde-nh-digits {
+  font-weight: 500;
+}
+
+.emde-nh-nib {
+  font-weight: 500;
+  color: var(--emde-fg);
+}
+
+/* ==================== Interactive Embedded Bit Inspector ==================== */
+.emde-bit-inspector {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--emde-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emde-bit-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emde-bit-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.emde-bit-nibble {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.emde-bit-nibble-range {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  line-height: 1.1;
+  color: var(--emde-fg-muted);
+  opacity: 0.72;
+  text-align: center;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-bit-cells {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.emde-bit-cell {
+  width: 21px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+  color: var(--emde-fg-muted);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-bit-cell.is-one {
+  color: var(--emde-violet);
+  background: color-mix(in srgb, currentColor 12%, var(--emde-bg-elevated));
+  border-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+
+.emde-bit-cell:is(:hover, :focus-visible) {
+  border-color: var(--emde-accent);
+  box-shadow: 0 0 0 1px var(--emde-accent);
+}
+
+.emde-bit-readout {
+  height: 24px;
+  display: flex;
+  align-items: center;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  background: var(--emde-bg-subtle);
+  border-radius: 5px;
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.emde-nh-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--emde-fg-muted);
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+
+.emde-nh-row:hover .emde-nh-copy {
+  opacity: 0.8;
+}
+
+.emde-nh-row.copied .emde-nh-copy {
+  opacity: 1;
+  color: var(--emde-ok);
+}

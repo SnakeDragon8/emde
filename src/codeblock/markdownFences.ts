@@ -1,6 +1,8 @@
 import type { EditorView } from "@codemirror/view";
 import type { FenceHighlightRequest } from "@/types/emde";
 import { bridge } from "@/services/bridge";
+import { parseSourceAnchorMeta } from "@/utils/anchorComment";
+import { utf8ByteOffsetAt } from "@/utils/utf8";
 import { isTreeSitterBackendLang, setTsSpansEffect } from "./treeSitterPlugin";
 
 export interface MarkdownFenceRegion {
@@ -18,18 +20,14 @@ export interface MarkdownFenceRegion {
 }
 
 const OPEN_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
-const ANCHOR_COMMENT_RE = /<!--\s*emde:([\s\S]*?)-->/;
 
 function parseAnchorComment(line: string): { src: string; startLine?: number } | null {
-  const m = line.match(ANCHOR_COMMENT_RE);
-  if (!m) return null;
-  const body = m[1];
-  const srcMatch = body.match(/\bsrc\s*=\s*"([^"]+)"/);
-  if (!srcMatch?.[1]) return null;
-  const linesMatch = body.match(/\blines\s*=\s*"(\d+)(?:-\d+)?"/);
-  const startLine = linesMatch ? Number.parseInt(linesMatch[1], 10) : undefined;
+  const meta = parseSourceAnchorMeta(line);
+  if (!meta) return null;
+  const lineMatch = meta.locatorLabel.match(/^L(\d+)/);
+  const startLine = lineMatch ? Number.parseInt(lineMatch[1], 10) : undefined;
   return {
-    src: srcMatch[1].trim(),
+    src: meta.src,
     ...(Number.isFinite(startLine) && (startLine ?? 0) > 0 ? { startLine } : {}),
   };
 }
@@ -211,17 +209,6 @@ export function findMarkdownInlineCodeAt(
     i++;
   }
   return null;
-}
-
-function utf8ByteOffsetAt(text: string, charPos: number): number {
-  let bytes = 0;
-  const limit = Math.min(charPos, text.length);
-  for (let i = 0; i < limit; ) {
-    const cp = text.codePointAt(i)!;
-    bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
-    i += cp > 65535 ? 2 : 1;
-  }
-  return bytes;
 }
 
 /**

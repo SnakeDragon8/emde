@@ -9,4 +9,7 @@
 @import "./editor.css";
 @import "./codeblock.css";
 @import "./viewers.css";
-@import "./overlays.css";
+@import "./dashboard.css";
+@import "./popovers.css";
+@import "./menus.css";
+@import "./modals.css";

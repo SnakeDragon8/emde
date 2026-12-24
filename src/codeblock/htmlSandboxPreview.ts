@@ -1,5 +1,6 @@
 import type { ThemeMode } from "@/types/emde";
 import { buildSandboxedSrcdoc } from "@/viewers/htmlSandboxUtils";
+import { mountScrollPassthroughHost } from "@/viewers/scrollPassthroughHost";
 import { ICON_SHIELD_12 } from "@/utils/icons";
 import type { MediaDarkOverride, SandboxDarkMode } from "@/utils/darkMediaAdapt";
 
@@ -27,7 +28,6 @@ export interface HtmlSandboxHandle {
 export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSandboxHandle {
   const built = buildSandboxedSrcdoc(opts.code, opts.lang, opts.theme, opts.darkOverride);
   const activeNonce = built.nonce;
-  let sandboxActivated = false;
 
   if (built.blockedExternalUrls.length > 0) {
     opts.cspBadge.style.display = "inline-flex";
@@ -36,10 +36,6 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
   } else {
     opts.cspBadge.style.display = "none";
   }
-
-  const frameWrap = document.createElement("div");
-  frameWrap.className = "emde-scroll-passthrough";
-  frameWrap.setAttribute("data-sandbox-active", "false");
 
   const iframe = document.createElement("iframe");
   iframe.className = "emde-sandbox-iframe";
@@ -67,41 +63,14 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
   });
   readyTimer = window.setTimeout(markReady, 180);
 
-  const shield = document.createElement("div");
-  shield.className = "emde-passthrough-shield";
-
-  const setActive = (active: boolean) => {
-    sandboxActivated = active;
-    frameWrap.setAttribute("data-sandbox-active", active ? "true" : "false");
-    shield.style.display = active ? "none" : "block";
-    if (opts.escBtn) opts.escBtn.style.display = active ? "inline-flex" : "none";
-  };
-
-  shield.addEventListener("click", (e) => {
-    e.stopPropagation();
-    setActive(true);
-    opts.onNotifyInspector();
+  const host = mountScrollPassthroughHost({
+    container: opts.previewContainer,
+    content: iframe,
+    overlayId: `html-sandbox-active:${activeNonce}`,
+    escBtn: opts.escBtn,
+    onActivate: opts.onNotifyInspector,
+    onDoubleClick: opts.onDoubleClickToSource,
   });
-
-  shield.addEventListener("dblclick", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    opts.onDoubleClickToSource();
-  });
-
-  const keydownEscHandler = (ev: KeyboardEvent) => {
-    if (ev.key === "Escape" && sandboxActivated) {
-      setActive(false);
-    }
-  };
-  window.addEventListener("keydown", keydownEscHandler);
-
-  const outsideClickHandler = (ev: MouseEvent) => {
-    if (sandboxActivated && !frameWrap.contains(ev.target as Node)) {
-      setActive(false);
-    }
-  };
-  document.addEventListener("mousedown", outsideClickHandler);
 
   const messageHandler = (ev: MessageEvent) => {
     const data = ev.data as { type?: string; nonce?: string; height?: number } | null;
@@ -119,14 +88,10 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
   };
   window.addEventListener("message", messageHandler);
 
-  frameWrap.appendChild(iframe);
-  frameWrap.appendChild(shield);
-  opts.previewContainer.appendChild(frameWrap);
-
   return {
     darkAdapt: built.darkAdapt,
     autoDarkCandidate: built.autoDarkCandidate,
-    deactivate: () => setActive(false),
+    deactivate: () => host.deactivate(),
     destroy: () => {
       destroyed = true;
       if (readyRaf) {
@@ -137,9 +102,8 @@ export function mountHtmlSandboxPreview(opts: HtmlSandboxMountOptions): HtmlSand
         window.clearTimeout(readyTimer);
         readyTimer = null;
       }
+      host.destroy();
       window.removeEventListener("message", messageHandler);
-      window.removeEventListener("keydown", keydownEscHandler);
-      document.removeEventListener("mousedown", outsideClickHandler);
     },
   };
 }

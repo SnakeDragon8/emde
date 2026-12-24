@@ -64,6 +64,20 @@ export function registerPinnedPopover(
   };
 }
 
+export function renamePinnedPopoversForTab(oldTabId: string, newTabId: string): void {
+  if (!oldTabId || !newTabId || oldTabId === newTabId) return;
+  const oldPrefix = `${oldTabId}::`;
+  for (const rec of pinnedRecords.values()) {
+    if (rec.ownerDocPath === oldTabId) {
+      rec.ownerDocPath = newTabId;
+      if (rec.ownerTabKey.startsWith(oldPrefix)) {
+        rec.ownerTabKey = `${newTabId}::${rec.ownerTabKey.slice(oldPrefix.length)}`;
+      }
+      rec.el.style.display = rec.ownerTabKey === activeTabKey ? "" : "none";
+    }
+  }
+}
+
 export function disposePinnedPopoversForDoc(docPath: string): void {
   for (const rec of Array.from(pinnedRecords.values())) {
     if (rec.ownerDocPath === docPath) {

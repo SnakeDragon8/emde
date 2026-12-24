@@ -21,7 +21,7 @@ test("drag reorders tabs without activation and persists the new session order",
   await page.reload();
   await expect(titles).toHaveText(moved);
   await expect(page.locator(".emde-tab.active")).toContainText(files[2]);
-  await expect(page.locator(".emde-tabs-drag-spacer[data-tauri-drag-region]")).toBeVisible();
+  await expect(page.getByTestId("topbar-drag-spacer")).toBeVisible();
   await tabs.first().click();
   await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
   await tabs.last().click({ button: "right" });
@@ -53,6 +53,7 @@ test("Tauri window actions stay separate from tab gestures", async ({ page }) =>
             case "open_workspace": return { workspaceRoot: root, config: {}, hasConfig: false };
             case "open_workspace_bundle":
               return {
+                status: "loaded",
                 discovery: { workspaceRoot: root, config: {}, hasConfig: false },
                 tree: paths.map(name => ({ name, relPath: name, isDir: false, children: [] })),
                 files: Object.fromEntries(paths.map(name => [name, "# Demo"])),
@@ -65,7 +66,10 @@ test("Tauri window actions stay separate from tab gestures", async ({ page }) =>
             case "plugin:window|is_maximized": return false;
             case "plugin:window|start_dragging":
             case "plugin:window|toggle_maximize":
-              document.body.dataset.actions = (document.body.dataset.actions ?? "") + command.split("|")[1];
+            case "plugin:window|internal_toggle_maximize":
+              document.body.dataset.actions =
+                (document.body.dataset.actions ? document.body.dataset.actions + "," : "") +
+                command.split("|")[1];
               return;
             default: return [];
           }
@@ -73,9 +77,24 @@ test("Tauri window actions stay separate from tab gestures", async ({ page }) =>
       },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
+    // Mirror Tauri v2's real injected `drag.js` document listener so any accidental
+    // `data-tauri-drag-region` dual-trigger would immediately fail this test!
+    document.addEventListener("mousedown", (e) => {
+      if (e.button === 0 && (e.detail === 1 || e.detail === 2)) {
+        const el = e.target as HTMLElement | null;
+        if (el?.hasAttribute("data-tauri-drag-region")) {
+          const cmd = e.detail === 2 ? "internal_toggle_maximize" : "start_dragging";
+          (window as unknown as { __TAURI_INTERNALS__: { invoke: (c: string) => void } })
+            .__TAURI_INTERNALS__.invoke("plugin:window|" + cmd);
+        }
+      }
+    });
   });
   await page.goto("/");
   await expect(page.getByTestId("window-controls")).toBeVisible();
+  // Zero `data-tauri-drag-region` attributes on TopBar prevents double-toggle with Tauri `drag.js`
+  await expect(page.locator("[data-tauri-drag-region]")).toHaveCount(0);
+
   const tabs = page.locator(".emde-tab");
   await expect(tabs).toHaveCount(2);
   await tabs.last().dragTo(tabs.first(), { targetPosition: { x: 8, y: 12 } });
@@ -83,12 +102,49 @@ test("Tauri window actions stay separate from tab gestures", async ({ page }) =>
   await tabs.first().dblclick();
   const actions = () => page.evaluate(() => document.body.dataset.actions ?? "");
   expect(await actions()).toBe("");
-  await page.locator(".emde-tabs-drag-spacer[data-tauri-drag-region]").dblclick();
+
+  // Stationary single click on titlebar blank area NEVER enters Win32 modal drag loop
+  const spacer = page.getByTestId("topbar-drag-spacer");
+  await spacer.click();
+  expect(await actions()).toBe("");
+
+  // Double-click toggles maximize EXACTLY ONCE (no double-fire bounce!)
+  await spacer.dblclick();
   expect(await actions()).toBe("toggle_maximize");
-  await page.getByTestId("topbar").click({ position: { x: 3, y: 3 } });
+
+  // Rapid consecutive clicks (3rd = no-op, 4th = toggle once, 5th = no-op, 6th = toggle once)
+  await spacer.dispatchEvent("mousedown", { button: 0, detail: 3 });
+  await spacer.dispatchEvent("mouseup", { button: 0, detail: 3 });
   expect(await actions()).toBe("toggle_maximize");
-  await page.locator(".emde-topbar-left").dispatchEvent("mousedown", { button: 0, detail: 1 });
-  expect(await actions()).toBe("toggle_maximizestart_dragging");
+  await spacer.dispatchEvent("mousedown", { button: 0, detail: 4 });
+  await spacer.dispatchEvent("mouseup", { button: 0, detail: 4 });
+  expect(await actions()).toBe("toggle_maximize,toggle_maximize");
+  await spacer.dispatchEvent("mousedown", { button: 0, detail: 5 });
+  await spacer.dispatchEvent("mouseup", { button: 0, detail: 5 });
+  await spacer.dispatchEvent("mousedown", { button: 0, detail: 6 });
+  await spacer.dispatchEvent("mouseup", { button: 0, detail: 6 });
+  expect(await actions()).toBe("toggle_maximize,toggle_maximize,toggle_maximize");
+
+  // Actual drag (>= 4px movement while holding primary button) invokes start_dragging ONCE
+  const leftBar = page.locator(".emde-topbar-left");
+  const box = (await leftBar.boundingBox())!;
+  await leftBar.dispatchEvent("mousedown", {
+    button: 0,
+    buttons: 1,
+    detail: 1,
+    screenX: Math.round(box.x + 2),
+    screenY: Math.round(box.y + 4),
+  });
+  await page.evaluate(
+    ({ x, y }) => {
+      window.dispatchEvent(
+        new MouseEvent("mousemove", { button: 0, buttons: 1, screenX: x + 12, screenY: y + 4 })
+      );
+      window.dispatchEvent(new MouseEvent("mouseup", { button: 0, buttons: 0 }));
+    },
+    { x: Math.round(box.x + 2), y: Math.round(box.y + 4) }
+  );
+  expect(await actions()).toBe("toggle_maximize,toggle_maximize,toggle_maximize,start_dragging");
 });
 
 test("pointer navigation, wheel and keyboard keep a single active command in view", async ({ page }) => {

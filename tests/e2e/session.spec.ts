@@ -67,6 +67,7 @@ test("switches recent desktop roots with the same document path via the Tauri br
           if (cmd === "open_workspace_bundle") {
             root = args.path;
             return {
+              status: "loaded",
               discovery: { workspaceRoot: root, config: {}, hasConfig: false },
               tree: [{ name: "notes.md", relPath: "notes.md", isDir: false, children: [] }],
               files: { "notes.md": "# " + root },
@@ -140,4 +141,31 @@ test("theme colors and print layout include complete code without editor chrome"
   await page.locator(".emde-palette-input-row input").fill("打印");
   await expect(page.locator(".emde-palette-item").first()).toContainText("打印 / 导出 PDF");
   await page.keyboard.press("Escape");
+});
+
+test("offers one-click crash draft recovery for unsaved drafts after abnormal exit", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (window.top !== window) return;
+    localStorage.setItem(
+      "emde:drafts:v1",
+      JSON.stringify([
+        {
+          id: "untitled:1",
+          relPath: "未命名.md",
+          name: "未命名.md",
+          content: "# 断电前的未保存草稿\n\n重要调试记录 0xCAFE",
+          savedContent: "",
+          workspaceRoot: null,
+          isUntitled: true,
+          updatedAt: Date.now(),
+        },
+      ])
+    );
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("status-draft-recovery-btn")).toBeVisible();
+  await page.getByTestId("status-draft-recovery-btn").click();
+  await expect(page.getByTestId("status-draft-recovery")).toHaveCount(0);
+  await expect(page.locator(".emde-tab.active")).toContainText("未命名.md");
+  await expect(page.locator(".ProseMirror")).toContainText("重要调试记录 0xCAFE");
 });

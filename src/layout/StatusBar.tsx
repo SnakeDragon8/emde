@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, RefreshCw, X } from "lucide-react";
+import { FolderOpen, GitCompare, RefreshCw, RotateCcw, X } from "lucide-react";
 import type { AnchorCheckResult, EngineLogEntry, ReadingWidth } from "@/types/emde";
 import { isCtrlLocked, setCtrlLocked, subscribeCtrlLock } from "@/codeblock/ctrlHoverPeek";
 import { inputCaretController, type CaretSnapshot } from "@/utils/inputCaretController";
@@ -19,6 +19,11 @@ interface StatusBarProps {
   onFocusDriftAnchor?: (src: string, locatorLabel: string) => void;
   onSyncDriftAnchor?: (src: string, locatorLabel: string) => void;
   onSyncAllDrifted?: () => void;
+  hasExternalConflict?: boolean;
+  onOpenExternalConflict?: () => void;
+  recoveryDraftCount?: number;
+  onRecoverDrafts?: () => void;
+  onDismissRecoveryDrafts?: () => void;
   onResetFontSize: () => void;
   onMountFolderAsWorkspace?: () => void;
   logs: EngineLogEntry[];
@@ -39,6 +44,11 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
     onFocusDriftAnchor,
     onSyncDriftAnchor,
     onSyncAllDrifted,
+    hasExternalConflict = false,
+    onOpenExternalConflict,
+    recoveryDraftCount = 0,
+    onRecoverDrafts,
+    onDismissRecoveryDrafts,
     onResetFontSize,
     onMountFolderAsWorkspace,
     logs,
@@ -47,6 +57,8 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
     const [driftDrawerOpen, setDriftDrawerOpen] = useState(false);
     const driftPopoverRef = useRef<HTMLDivElement | null>(null);
     const driftBtnRef = useRef<HTMLButtonElement | null>(null);
+    const logDrawerRef = useRef<HTMLDivElement | null>(null);
+    const logBtnRef = useRef<HTMLButtonElement | null>(null);
     const [caretSnap, setCaretSnap] = useState<CaretSnapshot>(() =>
       inputCaretController.getSnapshot()
     );
@@ -68,13 +80,9 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
 
     useEffect(() => {
       if (!driftDrawerOpen) return;
-      const release = registerBlockingOverlay("status-drift-popover");
-      const onKey = (ev: KeyboardEvent) => {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          setDriftDrawerOpen(false);
-        }
-      };
+      const release = registerBlockingOverlay("status-drift-popover", {
+        onEscape: () => setDriftDrawerOpen(false),
+      });
       const onOutside = (ev: MouseEvent) => {
         const t = ev.target as Node | null;
         if (
@@ -85,14 +93,34 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
           setDriftDrawerOpen(false);
         }
       };
-      window.addEventListener("keydown", onKey);
       document.addEventListener("mousedown", onOutside, true);
       return () => {
         release();
-        window.removeEventListener("keydown", onKey);
         document.removeEventListener("mousedown", onOutside, true);
       };
     }, [driftDrawerOpen]);
+
+    useEffect(() => {
+      if (!logDrawerOpen) return;
+      const release = registerBlockingOverlay("status-log-drawer", {
+        onEscape: () => setLogDrawerOpen(false),
+      });
+      const onOutside = (ev: MouseEvent) => {
+        const t = ev.target as Node | null;
+        if (
+          t &&
+          !logDrawerRef.current?.contains(t) &&
+          !logBtnRef.current?.contains(t)
+        ) {
+          setLogDrawerOpen(false);
+        }
+      };
+      document.addEventListener("mousedown", onOutside, true);
+      return () => {
+        release();
+        document.removeEventListener("mousedown", onOutside, true);
+      };
+    }, [logDrawerOpen]);
 
     const { lines, chars } = useMemo(() => {
       if (!content) return { lines: 0, chars: 0 };
@@ -190,7 +218,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
           </div>
         )}
         {logDrawerOpen && (
-          <div className="emde-log-drawer" data-testid="engine-log-drawer">
+          <div ref={logDrawerRef} className="emde-log-drawer" data-testid="engine-log-drawer">
             <div className="emde-log-drawer-head">
               <span>运行日志</span>
               <button type="button" onClick={() => setLogDrawerOpen(false)}>
@@ -216,6 +244,44 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
             </span>
           </div>
           <div className="emde-status-right">
+            {recoveryDraftCount > 0 && onRecoverDrafts && (
+              <span className="emde-status-recovery-group" data-testid="status-draft-recovery">
+                <button
+                  type="button"
+                  className="emde-status-recovery-btn"
+                  data-testid="status-draft-recovery-btn"
+                  onClick={onRecoverDrafts}
+                  title="恢复上次异常退出前未保存的草稿"
+                >
+                  <RotateCcw size={11.5} />
+                  <span>恢复草稿 ({recoveryDraftCount})</span>
+                </button>
+                {onDismissRecoveryDrafts && (
+                  <button
+                    type="button"
+                    className="emde-status-recovery-dismiss"
+                    data-testid="status-draft-recovery-dismiss"
+                    onClick={onDismissRecoveryDrafts}
+                    title="忽略并清理未恢复草稿"
+                    aria-label="忽略未恢复草稿"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </span>
+            )}
+            {hasExternalConflict && onOpenExternalConflict && (
+              <button
+                type="button"
+                className="emde-status-drift-btn"
+                data-testid="status-external-conflict"
+                onClick={onOpenExternalConflict}
+                title="当前文档已在外部被修改，点击按块审查并合并"
+              >
+                <GitCompare size={11.5} />
+                <span>外部变更 · 审查</span>
+              </button>
+            )}
             {ctrlLocked && (
               <button
                 type="button"
@@ -295,6 +361,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
               </button>
             )}
             <button
+              ref={logBtnRef}
               type="button"
               className="emde-status-engine-btn"
               data-testid="status-engine-btn"

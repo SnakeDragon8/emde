@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,7 +13,7 @@ const MAX_FILE_CACHE_ENTRIES: usize = 4096;
 const MAX_PROJECT_CACHE_ENTRIES: usize = 64;
 /// Safety ceiling preventing pathological accidental scans (e.g. opening `C:\`),
 /// while never truncating real embedded firmware repositories.
-const MAX_SCAN_FILES: usize = 16_384;
+pub(crate) const MAX_SCAN_FILES: usize = 16_384;
 
 static ACCESS_TICK: AtomicU64 = AtomicU64::new(1);
 
@@ -141,11 +141,14 @@ static FILE_CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<CachedFile>>>> = OnceLoc
 static PROJECT_DEFINES_CACHE: OnceLock<RwLock<HashMap<ProjectDefinesKey, CachedProjectDefines>>> =
     OnceLock::new();
 
+type HeaderScanKey = (PathBuf, usize, usize);
+type CachedHeaderList = Arc<Vec<Arc<CachedFile>>>;
+
 struct ValidationScope {
     depth: usize,
     files: HashMap<PathBuf, Arc<CachedFile>>,
     scans: HashMap<PathBuf, Arc<ScannedProjectFiles>>,
-    header_scans: HashMap<(PathBuf, usize, usize), Arc<Vec<Arc<CachedFile>>>>,
+    header_scans: HashMap<HeaderScanKey, CachedHeaderList>,
 }
 
 thread_local! {
@@ -193,78 +196,16 @@ fn project_defines_cache() -> &'static RwLock<HashMap<ProjectDefinesKey, CachedP
 /// so `FILE_CACHE`, `VALIDATION_SCOPE`, `PROJECT_DEFINES_CACHE`, and `invalidate_workspace`
 /// always agree on the exact same key format.
 pub fn normalize_cache_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let stripped: String = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.into_owned()
-    };
-
-    #[cfg(windows)]
-    let cleaned_input = {
-        let mut s = stripped.replace('/', "\\");
-        let bytes = s.as_bytes();
-        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_lowercase() {
-            let upper = (bytes[0] as char).to_ascii_uppercase();
-            s.replace_range(0..1, &upper.to_string());
-        }
-        s
-    };
-    #[cfg(not(windows))]
-    let cleaned_input = stripped;
-
-    let p = Path::new(&cleaned_input);
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
+    emde_core::fs::normalize_path(path)
 }
 
 /// Canonicalize an existing path and normalize away Windows `\\?\` verbatim prefixes.
 pub fn canonical_normalized(path: &Path) -> PathBuf {
-    match fs::canonicalize(path) {
-        Ok(c) => normalize_cache_path(&c),
-        Err(_) => normalize_cache_path(path),
-    }
+    emde_core::fs::canonical_normalized(path)
 }
 
-#[cfg(windows)]
 fn path_starts_with_norm(path: &Path, prefix: &Path) -> bool {
-    let p_str = path.to_string_lossy().replace('/', "\\");
-    let pre_str = prefix.to_string_lossy().replace('/', "\\");
-    let pre_trim = pre_str.trim_end_matches('\\');
-    if pre_trim.is_empty() {
-        return false;
-    }
-    if p_str.len() < pre_trim.len() {
-        return false;
-    }
-    if !p_str[..pre_trim.len()].eq_ignore_ascii_case(pre_trim) {
-        return false;
-    }
-    p_str.len() == pre_trim.len() || p_str.as_bytes()[pre_trim.len()] == b'\\'
-}
-
-#[cfg(not(windows))]
-fn path_starts_with_norm(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix)
+    emde_core::fs::path_starts_with_norm(path, prefix)
 }
 
 /// Compute a clean forward-slash relative path for `file` against the first matching root
@@ -314,41 +255,14 @@ pub(crate) fn relative_slash_path(file: &Path, roots: &[&Path]) -> String {
         .to_string()
 }
 
-/// Decode C/C++/ASM/linker source bytes cleanly:
-/// 1. Fast zero-copy UTF-8 path (stripping UTF-8 BOM if present).
-/// 2. UTF-16 LE / BE BOM decoding.
-/// 3. GB18030 (superset of GBK / GB2312) fallback so Chinese embedded Keil/IAR firmware
-///    headers with non-UTF-8 comments are never silently dropped from symbol/macro indexing.
+/// Decode C/C++/ASM/linker source bytes cleanly via `emde_core::fs::decode_text_bytes`.
 pub fn decode_source_bytes(bytes: Vec<u8>) -> String {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        if let Ok(s) = std::str::from_utf8(&bytes[3..]) {
-            return s.to_string();
-        }
-        let (cow, _, _) = encoding_rs::GB18030.decode(&bytes[3..]);
-        return cow.into_owned();
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
-        return cow.into_owned();
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
-        return cow.into_owned();
-    }
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(err) => {
-            let raw = err.into_bytes();
-            let (cow, _, _) = encoding_rs::GB18030.decode(&raw);
-            cow.into_owned()
-        }
-    }
+    emde_core::fs::decode_text_bytes(bytes)
 }
 
 /// Read and decode a source file using UTF-8 fast path with UTF-16 BOM and GB18030/GBK fallback.
 pub fn read_source_text(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    Some(decode_source_bytes(bytes))
+    emde_core::fs::read_text_auto_encoding(path).ok()
 }
 
 #[inline]
@@ -399,7 +313,7 @@ fn build_cached_file(
 ) -> Arc<CachedFile> {
     let is_ld = crate::symbols::is_linker_path(&path);
     let is_asm_or_ld = is_ld || crate::symbols::is_asm_path(&path);
-    let has_define = !is_ld && content.contains("#define");
+    let has_define = !is_ld && content.contains('#') && content.contains("define");
     let has_enum = !is_asm_or_ld && content.contains("enum");
     let has_struct_or_union =
         !is_asm_or_ld && (content.contains("struct") || content.contains("union"));
@@ -721,7 +635,7 @@ pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
     };
 
     let mut newly_loaded: Vec<(PathBuf, Arc<CachedFile>)> = Vec::new();
-    for (entry, existing) in entries.into_iter().zip(existing_batch.into_iter()) {
+    for (entry, existing) in entries.into_iter().zip(existing_batch) {
         let Some(outcome) = validate_or_load_file(&entry.path, entry.stamp, now, existing) else {
             continue;
         };
@@ -781,15 +695,6 @@ pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
     });
 
     scanned
-}
-
-pub(crate) fn cached_source_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
-    scan_project_files(root)
-        .files
-        .iter()
-        .take(max_files)
-        .map(|f| f.path.clone())
-        .collect()
 }
 
 /// Breadth-first scan of header files in an include/sysinc directory using `DirEntry::metadata()`
@@ -875,7 +780,7 @@ pub(crate) fn scan_header_files_in_dir(
 
     let mut out = Vec::with_capacity(discovered.len());
     let mut newly_loaded: Vec<(PathBuf, Arc<CachedFile>)> = Vec::new();
-    for ((path, stamp), existing) in discovered.into_iter().zip(existing_batch.into_iter()) {
+    for ((path, stamp), existing) in discovered.into_iter().zip(existing_batch) {
         let Some(outcome) = validate_or_load_file(&path, stamp, now, existing) else {
             continue;
         };

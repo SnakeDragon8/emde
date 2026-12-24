@@ -68,6 +68,7 @@ class InputCaretController {
   private movingTimer: number | null = null;
   private rafId = 0;
   private settleRafId = 0;
+  private snapReleaseRafId = 0;
   private resizeObserver: ResizeObserver | null = null;
   private observedResizeEls = new Set<Element>();
   private lastImeQuery = -Infinity;
@@ -118,8 +119,6 @@ class InputCaretController {
     document.addEventListener("mousedown", this.onPointer, true);
     document.addEventListener("mouseup", this.onPointer, true);
     document.addEventListener("scroll", this.onScroll, true);
-    document.addEventListener("animationend", this.onLayoutSettled, true);
-    document.addEventListener("transitionend", this.onLayoutSettled, true);
     window.addEventListener("resize", this.onScroll, { passive: true });
     window.addEventListener("focus", this.onWindowFocus);
     window.addEventListener("blur", this.onWindowBlur);
@@ -172,8 +171,6 @@ class InputCaretController {
     document.removeEventListener("mousedown", this.onPointer, true);
     document.removeEventListener("mouseup", this.onPointer, true);
     document.removeEventListener("scroll", this.onScroll, true);
-    document.removeEventListener("animationend", this.onLayoutSettled, true);
-    document.removeEventListener("transitionend", this.onLayoutSettled, true);
     window.removeEventListener("resize", this.onScroll);
     window.removeEventListener("focus", this.onWindowFocus);
     window.removeEventListener("blur", this.onWindowBlur);
@@ -202,6 +199,11 @@ class InputCaretController {
       cancelAnimationFrame(this.settleRafId);
       this.settleRafId = 0;
     }
+    if (this.snapReleaseRafId) {
+      cancelAnimationFrame(this.snapReleaseRafId);
+      this.snapReleaseRafId = 0;
+    }
+    delete (window as unknown as { __EMDE_CARET__?: unknown }).__EMDE_CARET__;
     this.clearActiveHost();
     this.caretEl?.remove();
     this.caretEl = null;
@@ -333,6 +335,16 @@ class InputCaretController {
     this.hideCaret();
   }
 
+  private scheduleSnapRelease() {
+    if (this.snapReleaseRafId) {
+      cancelAnimationFrame(this.snapReleaseRafId);
+    }
+    this.snapReleaseRafId = requestAnimationFrame(() => {
+      this.snapReleaseRafId = 0;
+      this.caretEl?.classList.remove("is-snapping");
+    });
+  }
+
   public syncNow(snap = true) {
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
@@ -343,7 +355,7 @@ class InputCaretController {
     }
     this.updateCaretPosition();
     if (snap && this.caretEl) {
-      requestAnimationFrame(() => this.caretEl?.classList.remove("is-snapping"));
+      this.scheduleSnapRelease();
     }
   }
 
@@ -354,6 +366,10 @@ class InputCaretController {
     if (this.settleRafId) {
       cancelAnimationFrame(this.settleRafId);
       this.settleRafId = 0;
+    }
+    if (this.snapReleaseRafId) {
+      cancelAnimationFrame(this.snapReleaseRafId);
+      this.snapReleaseRafId = 0;
     }
     if (this.movingTimer !== null) {
       window.clearTimeout(this.movingTimer);
@@ -584,23 +600,13 @@ class InputCaretController {
     this.scheduleUpdate(true);
   };
 
-  private onLayoutSettled = (ev: Event) => {
-    const t = ev.target as Element | null;
-    if (!t || t === this.caretEl) return;
-    if (this.activeHost && this.activeHost.isConnected) {
-      this.scheduleUpdate(true);
-    }
-  };
-
   private scheduleSettledSnap() {
     if (this.settleRafId) cancelAnimationFrame(this.settleRafId);
     this.settleRafId = requestAnimationFrame(() => {
-      this.settleRafId = requestAnimationFrame(() => {
-        this.settleRafId = 0;
-        if (this.activeHost && this.activeHost.isConnected) {
-          this.scheduleUpdate(true);
-        }
-      });
+      this.settleRafId = 0;
+      if (this.activeHost && this.activeHost.isConnected) {
+        this.scheduleUpdate(true);
+      }
     });
   }
 
@@ -613,7 +619,7 @@ class InputCaretController {
       this.rafId = 0;
       this.updateCaretPosition();
       if (this.caretEl?.classList.contains("is-snapping")) {
-        requestAnimationFrame(() => this.caretEl?.classList.remove("is-snapping"));
+        this.scheduleSnapRelease();
       }
     });
   }
@@ -960,7 +966,7 @@ class InputCaretController {
     caret.classList.add("is-visible");
     this.lastCaretPos = { left: nextLeft, top: nextTop };
     if (bigJump) {
-      requestAnimationFrame(() => caret.classList.remove("is-snapping"));
+      this.scheduleSnapRelease();
     }
   }
 }

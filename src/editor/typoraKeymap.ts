@@ -14,11 +14,14 @@ import { goToNextCell, isInTable, selectedRect, TableMap } from "prosemirror-tab
 import type { EditorView } from "prosemirror-view";
 import { isImeComposing } from "./imeGuard";
 import { addRowAfter } from "./pmCommands";
+import {
+  META_AUTO_FOCUS_CODE,
+  META_AUTO_OPEN_EDIT,
+  META_AUTO_OPEN_LANG_PICKER,
+} from "./pmMeta";
 import { emdeSchema } from "./schema";
 
-export const META_AUTO_OPEN_LANG_PICKER = "emdeAutoOpenLangPicker";
-export const META_AUTO_FOCUS_CODE = "emdeAutoFocusCode";
-export const META_AUTO_OPEN_EDIT = "emdeAutoOpenEdit";
+export { META_AUTO_FOCUS_CODE, META_AUTO_OPEN_EDIT, META_AUTO_OPEN_LANG_PICKER };
 
 const FENCE_LINE_RE = /^\s*(```|~~~)([a-zA-Z0-9_+.# -]*)$/;
 const HR_LINE_RE = /^(?:---+|\*\*\*+|___+)$/;
@@ -467,7 +470,9 @@ export const selectCurrentLine: Command = (state, dispatch) => {
 export const selectCurrentWord: Command = (state, dispatch) => {
   const { $from } = state.selection;
   if (!$from.parent.isTextblock) return false;
-  const text = $from.parent.textContent;
+  // Map inline leaf atoms (`math_inline`, `image`, `hard_break`) to 1-char `\uFFFC` placeholders
+  // so character indices stay strictly 1:1 with ProseMirror block-relative document offsets.
+  const text = $from.parent.textBetween(0, $from.parent.content.size, "\uFFFC", "\uFFFC");
   if (!text) return false;
   const offset = $from.parentOffset;
   const blockStart = $from.start();
@@ -481,7 +486,7 @@ export const selectCurrentWord: Command = (state, dispatch) => {
     ? offset - 1
     : 0;
   const ch = text[probe];
-  if (!ch || /\s/.test(ch)) return false;
+  if (!ch || ch === "\uFFFC" || /\s/.test(ch)) return false;
 
   let start = probe;
   let end = probe + 1;

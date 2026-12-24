@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+emde-core = { path = "../emde-core" }
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
@@ -20,4 +21,3 @@ tree-sitter-bash = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
-emde-core = { path = "../emde-core" }

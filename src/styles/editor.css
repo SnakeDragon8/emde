@@ -116,9 +116,11 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 }
 
 .emde-pm-surface .ProseMirror textarea::selection,
-.emde-pm-surface .ProseMirror input::selection {
-  background: var(--emde-selection-bg) !important;
-  color: inherit !important;
+.emde-pm-surface .ProseMirror input::selection,
+.emde-pm-surface .ProseMirror.ProseMirror-hideselection textarea::selection,
+.emde-pm-surface .ProseMirror.ProseMirror-hideselection input::selection {
+  background: var(--emde-selection-bg);
+  color: inherit;
 }
 
 .emde-pm-surface .ProseMirror h1,
@@ -546,10 +548,10 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 }
 
 .emde-pm-surface .ProseMirror img.emde-inline-image.ProseMirror-selectednode,
-.emde-fm-bar.ProseMirror-selectednode,
-.emde-src-anchor.ProseMirror-selectednode,
-.emde-diagram-embed.ProseMirror-selectednode {
-  outline: none !important;
+.emde-pm-surface .ProseMirror .emde-fm-bar.ProseMirror-selectednode,
+.emde-pm-surface .ProseMirror .emde-src-anchor.ProseMirror-selectednode,
+.emde-pm-surface .ProseMirror .emde-diagram-embed.ProseMirror-selectednode {
+  outline: none;
 }
 
 .emde-pm-surface .ProseMirror img.emde-inline-image.emde-chip-selected {
@@ -590,13 +592,14 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
   transition: background 0.14s ease, box-shadow 0.14s ease;
 }
 
-.emde-fm-bar.is-editing {
+.emde-pm-surface .emde-fm-bar.is-editing,
+.emde-pm-surface .emde-fm-bar.emde-chip-selected.is-editing {
   display: block;
   width: 100%;
   margin: 0 0 22px 0;
   padding: 0;
-  box-shadow: none !important;
-  background: transparent !important;
+  box-shadow: none;
+  background: transparent;
 }
 
 .emde-fm-bar.emde-chip-selected {

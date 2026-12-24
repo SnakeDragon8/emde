@@ -911,7 +911,7 @@ fn resolves_file_local_asm_labels_snippet_language_and_sysinc_stdint() {
         None,
         None,
         &[],
-        &[sysinc_dir.clone()],
+        std::slice::from_ref(&sysinc_dir),
     )
     .expect("should resolve uint32_t via configured system_include_dirs");
     assert_eq!(u32_loc.rel_path, "sysinc/stdint.h");

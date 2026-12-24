@@ -8,6 +8,7 @@ import {
 import type { Node as PMNode } from "prosemirror-model";
 import type { EditorView } from "prosemirror-view";
 import {
+  broadcastSearchToCodeBlocks,
   clearCodeBlockFocusHighlights,
   focusDriftDrawerForAnchor,
   getCodeBlockViewForDom,
@@ -15,10 +16,12 @@ import {
   syncSingleDriftAnchor,
   type CodeLineScrollOptions,
 } from "@/codeblock/CodeBlockNodeView";
+import { getPluginTemplateBySlashId } from "@/codeblock/codeBlockPlugins";
 import { findHeadingPosByFragment } from "@/utils/linkTarget";
 import { scrollElementWithinContainer } from "@/utils/scrollWithin";
 import { extractOutline, flashElement, pmSearchKey } from "./editorPlugins";
 import {
+  parseImageFragment,
   parseMarkdownToDoc,
   type RoundtripContext,
 } from "./markdownRoundtrip";
@@ -40,6 +43,7 @@ export interface ProseMirrorEditorHandle {
   replaceCurrent: (replacement: string) => number;
   replaceAll: (replacement: string) => number;
   clearSearch: () => void;
+  flushPendingChanges: () => void;
   applyMarkdownUndoable: (nextMarkdown: string) => void;
   insertImage: (src: string, alt: string) => void;
   undo: (opts?: { preserveScroll?: boolean }) => boolean;
@@ -70,30 +74,25 @@ export function executeSlashCommandOnView(
     }
   };
 
-  if (commandId === "code") {
+  const pluginTpl = getPluginTemplateBySlashId(commandId);
+  if (pluginTpl) {
+    insertBlock(
+      emdeSchema.nodes.code_block.create(
+        {
+          language: pluginTpl.language,
+          info: pluginTpl.info,
+          fence: "```",
+          live: pluginTpl.live,
+        },
+        pluginTpl.code ? [emdeSchema.text(pluginTpl.code)] : []
+      )
+    );
+  } else if (commandId === "code") {
     insertBlock(
       emdeSchema.nodes.code_block.create({ language: "c", info: "c", fence: "```", live: false })
     );
   } else if (commandId === "math") {
     insertBlock(emdeSchema.nodes.math_block.create({ latex: "f(x) = a x + b" }));
-  } else if (commandId === "mermaid") {
-    insertBlock(
-      emdeSchema.nodes.code_block.create(
-        { language: "mermaid", info: "mermaid", fence: "```", live: false },
-        [emdeSchema.text("flowchart LR\n  A[开始] --> B[处理] --> C[完成]")]
-      )
-    );
-  } else if (commandId === "html") {
-    insertBlock(
-      emdeSchema.nodes.code_block.create(
-        { language: "html", info: "html live", fence: "```", live: true },
-        [
-          emdeSchema.text(
-            '<!doctype html><html><body style="margin:0;padding:12px;font-family:sans-serif;background:var(--emde-bg);color:var(--emde-fg)"><div>交互卡片</div></body></html>'
-          ),
-        ]
-      )
-    );
   } else if (commandId === "table") {
     const th = (t: string) =>
       emdeSchema.nodes.table_header.create(
@@ -146,8 +145,9 @@ export function createProseMirrorEditorHandle(opts: {
   view: EditorView;
   getScrollContainer: () => HTMLElement | null;
   setRoundtripCtx: (nextCtx: RoundtripContext) => void;
+  flushPendingChanges?: () => void;
 }): ProseMirrorEditorHandle {
-  const { view, getScrollContainer, setRoundtripCtx } = opts;
+  const { view, getScrollContainer, setRoundtripCtx, flushPendingChanges } = opts;
   let focusSeq = 0;
 
   const clearProseFocus = () => {
@@ -263,11 +263,11 @@ export function createProseMirrorEditorHandle(opts: {
       if (!match) return;
       const alt = match[1];
       const src = match[2];
-      const emdeMatch = src.match(/#emde=([^&#\s]+)$/);
+      const route = parseImageFragment(src);
       const diagramNode = emdeSchema.nodes.diagram_embed.create({
         alt,
         src,
-        emdeFile: emdeMatch ? emdeMatch[1] : "",
+        emdeFile: route.kind === "diagram" ? route.emdeFile : "",
       });
       const tr = closeHistory(view.state.tr.replaceWith(pos, pos + node.nodeSize, diagramNode));
       view.dispatch(tr);
@@ -296,16 +296,19 @@ export function createProseMirrorEditorHandle(opts: {
       const tr = view.state.tr.setMeta(pmSearchKey, { query, activeIndex });
       view.dispatch(tr);
       const searchState = pmSearchKey.getState(view.state);
-      if (searchState && searchState.activeIndex >= 0) {
-        const match = searchState.matches[searchState.activeIndex];
-        if (match) {
-          const domInfo = view.domAtPos(match.from);
-          const el = domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
-          scrollElementWithinContainer(el, getScrollContainer(), {
-            block: "center",
-            behavior: "smooth",
-          });
-        }
+      const activeMatch =
+        searchState && searchState.activeIndex >= 0
+          ? searchState.matches[searchState.activeIndex] ?? null
+          : null;
+      const scroller = getScrollContainer();
+      const handledByCodeBlock = broadcastSearchToCodeBlocks(view, query, activeMatch, scroller);
+      if (activeMatch && !handledByCodeBlock) {
+        const domInfo = view.domAtPos(activeMatch.from);
+        const el = domInfo.node instanceof HTMLElement ? domInfo.node : domInfo.node.parentElement;
+        scrollElementWithinContainer(el, scroller, {
+          block: "center",
+          behavior: "smooth",
+        });
       }
       return searchState?.matches.length ?? 0;
     },
@@ -316,7 +319,11 @@ export function createProseMirrorEditorHandle(opts: {
       const tr = view.state.tr.insertText(replacement, m.from, m.to);
       tr.setMeta(pmSearchKey, { query: st.query, activeIndex: st.activeIndex });
       view.dispatch(tr);
-      return pmSearchKey.getState(view.state)?.matches.length ?? 0;
+      const nextSt = pmSearchKey.getState(view.state);
+      const nextMatch =
+        nextSt && nextSt.activeIndex >= 0 ? nextSt.matches[nextSt.activeIndex] ?? null : null;
+      broadcastSearchToCodeBlocks(view, nextSt?.query ?? "", nextMatch, getScrollContainer());
+      return nextSt?.matches.length ?? 0;
     },
     replaceAll(replacement: string): number {
       const st = pmSearchKey.getState(view.state);
@@ -329,10 +336,15 @@ export function createProseMirrorEditorHandle(opts: {
       }
       tr.setMeta(pmSearchKey, { query: st.query, activeIndex: 0 });
       view.dispatch(tr);
+      broadcastSearchToCodeBlocks(view, "", null, null);
       return st.matches.length;
     },
     clearSearch() {
       view.dispatch(view.state.tr.setMeta(pmSearchKey, { query: "", activeIndex: -1 }));
+      broadcastSearchToCodeBlocks(view, "", null, null);
+    },
+    flushPendingChanges() {
+      flushPendingChanges?.();
     },
     applyMarkdownUndoable(nextMarkdown: string) {
       const { doc: nextDoc, ctx: nextCtx } = parseMarkdownToDoc(nextMarkdown);

@@ -1,6 +1,7 @@
 import {
   EditorState,
   RangeSet,
+  RangeSetBuilder,
   StateEffect,
   StateField,
   type Extension,
@@ -10,6 +11,8 @@ import {
   type DecorationSet,
   EditorView,
   GutterMarker,
+  ViewPlugin,
+  type ViewUpdate,
   gutterLineClass,
 } from "@codemirror/view";
 import { findWholeWordRanges } from "@/editor/pmLineFocus";
@@ -107,4 +110,76 @@ const codeBlockFocusField = StateField.define<{
 
 export function createCodeBlockFocusExtension(): Extension {
   return codeBlockFocusField;
+}
+
+export interface CodeBlockSearchSpec {
+  query: string;
+  activeFrom?: number;
+  activeTo?: number;
+}
+
+export const setCodeBlockSearchEffect = StateEffect.define<CodeBlockSearchSpec | null>();
+
+const codeBlockSearchState = StateField.define<CodeBlockSearchSpec | null>({
+  create: () => null,
+  update(value, tr) {
+    for (const eff of tr.effects) {
+      if (eff.is(setCodeBlockSearchEffect)) return eff.value;
+    }
+    return value;
+  },
+});
+
+function buildSearchDecorations(view: EditorView): DecorationSet {
+  const spec = view.state.field(codeBlockSearchState, false);
+  const q = spec?.query.trim().toLowerCase() ?? "";
+  if (!q) return Decoration.none;
+  const builder = new RangeSetBuilder<Decoration>();
+  const docLen = view.state.doc.length;
+  for (const { from, to } of view.visibleRanges) {
+    const slice = view.state.sliceDoc(from, to).toLowerCase();
+    let idx = 0;
+    while (idx < slice.length) {
+      const hit = slice.indexOf(q, idx);
+      if (hit < 0) break;
+      const absFrom = from + hit;
+      const absTo = Math.min(docLen, absFrom + q.length);
+      const isActive =
+        spec?.activeFrom !== undefined &&
+        spec?.activeTo !== undefined &&
+        absFrom === spec.activeFrom &&
+        absTo === spec.activeTo;
+      builder.add(
+        absFrom,
+        absTo,
+        Decoration.mark({
+          class: isActive ? "emde-find-match active" : "emde-find-match",
+        })
+      );
+      idx = hit + q.length;
+    }
+  }
+  return builder.finish();
+}
+
+const codeBlockSearchViewPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildSearchDecorations(view);
+    }
+    update(update: ViewUpdate) {
+      const searchChanged = update.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(setCodeBlockSearchEffect))
+      );
+      if (searchChanged || update.docChanged || update.viewportChanged) {
+        this.decorations = buildSearchDecorations(update.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations }
+);
+
+export function createCodeBlockSearchExtension(): Extension {
+  return [codeBlockSearchState, codeBlockSearchViewPlugin];
 }

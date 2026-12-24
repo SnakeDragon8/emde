@@ -69,8 +69,13 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+#[inline]
+fn has_define_directive(code: &str) -> bool {
+    code.contains('#') && code.contains("define")
+}
+
 fn parse_cached_defines_from_str(source: &str) -> Vec<CachedMacroDef> {
-    if !source.contains("#define") && !source.contains("#") {
+    if !has_define_directive(source) {
         return Vec::new();
     }
     let def_re = define_re();
@@ -303,7 +308,7 @@ pub fn collect_project_defines_shared(
     };
 
     if let Some(code) = current_code {
-        if code.contains("#define") {
+        if has_define_directive(code) {
             let mut merged = (*base_map).clone();
             parse_defines_with_origin(code, SymbolOrigin::CurrentSnippet, &mut merged);
             return Arc::new(merged);
@@ -328,8 +333,8 @@ pub fn collect_defines_for_scope(
         None => Arc::new(HashMap::new()),
     };
 
-    let has_peer = peer_code.is_some_and(|c| c.contains("#define"));
-    let has_cur = current_code.is_some_and(|c| c.contains("#define"));
+    let has_peer = peer_code.is_some_and(has_define_directive);
+    let has_cur = current_code.is_some_and(has_define_directive);
     if !has_peer && !has_cur {
         return base_map;
     }
@@ -1737,5 +1742,23 @@ typedef enum {
         let shared = Arc::new(defs);
         let stripped = file_predefines(Arc::clone(&shared), r".\inc\cfg.h");
         assert!(!stripped.contains_key("INLINE_VAL"));
+    }
+
+    #[test]
+    fn collects_indented_hash_define_directives_in_headers_and_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = dir.path().join("hal_cfg.h");
+        std::fs::write(&hdr, "#ifdef STM32F4\n#  define HAL_TICK_HZ 1000U\n#endif\n").unwrap();
+
+        let defs = collect_defines_for_scope(
+            Some(dir.path()),
+            None,
+            &[],
+            Some("#\tdefine PEER_MASK (1U << 4)"),
+            Some("#  define LOCAL_DIV 8U"),
+        );
+        assert_eq!(evaluate_macro("HAL_TICK_HZ", &defs).unwrap().numeric_value, Some(1000));
+        assert_eq!(evaluate_macro("PEER_MASK", &defs).unwrap().numeric_value, Some(16));
+        assert_eq!(evaluate_macro("LOCAL_DIV", &defs).unwrap().numeric_value, Some(8));
     }
 }

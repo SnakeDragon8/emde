@@ -7,6 +7,14 @@ import type { CloseConfirmState } from "@/layout/CloseConfirmModal";
 import type { TopBarTab } from "@/layout/TopBar";
 import { consumePrefetchedWorkspace } from "@/services/bootWorkspace";
 import { bridge } from "@/services/bridge";
+import {
+  readRecoveryDrafts,
+  removeRecoveryDrafts,
+  selectRecoverableDrafts,
+  syncRecoveryDraftsForScope,
+  writeRecoveryDrafts,
+  type DraftRecord,
+} from "@/services/draftRecovery";
 import { markdownPath } from "@/services/fileLanguage";
 import {
   pushRecentFile,
@@ -26,8 +34,13 @@ import type {
   WorkspaceDiscovery,
 } from "@/types/emde";
 import { normalizePosixPath, toWorkspaceRelative } from "@/utils/path";
-import { disposePinnedPopoversForDoc } from "@/utils/tabPopoverStore";
+import {
+  disposeAllPinnedPopovers,
+  disposePinnedPopoversForDoc,
+  renamePinnedPopoversForTab,
+} from "@/utils/tabPopoverStore";
 import { prepareMath } from "@/viewers/MathNodeView";
+import { AUTO_SAVE_DEBOUNCE_MS } from "./appPrefs";
 import type { PushLogFn, PushToastFn } from "./usePreferencesAndToasts";
 
 export interface UseWorkspaceDocumentsOptions {
@@ -40,6 +53,9 @@ export interface UseWorkspaceDocumentsOptions {
   pendingExternalRef: React.MutableRefObject<Map<string, string>>;
   lastDiskMtimeRef: React.MutableRefObject<Map<string, number>>;
   onWorkspaceResetRef: React.MutableRefObject<() => void>;
+  notifyExternalConflictChange?: () => void;
+  externalConflictVersion?: number;
+  onOpenExternalConflictRef?: React.MutableRefObject<((tab: OpenTab) => void) | null>;
   setSelection: React.Dispatch<React.SetStateAction<InspectorSelection>>;
   setCloseConfirm: React.Dispatch<React.SetStateAction<CloseConfirmState | null>>;
   collapseSidebarWithoutPersist: () => void;
@@ -59,6 +75,9 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     pendingExternalRef,
     lastDiskMtimeRef,
     onWorkspaceResetRef,
+    notifyExternalConflictChange,
+    externalConflictVersion = 0,
+    onOpenExternalConflictRef,
     setSelection,
     setCloseConfirm,
     collapseSidebarWithoutPersist,
@@ -73,16 +92,27 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>(readRecentFiles);
   const [wrappedFiles, setWrappedFiles] = useState(() => new Set<string>());
+  const [canReopenClosedTab, setCanReopenClosedTab] = useState(false);
+  const [recoveryDrafts, setRecoveryDrafts] = useState<DraftRecord[]>([]);
 
   const [initialSessions] = useState(readSessions);
   const sessionsRef = useRef(initialSessions);
   const [recent, setRecent] = useState(() => initialSessions.map((s) => s.root));
   const writesRef = useRef(new Map<string, Promise<void>>());
+  const autoSaveTimersRef = useRef(new Map<string, { timer: number; content: string }>());
   const loadingWorkspaceRef = useRef(false);
   const bootedRef = useRef(false);
+  const bootCompletedRef = useRef(false);
   const positionsRef = useRef(new Map<string, number>());
   const untitledSeqRef = useRef(0);
   const closedTabsRef = useRef<OpenTab[]>([]);
+  const recoveryDraftsRef = useRef<DraftRecord[]>(recoveryDrafts);
+  const handleRecoverDraftsRef = useRef<() => Promise<void>>(async () => {});
+  const runWithUnsavedGuardRef = useRef<
+    (action: () => Promise<void> | void, confirmTitle: string) => Promise<void>
+  >(async (action) => {
+    await action();
+  });
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || null,
@@ -106,7 +136,31 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     activeTabRef.current = activeTab;
     activeTabIdRef.current = activeTabId;
     currentWorkspaceRef.current = workspace;
+    recoveryDraftsRef.current = recoveryDrafts;
   });
+
+  const syncClosedTabState = useCallback(() => {
+    setCanReopenClosedTab(closedTabsRef.current.length > 0);
+  }, []);
+
+  const checkRecoveryDrafts = useCallback(
+    (loadedTabs: OpenTab[], wsRoot: string | null) => {
+      const candidates = selectRecoverableDrafts(readRecoveryDrafts(), loadedTabs, wsRoot);
+      recoveryDraftsRef.current = candidates;
+      setRecoveryDrafts(candidates);
+      if (candidates.length > 0) {
+        pushToast(`检测到 ${candidates.length} 份上次异常退出未保存的草稿`, {
+          tone: "info",
+          actionLabel: "恢复草稿",
+          ms: 15000,
+          onAction: () => {
+            void handleRecoverDraftsRef.current();
+          },
+        });
+      }
+    },
+    [pushToast]
+  );
 
   const toggleWrap = useCallback(() => {
     if (!activeTabId) return;
@@ -132,8 +186,14 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         return;
       }
       try {
-        const content = await bridge.readMarkdownFile(relPath);
+        const [content, st] = await Promise.all([
+          bridge.readMarkdownFile(relPath),
+          bridge.statFile(relPath).catch(() => null),
+        ]);
         if (markdownPath.test(relPath)) await prepareMath(content);
+        if (st?.exists && st.mtimeMs > 0) {
+          lastDiskMtimeRef.current.set(relPath, st.mtimeMs);
+        }
         const name = relPath.split("/").pop() || relPath;
         const tab: OpenTab = {
           id: relPath,
@@ -174,8 +234,14 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         return true;
       }
       try {
-        const content = await bridge.readExternalFile(norm);
+        const [content, st] = await Promise.all([
+          bridge.readExternalFile(norm),
+          bridge.statExternalFile(norm).catch(() => null),
+        ]);
         if (markdownPath.test(norm)) await prepareMath(content);
+        if (st?.exists && st.mtimeMs > 0) {
+          lastDiskMtimeRef.current.set(norm, st.mtimeMs);
+        }
         const name = norm.split("/").pop() || norm;
         const tab: OpenTab = {
           id: `ext:${norm}`,
@@ -212,23 +278,27 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         if (writesRef.current.size) await Promise.all(writesRef.current.values());
         const savedHint = sessionsRef.current.find((s) => s.root === path);
         const prefetched = consumePrefetchedWorkspace(path);
-        let bundle;
-        if (prefetched) {
-          try {
-            bundle = await prefetched;
-          } catch {
-            bundle = await bridge.openWorkspaceBundle(
-              path,
-              savedHint ? savedHint.tabs.map((t) => t.path) : [],
-              savedHint ? savedHint.tabs.length !== 0 : true
-            );
-          }
-        } else {
-          bundle = await bridge.openWorkspaceBundle(
+        const fetchBundle = async () => {
+          const res = await bridge.openWorkspaceBundle(
             path,
             savedHint ? savedHint.tabs.map((t) => t.path) : [],
             savedHint ? savedHint.tabs.length !== 0 : true
           );
+          if (res.status !== "loaded") {
+            throw new Error("工作区加载被待处理启动目标中断");
+          }
+          return res;
+        };
+        let bundle;
+        if (prefetched) {
+          try {
+            const prefRes = await prefetched;
+            bundle = prefRes.status === "loaded" ? prefRes : await fetchBundle();
+          } catch {
+            bundle = await fetchBundle();
+          }
+        } else {
+          bundle = await fetchBundle();
         }
         const discovery = bundle.discovery;
         const wsRoot = discovery.workspaceRoot;
@@ -245,6 +315,13 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
             restored.tabs.find((tab) => tab.id === restored.active)?.content ?? ""
           );
         }
+        disposeAllPinnedPopovers();
+        for (const entry of autoSaveTimersRef.current.values()) {
+          window.clearTimeout(entry.timer);
+        }
+        autoSaveTimersRef.current.clear();
+        closedTabsRef.current = [];
+        syncClosedTabState();
         setWrappedFiles(new Set());
         clearCtrlPeekCache();
         positionsRef.current = new Map(saved?.tabs.map((t) => [t.path, t.ratio]));
@@ -252,10 +329,32 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         setSelection({ kind: "none" });
         lastDiskMtimeRef.current.clear();
         pendingExternalRef.current.clear();
+        notifyExternalConflictChange?.();
         setWorkspace(discovery);
         setTree(nodes);
+        tabsRef.current = restored.tabs;
+        activeTabIdRef.current = restored.active;
+        activeTabRef.current = restored.tabs.find((t) => t.id === restored.active) ?? null;
         setTabs(restored.tabs);
         setActiveTabId(restored.active);
+        checkRecoveryDrafts(restored.tabs, wsRoot);
+        for (const tab of restored.tabs) {
+          if (tab.isUntitled || tab.externalPath) continue;
+          const rel = tab.relPath;
+          void bridge
+            .statFile(rel)
+            .then((st) => {
+              if (
+                currentWorkspaceRef.current?.workspaceRoot === wsRoot &&
+                st.exists &&
+                st.mtimeMs > 0 &&
+                !lastDiskMtimeRef.current.has(rel)
+              ) {
+                lastDiskMtimeRef.current.set(rel, st.mtimeMs);
+              }
+            })
+            .catch(() => {});
+        }
         setRecent((prev) => [wsRoot, ...prev.filter((p) => p !== wsRoot)].slice(0, recentLimit));
         pushLog("ws", wsRoot);
         return true;
@@ -271,7 +370,17 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         loadingWorkspaceRef.current = false;
       }
     },
-    [lastDiskMtimeRef, onWorkspaceResetRef, pendingExternalRef, pushLog, pushToast, setSelection]
+    [
+      checkRecoveryDrafts,
+      lastDiskMtimeRef,
+      notifyExternalConflictChange,
+      onWorkspaceResetRef,
+      pendingExternalRef,
+      pushLog,
+      pushToast,
+      setSelection,
+      syncClosedTabState,
+    ]
   );
 
   const openAbsFile = useCallback(
@@ -317,9 +426,16 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       if (dirs.length > 0) {
         const targetDir = dirs[dirs.length - 1].absPath;
         if (currentWorkspaceRef.current?.workspaceRoot !== targetDir) {
-          const hasDirty = tabsRef.current.some((t) => t.dirty);
-          if (hasDirty && !isInitialLaunch) {
-            pushToast("当前有未保存文档，请先保存后再切换工作区目录", { tone: "warning" });
+          if (!isInitialLaunch) {
+            await runWithUnsavedGuardRef.current(async () => {
+              await loadWorkspacePath(targetDir, false);
+              for (let i = 0; i < files.length; i++) {
+                await openAbsFile(files[i].absPath, {
+                  initialLaunch: false,
+                  targetHint: files[i],
+                });
+              }
+            }, "切换工作区前保存未保存的更改？");
             return;
           }
           await loadWorkspacePath(targetDir, false);
@@ -356,10 +472,14 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           if (await loadWorkspacePath(session.root, true)) return;
         }
       } finally {
+        bootCompletedRef.current = true;
+        if (!currentWorkspaceRef.current) {
+          checkRecoveryDrafts(tabsRef.current, null);
+        }
         revealWindowOnce();
       }
     })();
-  }, [initialSessions, loadWorkspacePath, revealWindowOnce]);
+  }, [checkRecoveryDrafts, initialSessions, loadWorkspacePath, revealWindowOnce]);
 
   // Listen for single-instance handoffs when double-clicking another .md or using Explorer context menu
   useEffect(() => {
@@ -411,7 +531,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
   }, [root, workspaceTabPaths, activeTabId]);
 
   useEffect(() => {
-    if (!root || !activeTabId) return;
+    if (!activeTabId) return;
     const host = editorMode === "wysiwyg" ? docScrollRef.current : sourceScroller;
     if (!host) return;
     const ratio = positionsRef.current.get(activeTabId) ?? 0;
@@ -444,12 +564,14 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       if (max <= 0) return;
       const value = Math.min(1, Math.max(0, host.scrollTop / max));
       positionsRef.current.set(activeTabId, value);
-      const tab = sessionsRef.current
-        .find((s) => s.root === root)
-        ?.tabs.find((t) => t.path === activeTabId);
-      if (tab) tab.ratio = value;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => writeSessions(sessionsRef.current), 160);
+      if (root) {
+        const tab = sessionsRef.current
+          .find((s) => s.root === root)
+          ?.tabs.find((t) => t.path === activeTabId);
+        if (tab) tab.ratio = value;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => writeSessions(sessionsRef.current), 160);
+      }
     };
     // StrictMode may rebuild the editor DOM before the first paint. Ignore those resets.
     const frame = requestAnimationFrame(() => {
@@ -469,7 +591,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       stopSettle();
       window.clearTimeout(timer);
       host.removeEventListener("scroll", record);
-      writeSessions(sessionsRef.current);
+      if (root) writeSessions(sessionsRef.current);
     };
   }, [root, activeTabId, editorMode, sourceScroller, docScrollRef]);
 
@@ -478,13 +600,12 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
   const switchWorkspace = useCallback(
     (path: string, quiet: boolean) => {
       if (path === root) return;
-      if (activeTabRef.current?.dirty || tabsRef.current.some((tab) => tab.dirty)) {
-        pushToast("有未保存的文档", { tone: "warning" });
-        return;
-      }
-      return loadWorkspacePath(path, quiet);
+      return runWithUnsavedGuardRef.current(
+        () => loadWorkspacePath(path, quiet).then(() => {}),
+        "切换工作区前保存未保存的更改？"
+      );
     },
-    [root, pushToast, loadWorkspacePath]
+    [root, loadWorkspacePath]
   );
 
   const handleOpenWorkspaceDialog = useCallback(async () => {
@@ -534,21 +655,35 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
             positionsRef.current.set(newRelPath + path.slice(oldRelPath.length), value);
           }
         }
+        const renamedTabPairs: Array<[string, string]> = [];
         setTabs((prev) =>
           prev.map((t) => {
+            if (t.isUntitled || t.externalPath) return t;
             if (t.relPath === oldRelPath) {
               const name = newRelPath.split("/").pop() || newRelPath;
+              renamedTabPairs.push([t.id, newRelPath]);
               return { ...t, id: newRelPath, relPath: newRelPath, name };
             }
             if (t.relPath.startsWith(prefix)) {
               const nextPath = `${newRelPath}/${t.relPath.slice(prefix.length)}`;
               const name = nextPath.split("/").pop() || nextPath;
+              renamedTabPairs.push([t.id, nextPath]);
               return { ...t, id: nextPath, relPath: nextPath, name };
             }
             return t;
           })
         );
+        for (const [oldId, newId] of renamedTabPairs) {
+          renamePinnedPopoversForTab(oldId, newId);
+          const knownMtime = lastDiskMtimeRef.current.get(oldId);
+          if (knownMtime !== undefined) {
+            lastDiskMtimeRef.current.delete(oldId);
+            lastDiskMtimeRef.current.set(newId, knownMtime);
+          }
+        }
         setActiveTabId((prev) => {
+          const active = tabsRef.current.find((t) => t.id === prev);
+          if (active && (active.isUntitled || active.externalPath)) return prev;
           if (prev === oldRelPath) return newRelPath;
           if (prev && prev.startsWith(prefix)) return `${newRelPath}/${prev.slice(prefix.length)}`;
           return prev;
@@ -568,13 +703,19 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         const nodes = await bridge.listWorkspaceTree();
         setTree(nodes);
         const prefix = `${relPath}/`;
-        const nextTabs = tabsRef.current.filter(
-          (t) => t.relPath !== relPath && !t.relPath.startsWith(prefix)
-        );
+        const isDeletedWsTab = (t: OpenTab) =>
+          !t.isUntitled && !t.externalPath && (t.relPath === relPath || t.relPath.startsWith(prefix));
+        const removedTabs = tabsRef.current.filter(isDeletedWsTab);
+        for (const t of removedTabs) {
+          disposePinnedPopoversForDoc(t.id);
+          pendingExternalRef.current.delete(t.relPath);
+          lastDiskMtimeRef.current.delete(t.relPath);
+        }
+        const nextTabs = tabsRef.current.filter((t) => !isDeletedWsTab(t));
         tabsRef.current = nextTabs;
         setTabs(nextTabs);
         const curActive = activeTabIdRef.current;
-        if (curActive === relPath || (curActive && curActive.startsWith(prefix))) {
+        if (curActive && removedTabs.some((t) => t.id === curActive)) {
           const nextActiveId = nextTabs.length > 0 ? nextTabs[nextTabs.length - 1].id : null;
           activeTabIdRef.current = nextActiveId;
           setActiveTabId(nextActiveId);
@@ -588,37 +729,55 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     [pushToast, pushLog]
   );
 
-  const handleDocChange = useCallback(
-    (nextContent: string) => {
-      if (!activeTabId) return;
-      invalidateCtrlPeekCache();
-      const tab = activeTabRef.current;
-      if (tab?.id === activeTabId) {
-        activeTabRef.current = {
-          ...tab,
-          content: nextContent,
-          dirty: nextContent !== tab.savedContent,
-        };
-      }
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeTabId
-            ? { ...t, content: nextContent, dirty: nextContent !== t.savedContent }
-            : t
-        )
+  const handleDocChange = useCallback((nextContent: string, sourceDocKey?: string) => {
+    const curTabs = tabsRef.current;
+    let targetTab: OpenTab | undefined;
+    if (sourceDocKey) {
+      targetTab = curTabs.find(
+        (t) => (t.isUntitled ? t.id : t.relPath) === sourceDocKey || t.id === sourceDocKey
       );
-    },
-    [activeTabId]
-  );
+    }
+    if (!targetTab) {
+      const aid = activeTabIdRef.current;
+      if (!aid) return;
+      targetTab =
+        activeTabRef.current?.id === aid
+          ? activeTabRef.current
+          : curTabs.find((t) => t.id === aid);
+    }
+    if (!targetTab) return;
+    const targetId = targetTab.id;
+    invalidateCtrlPeekCache();
+    const updateTab = (prev: OpenTab[]) =>
+      prev.map((t) =>
+        t.id === targetId
+          ? { ...t, content: nextContent, dirty: nextContent !== t.savedContent }
+          : t
+      );
+    tabsRef.current = updateTab(tabsRef.current);
+    if (activeTabRef.current?.id === targetId) {
+      activeTabRef.current = {
+        ...activeTabRef.current,
+        content: nextContent,
+        dirty: nextContent !== activeTabRef.current.savedContent,
+      };
+    }
+    setTabs(updateTab);
+  }, []);
 
   const handleSaveAs = useCallback(
-    async (explicitTab?: OpenTab): Promise<boolean> => {
-      const tab = explicitTab ?? activeTabRef.current;
-      if (!tab) return false;
+    async (explicitTab?: OpenTab): Promise<OpenTab | null> => {
+      if (!explicitTab || explicitTab.id === activeTabRef.current?.id) {
+        editorHandleRef.current?.flushPendingChanges();
+      }
+      const tab = explicitTab
+        ? tabsRef.current.find((t) => t.id === explicitTab.id) ?? explicitTab
+        : activeTabRef.current;
+      if (!tab) return null;
       const defaultName =
         tab.name.endsWith(".md") || tab.name.includes(".") ? tab.name : `${tab.name}.md`;
       const chosen = await bridge.saveFileDialog(defaultName);
-      if (!chosen) return false;
+      if (!chosen) return null;
       try {
         const savedAbs = await bridge.writeExternalFile(chosen, tab.content);
         const normAbs = normalizePosixPath(savedAbs);
@@ -644,74 +803,116 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         if (st?.exists) lastDiskMtimeRef.current.set(nextRelPath, st.mtimeMs);
         pendingExternalRef.current.delete(tab.relPath);
         pendingExternalRef.current.delete(nextRelPath);
+        notifyExternalConflictChange?.();
 
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === tab.id
-              ? {
-                  ...t,
-                  id: nextId,
-                  relPath: nextRelPath,
-                  name: nextName,
-                  externalPath: nextExternalPath,
-                  isUntitled: false,
-                  savedContent: tab.content,
-                  dirty: t.content !== tab.content,
-                }
-              : t
-          )
-        );
+        if (nextId !== tab.id && tabsRef.current.some((t) => t.id === nextId)) {
+          disposePinnedPopoversForDoc(nextId);
+        }
+        renamePinnedPopoversForTab(tab.id, nextId);
+
+        const updatedTab: OpenTab = {
+          ...tab,
+          id: nextId,
+          relPath: nextRelPath,
+          name: nextName,
+          externalPath: nextExternalPath,
+          isUntitled: false,
+          savedContent: tab.content,
+          dirty: false,
+        };
+
+        const applyUpdate = (prev: OpenTab[]) =>
+          prev
+            .filter((t) => t.id === tab.id || t.id !== nextId)
+            .map((t) =>
+              t.id === tab.id
+                ? { ...updatedTab, content: t.content, dirty: t.content !== tab.content }
+                : t
+            );
+        tabsRef.current = applyUpdate(tabsRef.current);
+        setTabs(applyUpdate);
         if (activeTabIdRef.current === tab.id) {
+          activeTabIdRef.current = nextId;
+          activeTabRef.current = tabsRef.current.find((t) => t.id === nextId) ?? updatedTab;
           setActiveTabId(nextId);
         }
         rememberRecentFile(normAbs);
         pushToast(`已保存为 ${nextName}`, { tone: "success", ms: 2000 });
         pushLog("fs", `另存为 ${normAbs}`);
-        return true;
+        return updatedTab;
       } catch (err) {
         pushToast(`保存失败：${String(err)}`, { tone: "warning" });
-        return false;
+        return null;
       }
     },
-    [lastDiskMtimeRef, pendingExternalRef, pushLog, pushToast, rememberRecentFile]
+    [
+      editorHandleRef,
+      lastDiskMtimeRef,
+      notifyExternalConflictChange,
+      pendingExternalRef,
+      pushLog,
+      pushToast,
+      rememberRecentFile,
+    ]
   );
 
   const handleSave = useCallback(
-    async (silent = false, explicitTab?: OpenTab): Promise<boolean> => {
-      const tab = explicitTab ?? activeTabRef.current;
-      if (!tab || loadingWorkspaceRef.current) return false;
+    async (silent = false, explicitTab?: OpenTab): Promise<OpenTab | null> => {
+      if (!explicitTab || explicitTab.id === activeTabRef.current?.id) {
+        editorHandleRef.current?.flushPendingChanges();
+      }
+      const tab = explicitTab
+        ? tabsRef.current.find((t) => t.id === explicitTab.id) ?? explicitTab
+        : activeTabRef.current;
+      if (!tab || loadingWorkspaceRef.current) return null;
       if (tab.isUntitled) {
-        if (silent) return false;
+        if (silent) return null;
         return handleSaveAs(tab);
       }
 
       const path = tab.externalPath ?? tab.relPath;
+      if (!silent && pendingExternalRef.current.has(path)) {
+        onOpenExternalConflictRef?.current?.(tab);
+        pushToast("文件已在外部修改，请先按块审查或选择保留本地", {
+          tone: "warning",
+          ms: 4500,
+        });
+        return null;
+      }
+
       const isExternal = Boolean(tab.externalPath);
       const previous = writesRef.current.get(path);
       const savedWorkspace = currentWorkspaceRef.current;
-      let ok = false;
+      let savedTab: OpenTab | null = null;
       const write = async () => {
         if (!isExternal && currentWorkspaceRef.current !== savedWorkspace) return;
         if (isExternal) {
           await bridge.writeExternalFile(path, tab.content);
           const st = await bridge.statExternalFile(path).catch(() => null);
           pendingExternalRef.current.delete(path);
+          notifyExternalConflictChange?.();
           if (st?.exists) lastDiskMtimeRef.current.set(path, st.mtimeMs);
         } else {
           await bridge.writeMarkdownFile(path, tab.content);
           const st = await bridge.statFile(path).catch(() => null);
           if (currentWorkspaceRef.current !== savedWorkspace) return;
           pendingExternalRef.current.delete(path);
+          notifyExternalConflictChange?.();
           if (st?.exists) lastDiskMtimeRef.current.set(path, st.mtimeMs);
         }
-        setTabs((prev) =>
+        const applySaved = (prev: OpenTab[]) =>
           prev.map((t) =>
             t.id === tab.id
               ? { ...t, savedContent: tab.content, dirty: t.content !== tab.content }
               : t
-          )
-        );
-        ok = true;
+          );
+        tabsRef.current = applySaved(tabsRef.current);
+        if (activeTabRef.current?.id === tab.id) {
+          activeTabRef.current =
+            tabsRef.current.find((t) => t.id === tab.id) ?? activeTabRef.current;
+        }
+        setTabs(applySaved);
+        savedTab = { ...tab, savedContent: tab.content, dirty: false };
         if (!silent) {
           pushToast(`已保存 ${tab.name}`, { tone: "success", ms: 1800 });
         }
@@ -722,40 +923,252 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       try {
         await pending;
       } catch (err) {
-        if (!silent) pushToast(`保存失败：${String(err)}`, { tone: "warning" });
+        pushLog("fs", `保存失败 ${path}: ${String(err)}`);
+        pushToast(
+          silent ? `自动保存失败（${tab.name}）：${String(err)}` : `保存失败：${String(err)}`,
+          { tone: "warning", ms: 5000 }
+        );
       } finally {
         if (writesRef.current.get(path) === pending) writesRef.current.delete(path);
       }
-      return ok;
+      return savedTab;
     },
-    [handleSaveAs, lastDiskMtimeRef, pendingExternalRef, pushToast, pushLog]
+    [
+      editorHandleRef,
+      handleSaveAs,
+      lastDiskMtimeRef,
+      notifyExternalConflictChange,
+      onOpenExternalConflictRef,
+      pendingExternalRef,
+      pushToast,
+      pushLog,
+    ]
   );
 
-  // Quiet background auto-save (2.5s debounce)
+  // Per-tab quiet background auto-save (2.5s debounce): switching away from a dirty tab
+  // never cancels its pending auto-save.
   useEffect(() => {
-    if (!autoSaveEnabled || !activeTab || !activeTab.dirty || activeTab.isUntitled) return;
-    const timer = window.setTimeout(() => {
-      const latest = activeTabRef.current;
-      if (
-        latest?.dirty &&
-        !latest.isUntitled &&
-        !pendingExternalRef.current.has(latest.relPath) &&
-        latest.id === activeTab.id &&
-        latest.content === activeTab.content
-      ) {
-        void handleSave(true, latest);
+    const timers = autoSaveTimersRef.current;
+    if (!autoSaveEnabled) {
+      for (const entry of timers.values()) window.clearTimeout(entry.timer);
+      timers.clear();
+      return;
+    }
+
+    const eligibleIds = new Set<string>();
+    for (const tab of tabs) {
+      if (!tab.dirty || tab.isUntitled) continue;
+      const path = tab.externalPath ?? tab.relPath;
+      if (pendingExternalRef.current.has(path)) continue;
+      eligibleIds.add(tab.id);
+      const existing = timers.get(tab.id);
+      if (existing && existing.content === tab.content) continue;
+      if (existing) window.clearTimeout(existing.timer);
+      const targetId = tab.id;
+      const expectedContent = tab.content;
+      const timer = window.setTimeout(() => {
+        timers.delete(targetId);
+        const latest =
+          activeTabRef.current?.id === targetId
+            ? activeTabRef.current
+            : tabsRef.current.find((t) => t.id === targetId);
+        if (
+          latest?.dirty &&
+          !latest.isUntitled &&
+          !pendingExternalRef.current.has(latest.externalPath ?? latest.relPath) &&
+          latest.content === expectedContent
+        ) {
+          void handleSave(true, latest);
+        }
+      }, AUTO_SAVE_DEBOUNCE_MS);
+      timers.set(targetId, { timer, content: expectedContent });
+    }
+
+    for (const [id, entry] of [...timers.entries()]) {
+      if (!eligibleIds.has(id)) {
+        window.clearTimeout(entry.timer);
+        timers.delete(id);
       }
-    }, 2500);
+    }
+  }, [autoSaveEnabled, tabs, externalConflictVersion, handleSave, pendingExternalRef]);
+
+  useEffect(() => {
+    const timers = autoSaveTimersRef.current;
+    return () => {
+      for (const entry of timers.values()) window.clearTimeout(entry.timer);
+      timers.clear();
+    };
+  }, []);
+
+  // Debounced crash-recovery draft persistence (never wipes un-recovered crash drafts before user acts)
+  useEffect(() => {
+    if (!bootCompletedRef.current) return;
+    const timer = window.setTimeout(() => {
+      const wsRoot = currentWorkspaceRef.current?.workspaceRoot ?? null;
+      const unrecovered = recoveryDraftsRef.current;
+      if (unrecovered.length === 0) {
+        syncRecoveryDraftsForScope(tabsRef.current, wsRoot);
+      } else {
+        const dirtyNow = tabsRef.current.filter(
+          (t) => t.dirty && (!t.isUntitled || t.content.trim().length > 0) && t.content !== t.savedContent
+        );
+        if (dirtyNow.length > 0) {
+          const existing = readRecoveryDrafts();
+          const now = Date.now();
+          const merged = new Map<string, DraftRecord>();
+          for (const d of existing) {
+            merged.set(`${d.workspaceRoot ?? ""}::${d.id}`, d);
+          }
+          for (const t of dirtyNow) {
+            const scopeRoot = t.isUntitled || t.externalPath ? null : wsRoot;
+            merged.set(`${scopeRoot ?? ""}::${t.id}`, {
+              id: t.id,
+              relPath: t.relPath,
+              name: t.name,
+              content: t.content,
+              savedContent: t.savedContent,
+              workspaceRoot: scopeRoot,
+              externalPath: t.externalPath,
+              isUntitled: t.isUntitled,
+              updatedAt: now,
+            });
+          }
+          writeRecoveryDrafts(Array.from(merged.values()));
+        }
+      }
+    }, 1200);
     return () => window.clearTimeout(timer);
-  }, [
-    autoSaveEnabled,
-    activeTab?.id,
-    activeTab?.content,
-    activeTab?.dirty,
-    activeTab?.isUntitled,
-    handleSave,
-    pendingExternalRef,
-  ]);
+  }, [tabs, root]);
+
+  const handleRecoverDrafts = useCallback(async () => {
+    const toRecover = recoveryDraftsRef.current;
+    if (toRecover.length === 0) return;
+    removeRecoveryDrafts(toRecover);
+    recoveryDraftsRef.current = [];
+    setRecoveryDrafts([]);
+
+    let firstRecoveredId: string | null = null;
+    let recoveredCount = 0;
+
+    for (const draft of toRecover) {
+      if (draft.isUntitled) {
+        const m = draft.id.match(/^untitled:(\d+)$/);
+        if (m) {
+          untitledSeqRef.current = Math.max(untitledSeqRef.current, Number(m[1]));
+        }
+        const existing = tabsRef.current.find((t) => t.id === draft.id);
+        const tabId = existing ? `untitled:${++untitledSeqRef.current}` : draft.id;
+        const nextTab: OpenTab = {
+          id: tabId,
+          relPath: draft.name,
+          name: draft.name,
+          content: draft.content,
+          savedContent: "",
+          dirty: true,
+          isUntitled: true,
+        };
+        tabsRef.current = [...tabsRef.current, nextTab];
+        setTabs((prev) => [...prev, nextTab]);
+        if (!firstRecoveredId) firstRecoveredId = tabId;
+        recoveredCount += 1;
+        continue;
+      }
+
+      if (draft.externalPath) {
+        const ok = await openExternalFile(draft.externalPath);
+        if (!ok) continue;
+        const normLower = draft.externalPath.toLowerCase();
+        const target = tabsRef.current.find(
+          (t) => t.externalPath && t.externalPath.toLowerCase() === normLower
+        );
+        if (target) {
+          handleDocChange(draft.content, target.id);
+          if (!firstRecoveredId) firstRecoveredId = target.id;
+          recoveredCount += 1;
+        }
+        continue;
+      }
+
+      await openFile(draft.relPath);
+      const target = tabsRef.current.find(
+        (t) => !t.externalPath && !t.isUntitled && t.relPath === draft.relPath
+      );
+      if (target) {
+        handleDocChange(draft.content, target.id);
+        if (!firstRecoveredId) firstRecoveredId = target.id;
+        recoveredCount += 1;
+      }
+    }
+
+    if (firstRecoveredId) {
+      setActiveTabId(firstRecoveredId);
+      setSelection({ kind: "none" });
+    }
+    if (recoveredCount > 0) {
+      pushToast(`已恢复 ${recoveredCount} 份未保存草稿`, { tone: "success", ms: 3200 });
+      pushLog("fs", `恢复草稿 ${recoveredCount} 份`);
+    }
+  }, [handleDocChange, openExternalFile, openFile, pushLog, pushToast, setSelection]);
+
+  useLayoutEffect(() => {
+    handleRecoverDraftsRef.current = handleRecoverDrafts;
+  }, [handleRecoverDrafts]);
+
+  const handleDismissRecoveryDrafts = useCallback(() => {
+    const toDrop = recoveryDraftsRef.current;
+    if (toDrop.length === 0) return;
+    removeRecoveryDrafts(toDrop);
+    recoveryDraftsRef.current = [];
+    setRecoveryDrafts([]);
+    pushLog("fs", `忽略未恢复草稿 ${toDrop.length} 份`);
+  }, [pushLog]);
+
+  const runWithUnsavedGuard = useCallback(
+    async (action: () => Promise<void> | void, confirmTitle: string) => {
+      editorHandleRef.current?.flushPendingChanges();
+      const curTabs = tabsRef.current;
+      const hasConflict = (t: OpenTab) =>
+        pendingExternalRef.current.has(t.externalPath ?? t.relPath);
+      const savableDirty = autoSaveEnabled
+        ? curTabs.filter((t) => t.dirty && !t.isUntitled && !hasConflict(t))
+        : [];
+      for (const t of savableDirty) {
+        await handleSave(true, t);
+      }
+      if (writesRef.current.size > 0) {
+        await Promise.allSettled(writesRef.current.values());
+      }
+      const remaining = tabsRef.current.filter((t) => t.dirty);
+      if (remaining.length === 0) {
+        await action();
+        return;
+      }
+      setCloseConfirm({
+        title: confirmTitle,
+        description: `以下 ${remaining.length} 份文档有未保存的内容：`,
+        files: remaining.map((t) => t.name),
+        onSaveAndContinue: () => {
+          setCloseConfirm(null);
+          void (async () => {
+            for (const t of remaining) {
+              const saved = await handleSave(false, t);
+              if (!saved) return;
+            }
+            await action();
+          })();
+        },
+        onDiscardAndContinue: () => {
+          setCloseConfirm(null);
+          void action();
+        },
+      });
+    },
+    [autoSaveEnabled, editorHandleRef, handleSave, pendingExternalRef, setCloseConfirm]
+  );
+
+  useLayoutEffect(() => {
+    runWithUnsavedGuardRef.current = runWithUnsavedGuard;
+  }, [runWithUnsavedGuard]);
 
   const handleNewUntitledTab = useCallback(() => {
     untitledSeqRef.current += 1;
@@ -800,28 +1213,33 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       const target = await bridge.inspectLaunchPath(tab.externalPath);
       const nextRoot = target?.projectRoot || target?.parentDir;
       if (!nextRoot) return;
-      if (tabsRef.current.some((t) => t.dirty)) {
-        pushToast("当前存在未保存文档，请先保存后再切换工作区", { tone: "warning" });
-        return;
-      }
-      const loaded = await loadWorkspacePath(nextRoot, false);
-      if (loaded) {
-        const rel = toWorkspaceRelative(nextRoot, tab.externalPath);
-        if (rel) await openFile(rel);
-      }
+      await runWithUnsavedGuard(async () => {
+        const loaded = await loadWorkspacePath(nextRoot, false);
+        if (loaded && tab.externalPath) {
+          const rel = toWorkspaceRelative(nextRoot, tab.externalPath);
+          if (rel) await openFile(rel);
+        }
+      }, "切换工作区前保存未保存的更改？");
     },
-    [loadWorkspacePath, openFile, pushToast]
+    [loadWorkspacePath, openFile, runWithUnsavedGuard]
   );
 
   const finalizeCloseTab = useCallback(
     (closing: OpenTab | undefined, id: string) => {
+      const pendingTimer = autoSaveTimersRef.current.get(id);
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer.timer);
+        autoSaveTimersRef.current.delete(id);
+      }
       if (closing) {
         closedTabsRef.current = [
           closing,
           ...closedTabsRef.current.filter((t) => t.id !== closing.id),
         ].slice(0, 15);
+        syncClosedTabState();
       }
       pendingExternalRef.current.delete(closing?.externalPath ?? closing?.relPath ?? id);
+      notifyExternalConflictChange?.();
       disposePinnedPopoversForDoc(id);
       const nextTabs = tabsRef.current.filter((t) => t.id !== id);
       tabsRef.current = nextTabs;
@@ -829,14 +1247,18 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       if (activeTabIdRef.current === id) {
         const nextActiveId = nextTabs.length > 0 ? nextTabs[nextTabs.length - 1].id : null;
         activeTabIdRef.current = nextActiveId;
+        activeTabRef.current = nextTabs.find((t) => t.id === nextActiveId) ?? null;
         setActiveTabId(nextActiveId);
       }
     },
-    [pendingExternalRef]
+    [notifyExternalConflictChange, pendingExternalRef, syncClosedTabState]
   );
 
   const handleCloseTab = useCallback(
     (id: string) => {
+      if (activeTabIdRef.current === id) {
+        editorHandleRef.current?.flushPendingChanges();
+      }
       const closing =
         activeTabRef.current?.id === id
           ? activeTabRef.current
@@ -850,8 +1272,8 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           files: [closing.name],
           onSaveAndContinue: () => {
             setCloseConfirm(null);
-            void handleSave(false, closing).then((ok) => {
-              if (ok) finalizeCloseTab({ ...closing, dirty: false }, id);
+            void handleSave(false, closing).then((savedTab) => {
+              if (savedTab) finalizeCloseTab({ ...savedTab, dirty: false }, savedTab.id);
             });
           },
           onDiscardAndContinue: () => {
@@ -860,6 +1282,25 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           },
         });
         return;
+      }
+
+      if (!closing.isUntitled && closing.dirty) {
+        const path = closing.externalPath ?? closing.relPath;
+        if (pendingExternalRef.current.has(path)) {
+          setActiveTabId(closing.id);
+          onOpenExternalConflictRef?.current?.(closing);
+          pushToast("该文档存在外部变更冲突，请先处理后再关闭", {
+            tone: "warning",
+            ms: 4000,
+          });
+          return;
+        }
+        if (autoSaveEnabled) {
+          void handleSave(true, closing).then((savedTab) => {
+            if (savedTab) finalizeCloseTab({ ...savedTab, dirty: false }, savedTab.id);
+          });
+          return;
+        }
       }
 
       finalizeCloseTab(closing, id);
@@ -871,17 +1312,29 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           ms: 7000,
           onAction: () => {
             closedTabsRef.current = closedTabsRef.current.filter((t) => t.id !== closing.id);
+            syncClosedTabState();
             setTabs((prev) => (prev.some((t) => t.id === closing.id) ? prev : [...prev, closing]));
             setActiveTabId(closing.id);
           },
         });
       }
     },
-    [finalizeCloseTab, handleSave, pushToast, setCloseConfirm]
+    [
+      autoSaveEnabled,
+      editorHandleRef,
+      finalizeCloseTab,
+      handleSave,
+      onOpenExternalConflictRef,
+      pendingExternalRef,
+      pushToast,
+      setCloseConfirm,
+      syncClosedTabState,
+    ]
   );
 
   const handleReopenClosedTab = useCallback(() => {
     const last = closedTabsRef.current.shift();
+    syncClosedTabState();
     if (!last) return;
     if (last.isUntitled || last.dirty) {
       setTabs((prev) => (prev.some((t) => t.id === last.id) ? prev : [...prev, last]));
@@ -891,10 +1344,11 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     } else {
       void openFile(last.relPath);
     }
-  }, [openExternalFile, openFile]);
+  }, [openExternalFile, openFile, syncClosedTabState]);
 
   const handleCycleTab = useCallback(
     (delta: number) => {
+      editorHandleRef.current?.flushPendingChanges();
       const list = tabsRef.current;
       if (list.length < 2) return;
       const idx = list.findIndex((t) => t.id === activeTabIdRef.current);
@@ -902,11 +1356,12 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       setActiveTabId(list[nextIdx].id);
       setSelection({ kind: "none" });
     },
-    [setSelection]
+    [editorHandleRef, setSelection]
   );
 
   const handleCloseOtherTabs = useCallback(
     (keepId: string) => {
+      editorHandleRef.current?.flushPendingChanges();
       const snapshot = tabsRef.current.map((t) =>
         activeTabRef.current?.id === t.id ? activeTabRef.current : t
       );
@@ -919,14 +1374,22 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           ...closingTabs.slice().reverse(),
           ...closedTabsRef.current.filter((t) => !closingIds.has(t.id)),
         ].slice(0, 15);
+        syncClosedTabState();
         for (const t of closingTabs) {
+          const pendingTimer = autoSaveTimersRef.current.get(t.id);
+          if (pendingTimer) {
+            window.clearTimeout(pendingTimer.timer);
+            autoSaveTimersRef.current.delete(t.id);
+          }
           pendingExternalRef.current.delete(t.externalPath ?? t.relPath ?? t.id);
           disposePinnedPopoversForDoc(t.id);
         }
+        notifyExternalConflictChange?.();
         const nextTabs = tabsRef.current.filter((t) => !closingIds.has(t.id));
         tabsRef.current = nextTabs;
         setTabs(nextTabs);
         activeTabIdRef.current = keepId;
+        activeTabRef.current = nextTabs.find((t) => t.id === keepId) ?? null;
         setActiveTabId(keepId);
 
         const dirtyClosed = closingTabs.filter((t) => t.dirty);
@@ -938,6 +1401,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
             onAction: () => {
               const restoreIds = new Set(dirtyClosed.map((t) => t.id));
               closedTabsRef.current = closedTabsRef.current.filter((t) => !restoreIds.has(t.id));
+              syncClosedTabState();
               setTabs((prev) => {
                 const existing = new Set(prev.map((t) => t.id));
                 const added = dirtyClosed.filter((t) => !existing.has(t.id));
@@ -947,6 +1411,34 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
             },
           });
         }
+      };
+
+      const conflictDirty = others.filter(
+        (t) => !t.isUntitled && t.dirty && pendingExternalRef.current.has(t.externalPath ?? t.relPath)
+      );
+      if (conflictDirty.length > 0) {
+        setActiveTabId(conflictDirty[0].id);
+        onOpenExternalConflictRef?.current?.(conflictDirty[0]);
+        pushToast("存在未处理的外部变更冲突，请先处理后再关闭其他标签页", {
+          tone: "warning",
+          ms: 4000,
+        });
+        return;
+      }
+
+      const saveAutoSavableOthers = async (list: OpenTab[]): Promise<OpenTab[] | null> => {
+        if (!autoSaveEnabled) return list;
+        const result: OpenTab[] = [];
+        for (const t of list) {
+          if (!t.isUntitled && t.dirty) {
+            const saved = await handleSave(true, t);
+            if (!saved) return null;
+            result.push({ ...saved, dirty: false });
+          } else {
+            result.push(t);
+          }
+        }
+        return result;
       };
 
       const untitledDirty = others.filter(
@@ -960,29 +1452,49 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           onSaveAndContinue: () => {
             setCloseConfirm(null);
             void (async () => {
-              const savedIds = new Set<string>();
+              const savedByOldId = new Map<string, OpenTab>();
               for (const tab of untitledDirty) {
-                const ok = await handleSave(false, tab);
-                if (!ok) return;
-                savedIds.add(tab.id);
+                const savedTab = await handleSave(false, tab);
+                if (!savedTab) return;
+                savedByOldId.set(tab.id, savedTab);
               }
-              const closing = others.map((t) =>
-                savedIds.has(t.id) ? { ...t, dirty: false } : t
-              );
-              executeClose(closing, true);
+              const mapped = others
+                .map((t) => {
+                  const saved = savedByOldId.get(t.id);
+                  return saved ? { ...saved, dirty: false } : t;
+                })
+                .filter((t) => t.id !== keepId);
+              const finalized = await saveAutoSavableOthers(mapped);
+              if (finalized) executeClose(finalized, true);
             })();
           },
           onDiscardAndContinue: () => {
             setCloseConfirm(null);
-            executeClose(others, true);
+            void (async () => {
+              const finalized = await saveAutoSavableOthers(others);
+              if (finalized) executeClose(finalized, true);
+            })();
           },
         });
         return;
       }
 
-      executeClose(others, true);
+      void (async () => {
+        const finalized = await saveAutoSavableOthers(others);
+        if (finalized) executeClose(finalized, true);
+      })();
     },
-    [handleSave, pendingExternalRef, pushToast, setCloseConfirm]
+    [
+      autoSaveEnabled,
+      editorHandleRef,
+      handleSave,
+      notifyExternalConflictChange,
+      onOpenExternalConflictRef,
+      pendingExternalRef,
+      pushToast,
+      setCloseConfirm,
+      syncClosedTabState,
+    ]
   );
 
   const handleMoveTab = useCallback((id: string, to: number) => {
@@ -998,10 +1510,13 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
 
   const handleSelectTab = useCallback(
     (id: string) => {
+      if (activeTabIdRef.current && activeTabIdRef.current !== id) {
+        editorHandleRef.current?.flushPendingChanges();
+      }
       setActiveTabId(id);
       setSelection({ kind: "none" });
     },
-    [setSelection]
+    [editorHandleRef, setSelection]
   );
 
   // Structurally stabilized tab metadata for TopBar so editing document content NEVER re-renders TopBar
@@ -1080,6 +1595,10 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     handleCloseTab,
     handleCloseOtherTabs,
     handleReopenClosedTab,
+    canReopenClosedTab,
+    recoveryDrafts,
+    handleRecoverDrafts,
+    handleDismissRecoveryDrafts,
     handleCycleTab,
     handleMoveTab,
     handleSelectTab,

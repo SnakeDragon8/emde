@@ -216,7 +216,10 @@ export interface HistoryEntry {
 export interface WorkspaceFsEvent {
   docPaths: string[];
   sourcePaths: string[];
+  hardwarePaths?: string[];
+  sidecarPaths?: string[];
   configChanged: boolean;
+  ideProjectChanged?: boolean;
 }
 
 export interface ProjectCompileInfo {
@@ -433,6 +436,28 @@ export type InspectorSelection =
       pos: number;
       alt: string;
       src: string;
+    }
+  | {
+      kind: "hex";
+      pos: number;
+      label: string;
+      byteLength: number;
+      offset?: number;
+      structName?: string;
+    }
+  | {
+      kind: "svd";
+      peripheral: string;
+      register?: string;
+      address?: string;
+      resetValue?: string;
+    }
+  | {
+      kind: "annotation";
+      pos: number;
+      src: string;
+      annFile: string;
+      layerCount?: number;
     };
 
 export interface ToastItem {
@@ -442,6 +467,13 @@ export interface ToastItem {
   onAction?: () => void;
   tone?: "info" | "success" | "warning";
   dismissOnUndo?: boolean;
+}
+
+export interface HwIndexUpdatedEvent {
+  epoch: number;
+  svdCount: number;
+  peripheralCount: number;
+  edaLoaded: boolean;
 }
 
 export interface EngineLogEntry {

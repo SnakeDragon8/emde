@@ -14,6 +14,14 @@ import {
   FONT_SIZE_DEFAULT,
   FONT_SIZE_MAX,
   FONT_SIZE_MIN,
+  LEFT_WIDTH_DEFAULT,
+  LEFT_WIDTH_MAX,
+  LEFT_WIDTH_MIN,
+  RIGHT_WIDTH_DEFAULT,
+  RIGHT_WIDTH_EXPANDED_MIN,
+  RIGHT_WIDTH_MAX,
+  RIGHT_WIDTH_MIN,
+  THEME_WINDOW_BG,
   nowClock,
   readNumPref,
   readPref,
@@ -45,12 +53,16 @@ export function usePreferencesAndToasts() {
   const rightBeforeProofreadRef = useRef<boolean>(false);
 
   const [leftWidth, setLeftWidth] = useState<number>(() =>
-    readNumPref("emde:leftWidth", 248, 200, 380)
+    readNumPref("emde:leftWidth", LEFT_WIDTH_DEFAULT, LEFT_WIDTH_MIN, LEFT_WIDTH_MAX)
   );
   const [rightWidth, setRightWidth] = useState<number>(() =>
-    readNumPref("emde:rightWidth", 460, 340, 680)
+    readNumPref("emde:rightWidth", RIGHT_WIDTH_DEFAULT, RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX)
   );
-  const rightPrevWidthRef = useRef<number>(460);
+  const rightWidthRef = useRef<number>(rightWidth);
+  const rightPrevWidthRef = useRef<number>(RIGHT_WIDTH_DEFAULT);
+  useLayoutEffect(() => {
+    rightWidthRef.current = rightWidth;
+  }, [rightWidth]);
 
   const suppressSidebarPersistRef = useRef(false);
   const sidebarOpenRef = useRef(sidebarOpen);
@@ -155,8 +167,7 @@ export function usePreferencesAndToasts() {
     rootEl.setAttribute("data-reading-width", readingWidth);
     rootEl.style.setProperty("--emde-doc-font-size", `${fontSize}px`);
     rootEl.style.setProperty("--emde-code-font-size", `${Math.max(12, fontSize - 1.5)}px`);
-    rootEl.style.backgroundColor =
-      theme === "dark" ? "#0b0b0c" : theme === "sepia" ? "#ede6d9" : "#f1f4f9";
+    rootEl.style.backgroundColor = THEME_WINDOW_BG[theme];
     void bridge.setWindowTheme(theme);
     try {
       localStorage.setItem("emde:theme", theme);
@@ -254,9 +265,9 @@ export function usePreferencesAndToasts() {
       const onMove = (ev: MouseEvent) => {
         const delta = ev.clientX - startX;
         if (side === "left") {
-          setLeftWidth(Math.max(200, Math.min(380, startW + delta)));
+          setLeftWidth(Math.max(LEFT_WIDTH_MIN, Math.min(LEFT_WIDTH_MAX, startW + delta)));
         } else {
-          setRightWidth(Math.max(340, Math.min(680, startW - delta)));
+          setRightWidth(Math.max(RIGHT_WIDTH_MIN, Math.min(RIGHT_WIDTH_MAX, startW - delta)));
         }
       };
 
@@ -266,24 +277,26 @@ export function usePreferencesAndToasts() {
         document.body.style.userSelect = "";
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("blur", onUp);
       };
 
       resizeCleanupRef.current = onUp;
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
+      window.addEventListener("blur", onUp);
     },
     [leftWidth, rightWidth]
   );
 
-  const isRightExpandedWidth = rightWidth >= 600;
+  const isRightExpandedWidth = rightWidth >= RIGHT_WIDTH_EXPANDED_MIN;
   const handleToggleExpandRightWidth = useCallback(() => {
-    setRightWidth((cur) => {
-      if (cur >= 600) {
-        return Math.max(360, Math.min(540, rightPrevWidthRef.current || 460));
-      }
+    const cur = rightWidthRef.current;
+    if (cur >= RIGHT_WIDTH_EXPANDED_MIN) {
+      setRightWidth(Math.max(360, Math.min(540, rightPrevWidthRef.current || RIGHT_WIDTH_DEFAULT)));
+    } else {
       rightPrevWidthRef.current = cur;
-      return Math.round(Math.min(720, Math.max(620, window.innerWidth * 0.46)));
-    });
+      setRightWidth(Math.round(Math.min(RIGHT_WIDTH_MAX, Math.max(620, window.innerWidth * 0.46))));
+    }
   }, []);
 
   const handleAdjustFontSize = useCallback((delta: number) => {

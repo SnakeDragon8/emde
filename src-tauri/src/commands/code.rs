@@ -13,16 +13,19 @@ use emde_code::highlight::{
 };
 use emde_code::layout::AbiSpec;
 use emde_code::project::ProjectCompileInfo;
+use emde_code::references::{
+    find_references_in_scope, Reference, ReferenceOriginInput, ReferenceSearchOptions,
+};
 use emde_code::resolver::{
-    analyze_semantics, is_c_family_lang, resolve_symbol, AnalysisScope, ResolveSymbolInput,
-    ResolveSymbolOutput, SemanticsOutput,
+    analyze_semantics, inspect_source_anchor_in_scope, is_c_family_lang, resolve_symbol,
+    AnalysisScope, ResolveSymbolInput, ResolveSymbolOutput, SemanticsOutput,
 };
 use emde_code::symbols::{
-    is_asm_lang, is_asm_path, is_linker_lang, is_linker_path, list_project_symbols,
-    resolve_code_anchor_path_in_scope, SymbolSummary,
+    is_asm_lang, is_linker_lang, list_project_symbols, resolve_code_anchor_path_in_scope,
+    SymbolLocation, SymbolSummary,
 };
-use emde_core::fs::resolve_within_workspace;
 use serde::Deserialize;
+use std::collections::HashMap;
 use tauri::{AppHandle, Manager};
 
 pub type CodeSemanticsResult = SemanticsOutput;
@@ -35,20 +38,18 @@ fn resolve_anchor_target(
 ) -> Option<std::path::PathBuf> {
     if let Ok(root) = current_root(state) {
         let cfg = current_config(state);
+        let proj_root = resolve_project_root(&root, &cfg);
         let compile_info = ensure_compile_info_cached(&root, &cfg, state);
         return resolve_code_anchor_path_in_scope(
             Some(&root),
+            proj_root.as_deref(),
             None,
             &compile_info.system_include_dirs,
             src_rel,
-        )
-        .or_else(|| {
-            let cand = root.join(src_rel);
-            cand.is_file().then_some(cand)
-        });
+        );
     }
     let shared_sysinc = ensure_shared_sysinc_cached(app, state);
-    resolve_code_anchor_path_in_scope(None, None, &shared_sysinc, src_rel)
+    resolve_code_anchor_path_in_scope(None, None, None, &shared_sysinc, src_rel)
 }
 
 #[tauri::command]
@@ -103,32 +104,37 @@ pub async fn highlight_markdown_fences(
         }
         let state = app.state::<AppState>();
         let root_opt = current_root(&state).ok();
-        let sysinc_dirs: Vec<String> = root_opt
+        let (proj_opt, sysinc_dirs) = root_opt
             .as_ref()
             .map(|r| {
                 let cfg = current_config(&state);
-                ensure_compile_info_cached(r, &cfg, &state).system_include_dirs
+                let proj = resolve_project_root(r, &cfg);
+                let sys = ensure_compile_info_cached(r, &cfg, &state).system_include_dirs;
+                (proj, sys)
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (None, Vec::new()));
 
         let mut all = Vec::new();
         with_validation_scope(|| {
             for req in fences {
                 let mut spans = if let (Some(ref src_rel), Some(ref root)) = (&req.anchor_src, &root_opt) {
-                    let target = resolve_code_anchor_path_in_scope(
+                    if let Some(target) = resolve_code_anchor_path_in_scope(
                         Some(root),
+                        proj_opt.as_deref(),
                         None,
                         &sysinc_dirs,
                         src_rel,
-                    )
-                    .unwrap_or_else(|| root.join(src_rel));
-                    if let Some(cached) = get_or_load_file(&target) {
-                        ts_highlight_with_anchor(
-                            &req.language,
-                            &req.code,
-                            Some(cached.content.as_str()),
-                            req.anchor_start_line,
-                        )
+                    ) {
+                        if let Some(cached) = get_or_load_file(&target) {
+                            ts_highlight_with_anchor(
+                                &req.language,
+                                &req.code,
+                                Some(cached.content.as_str()),
+                                req.anchor_start_line,
+                            )
+                        } else {
+                            ts_highlight(&req.language, &req.code)
+                        }
                     } else {
                         ts_highlight(&req.language, &req.code)
                     }
@@ -185,11 +191,6 @@ pub async fn get_code_folds(language: String, code: String) -> Vec<FoldRange> {
     tauri::async_runtime::spawn_blocking(move || ts_get_folds(&language, &code))
         .await
         .unwrap_or_default()
-}
-
-#[tauri::command]
-pub fn get_hw_status() -> emde_hw::HwEngineStatus {
-    emde_hw::engine_status()
 }
 
 #[tauri::command]
@@ -269,7 +270,7 @@ pub async fn analyze_code_semantics(
                         .or_else(|| default_abi.map(|a| a.pointer_bits))
                         .unwrap_or(32),
                     endian: abi_endian
-                        .or_else(|| default_abi.map(|a| a.endian.clone()))
+                        .or_else(|| default_abi.map(|a| a.endian.as_str().to_string()))
                         .unwrap_or_else(|| "little".to_string()),
                     pack: abi_pack,
                 };
@@ -320,101 +321,58 @@ pub async fn analyze_code_semantics(
 pub async fn find_code_references(
     app: AppHandle,
     symbol: String,
-    origin: Option<ReferenceOrigin>,
-) -> Result<Vec<emde_code::references::Reference>, String> {
+    origin: Option<ReferenceOriginInput>,
+    dirty_overrides: Option<HashMap<String, String>>,
+    include_markdown: Option<bool>,
+) -> Result<Vec<Reference>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let Ok(root) = current_root(&state) else {
-            // Standalone document mode: no workspace source tree to scan; frontend merges document-wide hits cleanly.
-            return Ok(Vec::new());
-        };
+        let root = current_root(&state).ok();
         let cfg = current_config(&state);
-        let project = resolve_project_root(&root, &cfg);
+        let project = root.as_deref().and_then(|r| resolve_project_root(r, &cfg));
+        let overrides = dirty_overrides.unwrap_or_default();
+        let want_md = include_markdown.unwrap_or(true);
         with_validation_scope(|| {
-            let ws_canon = root.canonicalize().ok();
-            let proj_canon = project.as_deref().and_then(|p| p.canonicalize().ok());
-            let resolve_origin_file = |rel: &str| -> Option<std::path::PathBuf> {
-                if let Ok(p) = resolve_within_workspace(&root, rel) {
-                    if let Ok(c) = p.canonicalize() {
-                        if ws_canon.as_ref().is_some_and(|w| c.starts_with(w)) {
-                            return Some(c);
-                        }
-                    }
+            let client = match (root.as_deref(), origin.as_ref()) {
+                (Some(ws_root), Some(orig)) if !orig.path.is_empty() => {
+                    let info = ensure_compile_info_cached(ws_root, &cfg, &state);
+                    get_or_start_clangd(ws_root, &info, &state)
                 }
-                if let Some(ref proj_dir) = project {
-                    let trimmed = proj_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|name| rel.strip_prefix(&format!("{name}/")))
-                        .unwrap_or(rel);
-                    if let Ok(p) = resolve_within_workspace(proj_dir, trimmed) {
-                        if let Ok(c) = p.canonicalize() {
-                            if proj_canon.as_ref().is_some_and(|pr| c.starts_with(pr)) {
-                                return Some(c);
-                            }
-                        }
-                    }
-                }
-                None
+                _ => None,
             };
-
-            let origin_path = origin.as_ref().and_then(|o| resolve_origin_file(&o.path));
-            let locations = origin
-                .and_then(|origin| {
-                    let path = resolve_origin_file(&origin.path)?;
-                    if is_asm_path(&path) || is_linker_path(&path) {
-                        return None;
-                    }
-                    let cached_file = get_or_load_file(&path)?;
-                    let source = cached_file.content.as_str();
-                    let row = origin.line.checked_sub(1)?;
-                    let col = origin.col.checked_sub(1)?;
-                    let line = source.lines().nth(row)?;
-                    // A stale Markdown anchor must never resolve a substring of another identifier.
-                    let mut units = line.encode_utf16();
-                    let boundary = |unit: u16| {
-                        char::from_u32(unit.into())
-                            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    };
-                    if !emde_code::references::valid_symbol(&symbol)
-                        || (col > 0 && units.nth(col - 1).is_some_and(boundary))
-                        || !units
-                            .by_ref()
-                            .take(symbol.encode_utf16().count())
-                            .eq(symbol.encode_utf16())
-                        || units.next().is_some_and(boundary)
-                    {
-                        return None;
-                    }
-                    let info = ensure_compile_info_cached(&root, &cfg, &state);
-                    let client = get_or_start_clangd(&root, &info, &state)?;
-                    let lang = if origin.path.ends_with(".c") || origin.path.ends_with(".h") {
-                        "c"
-                    } else {
-                        "cpp"
-                    };
-                    let uri = client.sync_document(&path, lang, source).ok()?;
-                    client.references(&uri, row, col)
-                })
-                .unwrap_or_default();
-            Ok(emde_code::references::find_references_scoped(
-                &root,
-                project.as_deref().unwrap_or(&root),
-                &symbol,
-                &locations,
-                origin_path.as_deref(),
-            ))
+            Ok(find_references_in_scope(ReferenceSearchOptions {
+                workspace_root: root.as_deref(),
+                project_root: project.as_deref(),
+                symbol: &symbol,
+                origin: origin.as_ref(),
+                clangd: client.as_deref(),
+                dirty_overrides: &overrides,
+                include_markdown: want_md,
+            }))
         })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-#[derive(Deserialize)]
-pub struct ReferenceOrigin {
-    path: String,
-    line: usize,
-    col: usize,
+#[tauri::command]
+pub async fn inspect_source_anchor(
+    app: AppHandle,
+    raw_comment: String,
+    current_doc_path: Option<String>,
+) -> Result<Option<SymbolLocation>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let Ok(root) = current_root(&state) else {
+            return Ok(None);
+        };
+        let cfg = current_config(&state);
+        Ok(with_validation_scope(|| {
+            inspect_source_anchor_in_scope(&root, &cfg, current_doc_path.as_deref(), &raw_comment)
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -458,7 +416,7 @@ pub async fn lookup_code_symbol(
                         .or_else(|| default_abi.map(|a| a.pointer_bits))
                         .unwrap_or(32),
                     endian: abi_endian
-                        .or_else(|| default_abi.map(|a| a.endian.clone()))
+                        .or_else(|| default_abi.map(|a| a.endian.as_str().to_string()))
                         .unwrap_or_else(|| "little".to_string()),
                     pack: abi_pack,
                 };

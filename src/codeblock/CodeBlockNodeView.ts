@@ -24,7 +24,9 @@ import type {
 import { createAsciiDiagramExtension } from "./asciiDiagramPlugin";
 import {
   createCodeBlockFocusExtension,
+  createCodeBlockSearchExtension,
   setCodeBlockFocusEffect,
+  setCodeBlockSearchEffect,
 } from "./codeBlockFocus";
 import { createCloseBracketsExtension } from "./closeBrackets";
 import {
@@ -73,11 +75,13 @@ import {
   type CodeLineScrollOptions,
 } from "./codeBlockRegistry";
 import { CodeBlockDriftController } from "./codeBlockDrift";
+import { getCodeBlockPlugin } from "./codeBlockPlugins";
 import { CodeBlockPreviewController } from "./codeBlockPreview";
 
 export {
   broadcastAnchorChecksToCodeBlocks,
   broadcastF8Highlights,
+  broadcastSearchToCodeBlocks,
   broadcastThemeToCodeBlocks,
   broadcastViewModeToCodeBlocks,
   clearCodeBlockFocusHighlights,
@@ -150,10 +154,12 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   private cspBadge: HTMLSpanElement;
   private driftBtn: HTMLButtonElement;
   private structBtn: HTMLButtonElement;
+  private pluginToolbarSlot: HTMLSpanElement;
   private toggleBtn: HTMLButtonElement | null = null;
   private extractBtn: HTMLButtonElement | null = null;
   private darkAdaptBtn: HTMLButtonElement | null = null;
   private escBtn: HTMLButtonElement | null = null;
+  private mountedPluginId: string | null = null;
   private fitBtn: HTMLButtonElement;
   private expandBtn: HTMLButtonElement;
   private wrapBtn: HTMLButtonElement;
@@ -273,62 +279,9 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
     actions.appendChild(this.structBtn);
     this.refreshStructBtnVisibility();
 
-    const isHtmlOrSvgInit = this.lang() === "html" || this.lang() === "svg";
-    const isPreviewableInit = isHtmlOrSvgInit || this.lang() === "mermaid";
-
-    if (isHtmlOrSvgInit) {
-      this.escBtn = document.createElement("button");
-      this.escBtn.type = "button";
-      this.escBtn.className = "emde-tb-btn";
-      this.escBtn.textContent = "Esc";
-      this.escBtn.style.display = "none";
-      this.escBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.preview.deactivateSandbox();
-      });
-      actions.appendChild(this.escBtn);
-    }
-
-    if (isPreviewableInit) {
-      this.toggleBtn = document.createElement("button");
-      this.toggleBtn.type = "button";
-      this.toggleBtn.className = "emde-tb-btn";
-      this.toggleBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.preview.setPreviewMode(!this.preview.isShowing);
-      });
-      actions.appendChild(this.toggleBtn);
-    }
-
-    if (isHtmlOrSvgInit) {
-      if (!this.isReadOnly) {
-        this.extractBtn = document.createElement("button");
-        this.extractBtn.type = "button";
-        this.extractBtn.className = "emde-tb-btn emde-tb-accent";
-        this.extractBtn.innerHTML = `${ICON_EXTRACT_12}<span>抽离</span>`;
-        this.extractBtn.setAttribute("aria-label", "抽离");
-        this.extractBtn.addEventListener("click", (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          void this.preview.triggerExtract();
-        });
-        actions.appendChild(this.extractBtn);
-      }
-
-      this.darkAdaptBtn = document.createElement("button");
-      this.darkAdaptBtn.type = "button";
-      this.darkAdaptBtn.className = "emde-tb-icon-btn";
-      this.darkAdaptBtn.setAttribute("data-testid", "sandbox-dark-adapt-btn");
-      this.darkAdaptBtn.style.display = "none";
-      this.darkAdaptBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.preview.toggleDarkAdapt();
-      });
-      actions.appendChild(this.darkAdaptBtn);
-    }
+    this.pluginToolbarSlot = document.createElement("span");
+    this.pluginToolbarSlot.style.display = "contents";
+    actions.appendChild(this.pluginToolbarSlot);
 
     this.fitBtn = document.createElement("button");
     this.fitBtn.type = "button";
@@ -459,11 +412,13 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       cmContainer: this.cmContainer,
       previewContainer: this.previewContainer,
       cspBadge: this.cspBadge,
-      escBtn: this.escBtn,
-      toggleBtn: this.toggleBtn,
-      darkAdaptBtn: this.darkAdaptBtn,
+      getEscBtn: () => this.escBtn,
+      getToggleBtn: () => this.toggleBtn,
+      getDarkAdaptBtn: () => this.darkAdaptBtn,
       isReadOnly: this.isReadOnly,
       getLang: () => this.lang(),
+      getInfo: () => String(this.node.attrs.info || ""),
+      isLiveAttr: () => Boolean(this.node.attrs.live),
       getCode: () => this.node.textContent,
       getTheme: () => this.ctx.getTheme(),
       getPos: () => this.getPos(),
@@ -480,6 +435,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       onFocusCode: () => this.cm.focus(),
       onExtractDiagram: ctx.onExtractDiagram,
     });
+    this.syncBlockCapabilities();
 
     this.dom.addEventListener("mousedown", () => {
       claimInteractionFocus(this.surfaceId);
@@ -552,6 +508,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
         this.diagramCompartment.of([]),
         this.interactions.extensions(),
         createCodeBlockFocusExtension(),
+        createCodeBlockSearchExtension(),
         createInactiveRegionsExtension(),
         createF8HighlightExtension(this.ctx.getF8Highlights(), this.ctx.onToggleF8Term),
         ...(this.isReadOnly ? [] : [createCloseBracketsExtension()]),
@@ -562,15 +519,27 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
                 ...this.boundaryKeymap(),
                 {
                   key: "Mod-z",
-                  run: () => pmUndo(this.pmView.state, this.pmView.dispatch),
+                  run: () => {
+                    const applied = pmUndo(this.pmView.state, this.pmView.dispatch);
+                    if (applied) this.syncFocusAfterHistoryStep();
+                    return applied;
+                  },
                 },
                 {
                   key: "Mod-y",
-                  run: () => pmRedo(this.pmView.state, this.pmView.dispatch),
+                  run: () => {
+                    const applied = pmRedo(this.pmView.state, this.pmView.dispatch);
+                    if (applied) this.syncFocusAfterHistoryStep();
+                    return applied;
+                  },
                 },
                 {
                   key: "Shift-Mod-z",
-                  run: () => pmRedo(this.pmView.state, this.pmView.dispatch),
+                  run: () => {
+                    const applied = pmRedo(this.pmView.state, this.pmView.dispatch);
+                    if (applied) this.syncFocusAfterHistoryStep();
+                    return applied;
+                  },
                 },
                 indentWithTab,
                 ...defaultKeymap,
@@ -659,10 +628,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       });
     }
 
-    const hasContent = this.node.textContent.trim().length > 0;
-    const autoPreview =
-      hasContent &&
-      ((this.preview.isHtmlOrSvg() && Boolean(this.node.attrs.live)) || this.lang() === "mermaid");
+    const autoPreview = this.preview.shouldDefaultPreview();
     this.preview.setupIntersectionObserver();
     this.preview.setPreviewMode(autoPreview, false);
     this.refreshAsciiDiagramMode();
@@ -784,6 +750,36 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
     }
   }
 
+  public applySearchHighlight(
+    query: string,
+    activeLocalRange: { from: number; to: number } | null,
+    scrollContainer: HTMLElement | null
+  ): boolean {
+    if (this.destroyed) return false;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      this.cm.dispatch({ effects: setCodeBlockSearchEffect.of(null) });
+      return false;
+    }
+    if (activeLocalRange) {
+      if (this.collapsed) this.setCollapsed(false);
+      if (this.preview.isShowing) this.preview.setPreviewMode(false, false);
+    }
+    this.cm.dispatch({
+      effects: setCodeBlockSearchEffect.of({
+        query: trimmed,
+        activeFrom: activeLocalRange?.from,
+        activeTo: activeLocalRange?.to,
+      }),
+    });
+    if (activeLocalRange && scrollContainer) {
+      const clampedFrom = Math.max(0, Math.min(activeLocalRange.from, this.cm.state.doc.length));
+      const lineNo = this.cm.state.doc.lineAt(clampedFrom).number;
+      return this.scrollToCodeLine(lineNo, scrollContainer, { flash: false, persistent: false });
+    }
+    return false;
+  }
+
   public isCodeEditable(): boolean {
     return !this.destroyed && !this.collapsed && !this.preview.isShowing;
   }
@@ -797,8 +793,6 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   public startAnalysis(): void {
     if (this.started) return;
     this.started = true;
-    this.diagramResizeObs?.disconnect();
-    this.diagramResizeObs = null;
     this.proximityObs?.unobserve(this.dom);
     this.proximityObs = null;
     this.scheduleSyntax(true);
@@ -838,6 +832,109 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
     this.structBtn.style.display = show ? "inline-flex" : "none";
   }
 
+  private syncFocusAfterHistoryStep(): void {
+    if (this.destroyed) return;
+    const pos = this.getPos();
+    const sel = this.pmView.state.selection;
+    const stillInside =
+      pos !== undefined && sel.from >= pos && sel.to <= pos + this.node.nodeSize;
+    if (!stillInside) {
+      this.cm.contentDOM.blur();
+      this.pmView.focus();
+    }
+  }
+
+  /**
+   * Dynamically mounts/unmounts plugin toolbar controls (Esc, Preview/Source toggle,
+   * Extract sidecar, Dark adapt, plus plugin custom actions) whenever block language changes.
+   */
+  private syncBlockCapabilities(): void {
+    const spec = getCodeBlockPlugin(this.lang());
+    const nextId = spec?.id ?? null;
+    if (nextId === this.mountedPluginId) return;
+    this.mountedPluginId = nextId;
+
+    this.pluginToolbarSlot.textContent = "";
+    this.escBtn = null;
+    this.toggleBtn = null;
+    this.extractBtn = null;
+    this.darkAdaptBtn = null;
+
+    if (!spec) return;
+
+    if (spec.usesScrollPassthrough) {
+      this.escBtn = document.createElement("button");
+      this.escBtn.type = "button";
+      this.escBtn.className = "emde-tb-btn";
+      this.escBtn.textContent = "Esc";
+      this.escBtn.style.display = "none";
+      this.escBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.preview.deactivateSandbox();
+      });
+      this.pluginToolbarSlot.appendChild(this.escBtn);
+    }
+
+    this.toggleBtn = document.createElement("button");
+    this.toggleBtn.type = "button";
+    this.toggleBtn.className = "emde-tb-btn";
+    this.toggleBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.preview.setPreviewMode(!this.preview.isShowing);
+    });
+    this.pluginToolbarSlot.appendChild(this.toggleBtn);
+
+    if (spec.supportsExtract && !this.isReadOnly) {
+      this.extractBtn = document.createElement("button");
+      this.extractBtn.type = "button";
+      this.extractBtn.className = "emde-tb-btn emde-tb-accent";
+      this.extractBtn.innerHTML = `${ICON_EXTRACT_12}<span>抽离</span>`;
+      this.extractBtn.setAttribute("aria-label", "抽离");
+      this.extractBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.preview.triggerExtract();
+      });
+      this.pluginToolbarSlot.appendChild(this.extractBtn);
+    }
+
+    if (spec.supportsDarkAdapt) {
+      this.darkAdaptBtn = document.createElement("button");
+      this.darkAdaptBtn.type = "button";
+      this.darkAdaptBtn.className = "emde-tb-icon-btn";
+      this.darkAdaptBtn.setAttribute("data-testid", "sandbox-dark-adapt-btn");
+      this.darkAdaptBtn.style.display = "none";
+      this.darkAdaptBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.preview.toggleDarkAdapt();
+      });
+      this.pluginToolbarSlot.appendChild(this.darkAdaptBtn);
+    }
+
+    const extraActions = spec.getToolbarActions?.({
+      isReadOnly: this.isReadOnly,
+      showingPreview: this.preview.isShowing,
+    });
+    if (extraActions) {
+      for (const act of extraActions) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = act.accent ? "emde-tb-btn emde-tb-accent" : "emde-tb-btn";
+        btn.textContent = act.label;
+        if (act.title) btn.title = act.title;
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          act.run();
+        });
+        this.pluginToolbarSlot.appendChild(btn);
+      }
+    }
+  }
+
   private buildInspectorSelection(): InspectorSelection | null {
     const pos = this.getPos();
     if (pos === undefined) return null;
@@ -858,7 +955,7 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       // ignore
     }
 
-    return {
+    const base: Extract<InspectorSelection, { kind: "code" }> = {
       kind: "code",
       pos,
       language: this.lang() || "text",
@@ -867,6 +964,8 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
       code,
       sourceAnchor,
     };
+    const spec = getCodeBlockPlugin(this.lang());
+    return spec?.inspectorPayload ? spec.inspectorPayload(base) : base;
   }
 
   private notifyInspector(): void {
@@ -1193,17 +1292,25 @@ export class CodeBlockNodeView implements NodeView, CodeBlockRegistryEntry {
   public update(node: PMNode): boolean {
     if (node.type !== this.node.type) return false;
     const prevLang = this.lang();
+    const prevLive = Boolean(this.node.attrs.live);
+    const prevPluginId = this.mountedPluginId;
     const prevText = this.node.textContent;
     this.node = node;
 
-    if (this.lang() !== prevLang) this.dom.setAttribute("data-language", this.lang());
-    const label = node.attrs.info || this.lang() || "text";
+    const nextLang = this.lang();
+    const nextLive = Boolean(node.attrs.live);
+    if (nextLang !== prevLang) this.dom.setAttribute("data-language", nextLang);
+    const label = node.attrs.info || nextLang || "text";
     if (this.langBadge.textContent !== label) this.langBadge.textContent = label;
 
-    if (this.lang() !== prevLang) {
-      this.cm.dispatch({
-        effects: this.langCompartment.reconfigure(buildCodeSurfaceLanguageExtension(this.lang())),
-      });
+    if (nextLang !== prevLang || nextLive !== prevLive) {
+      if (nextLang !== prevLang) {
+        this.cm.dispatch({
+          effects: this.langCompartment.reconfigure(buildCodeSurfaceLanguageExtension(nextLang)),
+        });
+      }
+      this.syncBlockCapabilities();
+      this.preview.syncCapabilities(prevPluginId, nextLive !== prevLive);
     }
 
     const newText = node.textContent;

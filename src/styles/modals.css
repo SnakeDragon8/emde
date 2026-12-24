@@ -1,0 +1,311 @@
+/* ==================== Image Lightbox Viewer ==================== */
+.emde-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--emde-z-lightbox);
+  background: rgba(10, 12, 18, 0.78);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-lightbox-toolbar {
+  position: fixed;
+  top: 16px;
+  right: 20px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 9px;
+  background: rgba(24, 28, 36, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--emde-lightbox-fg, #edf1f8);
+}
+
+.emde-lightbox-btn {
+  border: none;
+  background: transparent;
+  color: var(--emde-lightbox-muted, #dfe3ec);
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.emde-lightbox-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* ==================== Phase 2: External Hunk Review & Local History Modal ==================== */
+.emde-hunk-modal {
+  width: min(820px, calc(100vw - 40px));
+  max-height: min(640px, calc(100vh - 90px));
+  background: var(--emde-bg-elevated);
+  border: 1px solid var(--emde-border-strong);
+  border-radius: 12px;
+  box-shadow: var(--emde-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: emdeSlideDown var(--emde-motion-duration) var(--emde-motion-ease);
+}
+
+.emde-hunk-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+}
+
+.emde-hunk-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--emde-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-hunk-modal-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.emde-hunk-modal .emde-btn-compact,
+button.emde-btn-compact {
+  padding: 5px 11px;
+  font-size: 12.5px;
+}
+
+.emde-hunk-modal-body {
+  flex: 1;
+  min-height: 280px;
+  display: flex;
+  overflow: hidden;
+}
+
+.emde-history-list {
+  width: 240px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+  overflow-y: auto;
+  padding: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.emde-history-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 7px;
+  padding: 8px 9px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-history-item:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-history-item.active {
+  background: var(--emde-bg-elevated);
+  border-color: var(--emde-accent);
+  box-shadow: var(--emde-shadow-sm);
+}
+
+.emde-history-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.emde-history-time {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--emde-fg);
+}
+
+.emde-history-preview {
+  font-size: 12.5px;
+  color: var(--emde-fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 3px;
+}
+
+.emde-history-meta {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  margin-top: 2px;
+}
+
+.emde-hunk-diff-pane {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.emde-hunk-diff-pane .emde-diff-lines {
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+.emde-hunk-card {
+  border: 1px solid var(--emde-border);
+  border-radius: 8px;
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+.emde-hunk-card.is-selected {
+  border-color: var(--emde-accent);
+}
+
+.emde-hunk-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--emde-bg-subtle);
+  border-bottom: 1px solid var(--emde-border);
+}
+
+.emde-hunk-toggle {
+  border: 1px solid var(--emde-border);
+  border-radius: 5px;
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  font-size: 12px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.emde-hunk-toggle.active {
+  background: var(--emde-accent-soft);
+  border-color: var(--emde-accent);
+  color: var(--emde-accent);
+  font-weight: 500;
+}
+
+.emde-macro-popover {
+  max-width: 400px;
+}
+
+.emde-macro-popover .emde-nh-val {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+
+.emde-lightbox-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+  cursor: default;
+}
+
+.emde-lightbox-stage.is-zoomed {
+  cursor: grab;
+}
+
+.emde-lightbox-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.emde-lightbox-stage img {
+  max-width: 90vw;
+  max-height: 84vh;
+  border-radius: 8px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  transition: transform 0.12s ease-out, filter 0.14s ease;
+  transform-origin: center center;
+  cursor: grab;
+}
+
+.emde-lightbox-stage.is-dragging img {
+  transition: filter 0.14s ease;
+  cursor: grabbing;
+}
+
+.emde-lightbox-ascii {
+  margin: 0;
+  padding: 22px 26px;
+  border-radius: 10px;
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-code);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-diagram);
+  font-size: var(--emde-diagram-font-size, 13.5px);
+  font-weight: 400;
+  line-height: 1.18;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "chws" 0, "halt" 0, "palt" 0, "kern" 0;
+  white-space: pre;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+  transition: transform 0.12s ease-out;
+  transform-origin: center center;
+  cursor: grab;
+  user-select: text;
+}
+
+.emde-lightbox-stage.is-dragging .emde-lightbox-ascii {
+  transition: none;
+  cursor: grabbing;
+  user-select: none;
+}
+
+:root[data-theme="dark"] .emde-lightbox-stage img[data-dark-adapt="invert"] {
+  filter: invert(0.88) hue-rotate(180deg) saturate(1.1);
+}
+
+.emde-lightbox-caption {
+  position: fixed;
+  bottom: 18px;
+  z-index: 2;
+  pointer-events: none;
+  color: rgba(240, 244, 252, 0.82);
+  font-size: 12.5px;
+  padding: 4px 12px;
+  border-radius: 99px;
+  background: rgba(24, 28, 36, 0.72);
+}

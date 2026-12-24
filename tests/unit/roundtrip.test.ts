@@ -355,4 +355,33 @@ describe("Markdown Round-trip Consistency", () => {
     ]);
     expect(serializeDocToMarkdown(emdeSchema.nodes.doc.create(null, [revertedList]), ctx)).toBe(src);
   });
+
+  it("escapes paired ^sup^ / ~sub~ and leading block syntax in freshly serialized paragraphs", () => {
+    const p1 = emdeSchema.nodes.paragraph.create(null, [
+      emdeSchema.text("范围 100 ms ~ 10,000 ms，按位 ~0x0F 与 2^32，但 H~2~O 和 x^2^ 需转义"),
+    ]);
+    const md1 = serializeDocToMarkdown(emdeSchema.nodes.doc.create(null, [p1]));
+    expect(md1).toContain("100 ms ~ 10,000 ms");
+    expect(md1).toContain("~0x0F");
+    expect(md1).toContain("2^32");
+    expect(md1).toContain("H\\~2\\~O");
+    expect(md1).toContain("x\\^2\\^");
+    expect(parseMarkdownToDoc(md1).doc.child(0).textContent).toBe(p1.textContent);
+
+    const blockTriggers = [
+      "# 不是标题",
+      "> 不是引用",
+      "- 不是列表",
+      "1. 不是有序列表",
+      "---",
+    ];
+    for (const text of blockTriggers) {
+      const para = emdeSchema.nodes.paragraph.create(null, [emdeSchema.text(text)]);
+      const serialized = serializeDocToMarkdown(emdeSchema.nodes.doc.create(null, [para]));
+      const reparsed = parseMarkdownToDoc(serialized).doc;
+      expect(reparsed.childCount).toBe(1);
+      expect(reparsed.child(0).type.name).toBe("paragraph");
+      expect(reparsed.child(0).textContent).toBe(text);
+    }
+  });
 });

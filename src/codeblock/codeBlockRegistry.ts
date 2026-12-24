@@ -40,6 +40,11 @@ export interface CodeBlockRegistryEntry {
   syncIfDrifted(): boolean;
   clearSelectionIfInactive(): void;
   clearFocusHighlight(): void;
+  applySearchHighlight(
+    query: string,
+    activeLocalRange: { from: number; to: number } | null,
+    scrollContainer: HTMLElement | null
+  ): boolean;
   isCodeEditable(): boolean;
   hoverAtPointer(hit: Element, pt: { x: number; y: number }): void;
   scrollToCodeLine(
@@ -278,6 +283,55 @@ export function clearCodeBlockFocusHighlights(
       nv.clearFocusHighlight();
     }
   }
+}
+
+/**
+ * Broadcasts Ctrl+F query highlights into every embedded CodeMirror 6 code block in `pmView`
+ * and scrolls directly to the matched CM6 line when `activeMatch` falls inside a code block.
+ * Returns true if a code block handled scrolling to `activeMatch`.
+ */
+export function broadcastSearchToCodeBlocks(
+  pmView: PMView,
+  query: string,
+  activeMatch: { from: number; to: number } | null,
+  scrollContainer: HTMLElement | null
+): boolean {
+  let activeBlockDom: Element | null = null;
+  let activeLocalRange: { from: number; to: number } | null = null;
+  if (query.trim() && activeMatch) {
+    try {
+      const $from = pmView.state.doc.resolve(activeMatch.from);
+      if ($from.parent.type.name === "code_block") {
+        const blockPos = $from.before();
+        const contentStart = blockPos + 1;
+        const dom = pmView.nodeDOM(blockPos);
+        if (dom instanceof Element) {
+          activeBlockDom = dom;
+          activeLocalRange = {
+            from: Math.max(0, activeMatch.from - contentStart),
+            to: Math.max(0, activeMatch.to - contentStart),
+          };
+        }
+      }
+    } catch {
+      // ignore out-of-range positions
+    }
+  }
+
+  let handledScroll = false;
+  for (const nv of getScopedCodeBlocks(pmView)) {
+    const isTarget = Boolean(activeBlockDom && nv.dom === activeBlockDom);
+    if (
+      nv.applySearchHighlight(
+        query,
+        isTarget ? activeLocalRange : null,
+        isTarget ? scrollContainer : null
+      )
+    ) {
+      handledScroll = true;
+    }
+  }
+  return handledScroll;
 }
 
 export function enterCodeBlockFromProse(pmView: PMView, dir: -1 | 1): boolean {

@@ -1,15 +1,20 @@
 mod commands;
 mod state;
 
-use commands::{code, desktop, document, platform, workspace};
-use emde_core::fs::resolve_within_workspace;
-use state::AppState;
-use std::path::PathBuf;
+use commands::{code, desktop, document, hardware, platform, workspace};
+use emde_core::fs::resolve_within_roots;
+use state::{collect_allowed_roots, current_root, AppState};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tauri::http::{header::CONTENT_TYPE, Response, StatusCode};
+use tauri::http::{
+    header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
+    Response, StatusCode,
+};
 use tauri::{Emitter, Manager, WindowEvent};
 
-fn guess_mime(path: &std::path::Path) -> &'static str {
+fn guess_mime(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -25,7 +30,14 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("html") | Some("htm") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("pdf") => "application/pdf",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("svd") | Some("xml") => "application/xml; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -50,19 +62,54 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn resolve_external_asset(state: &AppState, raw_abs: &str) -> Option<PathBuf> {
-    let candidate = PathBuf::from(raw_abs);
-    if !candidate.is_file() {
+fn build_empty_response(status: StatusCode) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .body(Vec::new())
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
         return None;
     }
-    let clean = desktop::canonical_clean(&candidate);
-    let allowed = state.allowed_external_dirs.lock().ok()?;
-    for dir in allowed.iter() {
-        if clean.starts_with(dir) {
-            return Some(clean);
+    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-N`
+        let suffix = end_s.trim().parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
         }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
     }
-    None
+    let start = start_s.trim().parse::<u64>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        total - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
+fn resolve_authorized_asset(state: &AppState, decoded: &str) -> Option<PathBuf> {
+    let allowed = collect_allowed_roots(state);
+    if allowed.is_empty() {
+        return None;
+    }
+    let root_refs: Vec<&Path> = allowed.iter().map(PathBuf::as_path).collect();
+    let candidate = if let Some(abs_part) = decoded.strip_prefix("__abs__/") {
+        PathBuf::from(abs_part)
+    } else {
+        let ws = current_root(state).ok()?;
+        ws.join(decoded)
+    };
+    let resolved = resolve_within_roots(&root_refs, &candidate)?;
+    resolved.is_file().then_some(resolved)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -145,47 +192,55 @@ pub fn run() {
             let raw_path = request.uri().path().trim_start_matches('/');
             let decoded = percent_decode(raw_path);
 
-            let resolved = if let Some(abs_part) = decoded.strip_prefix("__abs__/") {
-                match resolve_external_asset(&state, abs_part) {
-                    Some(p) => p,
-                    None => {
-                        return Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Vec::new())
-                            .unwrap();
-                    }
-                }
-            } else {
-                let root = match state.workspace_root.lock().ok().and_then(|g| g.clone()) {
-                    Some(r) => r,
-                    None => {
-                        return Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Vec::new())
-                            .unwrap();
-                    }
-                };
-                match resolve_within_workspace(&root, &decoded) {
-                    Ok(p) if p.is_file() => p,
-                    _ => {
-                        return Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Vec::new())
-                            .unwrap();
-                    }
-                }
+            let Some(resolved) = resolve_authorized_asset(&state, &decoded) else {
+                return build_empty_response(StatusCode::NOT_FOUND);
             };
+            let mime = guess_mime(&resolved);
+
+            let Ok(meta) = std::fs::metadata(&resolved) else {
+                return build_empty_response(StatusCode::NOT_FOUND);
+            };
+            let total = meta.len();
+
+            if let Some(range_val) = request.headers().get(RANGE).and_then(|v| v.to_str().ok()) {
+                let Some((start, end)) = parse_byte_range(range_val, total) else {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(CONTENT_RANGE, format!("bytes */{total}"))
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| build_empty_response(StatusCode::RANGE_NOT_SATISFIABLE));
+                };
+                let slice_len = (end - start + 1) as usize;
+                let mut file = match File::open(&resolved) {
+                    Ok(f) => f,
+                    Err(_) => return build_empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+                };
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    return build_empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                let mut buf = Vec::with_capacity(slice_len);
+                if file.take(slice_len as u64).read_to_end(&mut buf).is_err() {
+                    return build_empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_TYPE, mime)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, buf.len().to_string())
+                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .body(buf)
+                    .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR));
+            }
 
             match std::fs::read(&resolved) {
                 Ok(bytes) => Response::builder()
                     .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, guess_mime(&resolved))
+                    .header(CONTENT_TYPE, mime)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, bytes.len().to_string())
                     .body(bytes)
-                    .unwrap(),
-                Err(_) => Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Vec::new())
-                    .unwrap(),
+                    .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
+                Err(_) => build_empty_response(StatusCode::INTERNAL_SERVER_ERROR),
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -215,7 +270,10 @@ pub fn run() {
             document::run_proofread_scan,
             document::load_f8_highlights,
             document::save_f8_highlights,
-            code::get_hw_status,
+            hardware::get_hw_status,
+            hardware::open_binary_source,
+            hardware::read_binary_slice,
+            hardware::close_binary_source,
             document::check_doc_anchors,
             document::compute_text_diff,
             document::apply_text_hunks,
@@ -227,6 +285,7 @@ pub fn run() {
             code::analyze_code_semantics,
             code::lookup_code_symbol,
             code::find_code_references,
+            code::inspect_source_anchor,
             code::list_workspace_symbols,
             platform::get_input_method_state,
             platform::open_external_url,
@@ -243,6 +302,26 @@ pub fn run() {
             desktop::set_windows_cli_path,
             desktop::open_windows_default_apps,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running EMDE Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building EMDE Tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                if let Ok(mut g) = state.clangd.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = state.watcher.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = state.geom_save_tx.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = state.binary_buffers.lock() {
+                    g.clear();
+                };
+                if let Ok(mut g) = state.svd_index.lock() {
+                    g.clear();
+                };
+            }
+        });
 }

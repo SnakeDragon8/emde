@@ -1,9 +1,9 @@
-import { bridge, type WorkspaceBundle } from "./bridge";
+import { bridge, type WorkspaceBundleResponse } from "./bridge";
 import { readSessions } from "./session";
 
 interface PrefetchedWorkspace {
   root: string;
-  promise: Promise<WorkspaceBundle>;
+  promise: Promise<WorkspaceBundleResponse>;
 }
 
 let pendingPrefetch: PrefetchedWorkspace | null = null;
@@ -20,13 +20,13 @@ export function prefetchInitialWorkspace(): void {
     const tabPaths = primary.tabs.map((t) => t.path);
     const fallbackIfEmpty = primary.tabs.length !== 0;
     const promise = bridge.openWorkspaceBundle(primary.root, tabPaths, fallbackIfEmpty, true);
-    // Attach silent catch so an invalid remembered path or pending CLI file launch doesn't trigger unhandledrejection.
+    // Attach rejection handler so an invalid remembered path doesn't trigger unhandledrejection before consumption.
     promise.catch(() => {});
     pendingPrefetch = { root: primary.root, promise };
   }
 }
 
-export function consumePrefetchedWorkspace(root: string): Promise<WorkspaceBundle> | null {
+export function consumePrefetchedWorkspace(root: string): Promise<WorkspaceBundleResponse> | null {
   if (pendingPrefetch && pendingPrefetch.root === root) {
     const promise = pendingPrefetch.promise;
     pendingPrefetch = null;

@@ -543,8 +543,14 @@ export class CodeInteractions {
     if (this.standaloneScroll) {
       window.removeEventListener("keydown", this.onKey);
       this.unsubscribeLock?.();
-      closeUnpinnedFloatingBitCalculator();
-      hideCtrlHoverPeek();
+      // Only dismiss transient popovers owned by this surface so unmounting a background
+      // or secondary pane never tears down an active peek/dashboard on another editor.
+      if (this.automaticDashboard || this.cm?.hasFocus) {
+        closeUnpinnedFloatingBitCalculator();
+      }
+      if (this.ctrlHoverRange !== null || this.pendingHoverKey !== null) {
+        hideCtrlHoverPeek();
+      }
     }
     this.unsubscribe?.();
     if (this.hoverFrame) cancelAnimationFrame(this.hoverFrame);

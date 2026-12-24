@@ -4,7 +4,6 @@ import {
   findMarkdownInlineCodeAt,
   parseMarkdownFences,
 } from "@/codeblock/markdownFences";
-import { highlightCLikeWithInlineAsm } from "@/utils/syntaxHighlight";
 
 describe("markdownFences unified parser", () => {
   it("extracts CommonMark fences, anchor comments, line spans, and exact UTF-16 ranges", () => {
@@ -61,34 +60,5 @@ describe("markdownFences unified parser", () => {
       text: "FOC_StepCurrentLoop",
     });
     expect(findMarkdownInlineCodeAt(proseLine, 2)).toBeNull();
-  });
-
-  it("emits authoritative AST-compatible navigation roles in Web C/inline-asm highlighter", () => {
-    const code = [
-      '#include "board_config.h"',
-      "static inline uint32_t test_fn(uint32_t raw_val) {",
-      "  uint32_t pm = 0x20U;",
-      '  __asm__ __volatile__("mrs %[p], primask\\n\\tbl FOC_Step\\n\\t" : [p] "=&r"(pm) : [in] "r"(raw_val));',
-      "  return pm;",
-      "}",
-    ].join("\n");
-
-    const spans = highlightCLikeWithInlineAsm("c", code);
-    const spanAt = (needle: string, useLast = false) => {
-      const idx = useLast ? code.lastIndexOf(needle) : code.indexOf(needle);
-      return spans.find((s) => s.startByte === idx && s.endByte === idx + needle.length);
-    };
-
-    expect(spanAt('"board_config.h"')?.role).toBe("include");
-    expect(spanAt("uint32_t")?.role).toBe("symbol");
-    expect(spanAt("0x20U")?.role).toBe("number");
-    expect(spanAt("FOC_Step")?.role).toBe("symbol");
-    expect(spanAt("primask")?.role).toBeUndefined();
-    expect(spanAt("%[p]")?.role).toBeUndefined();
-    // Symbolic operand alias `[p]` -> `p` must have `preproc` color and NO nav role
-    const aliasIdx = code.lastIndexOf("[p]") + 1;
-    const aliasSpan = spans.find((s) => s.startByte === aliasIdx && s.endByte === aliasIdx + 1);
-    expect(aliasSpan?.kind).toBe("preproc");
-    expect(aliasSpan?.role).toBeUndefined();
   });
 });

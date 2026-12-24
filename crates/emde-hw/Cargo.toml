@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+emde-core = { path = "../emde-core" }
 serde.workspace = true

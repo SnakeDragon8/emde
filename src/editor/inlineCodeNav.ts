@@ -86,8 +86,9 @@ export function findProseNumericAtCoords(
       childOffset += child.nodeSize;
     }
 
-    // Pass 2: Plain prose numeric literals (skipping inline code and sup/sub mark ranges)
-    const text = parent.textContent;
+    // Pass 2: Plain prose numeric literals (skipping inline code and sup/sub mark ranges).
+    // Map inline atoms (math_inline/image/hard_break) to 1-char `\uFFFC` so offsets stay 1:1 with PM.
+    const text = parent.textBetween(0, parent.content.size, "\uFFFC", "\uFFFC");
     const localOffset = hit.pos - blockStart;
     const isHeading = parent.type.name === "heading";
     PROSE_NUMERIC_RE.lastIndex = 0;

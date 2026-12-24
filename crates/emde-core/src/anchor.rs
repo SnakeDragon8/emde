@@ -96,7 +96,8 @@ pub fn parse_anchor_comment(comment: &str, line_no: usize) -> Option<ParsedAncho
         AnchorLocator::Symbol(caps.get(1)?.as_str().to_string())
     } else if let Some(caps) = anchor_reg_re().captures(comment) {
         AnchorLocator::Region(caps.get(1)?.as_str().to_string())
-    } else if let Some(caps) = anchor_lines_re().captures(comment) {
+    } else {
+        let caps = anchor_lines_re().captures(comment)?;
         let start: usize = caps.get(1)?.as_str().parse().ok()?;
         let end: usize = caps
             .get(2)
@@ -106,8 +107,6 @@ pub fn parse_anchor_comment(comment: &str, line_no: usize) -> Option<ParsedAncho
             start: start.max(1),
             end: end.max(start.max(1)),
         }
-    } else {
-        return None;
     };
 
     let hash = anchor_hash_re()
@@ -147,20 +146,19 @@ pub fn extract_region(source: &str, region_name: &str) -> Option<(usize, usize, 
     let mut start_idx: Option<usize> = None;
 
     for (i, line) in lines.iter().enumerate() {
-        if start_idx.is_none() {
-            if let Some(pos) = line.find(&start_pat) {
-                let after = &line[pos + start_pat.len()..];
-                if after.is_empty()
-                    || after.starts_with(char::is_whitespace)
-                    || after.starts_with("*/")
-                {
-                    start_idx = Some(i + 1);
-                }
+        if let Some(s) = start_idx {
+            if line.contains("emde:endregion") {
+                let snippet = lines[s..i].join("\n");
+                return Some((s + 1, i.max(s + 1), snippet));
             }
-        } else if line.contains("emde:endregion") {
-            let s = start_idx.unwrap();
-            let snippet = lines[s..i].join("\n");
-            return Some((s + 1, i.max(s + 1), snippet));
+        } else if let Some(pos) = line.find(&start_pat) {
+            let after = &line[pos + start_pat.len()..];
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with("*/")
+            {
+                start_idx = Some(i + 1);
+            }
         }
     }
     None
@@ -190,7 +188,7 @@ pub fn resolve_anchor_source_path(
 ) -> Option<PathBuf> {
     let mut allowed_roots = Vec::new();
     if let Ok(ws_canon) = fs::canonicalize(workspace_root) {
-        allowed_roots.push(ws_canon);
+        allowed_roots.push(crate::fs::normalize_path(&ws_canon));
     }
 
     let mut candidates = Vec::new();
@@ -201,7 +199,7 @@ pub fn resolve_anchor_source_path(
     if let Some(ref proj) = config.project_root {
         let proj_dir = workspace_root.join(proj);
         if let Ok(proj_canon) = fs::canonicalize(&proj_dir) {
-            allowed_roots.push(proj_canon);
+            allowed_roots.push(crate::fs::normalize_path(&proj_canon));
         }
         candidates.push(proj_dir.join(src));
         // If src already starts with projectRoot folder name (e.g. "firmware/Core/Src/uart.c"), also try stripped
@@ -226,15 +224,14 @@ pub fn resolve_anchor_source_path(
         return None;
     }
 
+    let root_refs: Vec<&Path> = allowed_roots.iter().map(PathBuf::as_path).collect();
     // Canonical containment boundary: reject any `../` or symlink escaping workspace/projectRoot.
     for candidate in candidates {
         if !candidate.is_file() {
             continue;
         }
-        if let Ok(canon) = fs::canonicalize(&candidate) {
-            if allowed_roots.iter().any(|root| canon.starts_with(root)) {
-                return Some(canon);
-            }
+        if let Some(resolved) = crate::fs::resolve_within_roots(&root_refs, &candidate) {
+            return Some(resolved);
         }
     }
     None
@@ -344,10 +341,14 @@ where
                                 updated_comment: None,
                             },
                             Some(path) => {
-                                let resolved_str = normalize_slashes(&path);
+                                let resolved_str =
+                                    normalize_slashes(&crate::fs::normalize_path(&path));
                                 let source_text = source_cache
                                     .entry(path.clone())
-                                    .or_insert_with(|| fs::read_to_string(&path).unwrap_or_default());
+                                    .or_insert_with(|| {
+                                        crate::fs::read_text_auto_encoding(&path)
+                                            .unwrap_or_default()
+                                    });
                                 let extracted = match &anchor.locator {
                                     AnchorLocator::Symbol(sym) => {
                                         symbol_extractor(&lang, source_text, sym)
@@ -500,5 +501,33 @@ uint32_t cr1 = 0x200C;
             resolve_anchor_source_path(&ws, &cfg, Some("docs/a.md"), "drv.c").is_some(),
             "configured external projectRoot must remain accessible"
         );
+    }
+
+    #[test]
+    fn reads_gbk_anchor_source_and_strips_verbatim_prefix() {
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let c_text = "// 中文注释\n// emde:region gbk_demo\nint gbk_val = 42;\n// emde:endregion\n";
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(c_text);
+        fs::write(src_dir.join("gbk.c"), &*gbk_bytes).unwrap();
+
+        let md = r#"<!-- emde:src="src/gbk.c" region="gbk_demo" hash="00000000" -->
+```c
+int gbk_val = 0;
+```
+"#;
+        let res = check_document_anchors(
+            dir.path(),
+            &WorkspaceConfig::default(),
+            None,
+            md,
+            |_, _, _| None,
+        );
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, "drifted");
+        assert_eq!(res[0].live_code.as_deref(), Some("int gbk_val = 42;"));
+        let resolved = res[0].resolved_path.as_deref().unwrap();
+        assert!(!resolved.starts_with("//?/"), "must strip Windows verbatim prefix: {resolved}");
     }
 }

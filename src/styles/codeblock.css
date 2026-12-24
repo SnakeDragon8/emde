@@ -323,13 +323,13 @@
 .emde-ts-global, .emde-cm-host .cm-line .emde-ts-global, .emde-cm-host .cm-line .emde-ts-global span, .emde-source-editor .cm-line .emde-ts-global, .emde-source-editor .cm-line .emde-ts-global span { color: var(--ts-global); }
 .emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator, .emde-cm-host .cm-line .emde-ts-operator span, .emde-source-editor .cm-line .emde-ts-operator, .emde-source-editor .cm-line .emde-ts-operator span { color: var(--ts-operator); }
 
-/* Rainbow Brackets (`()`, `{}`, `[]`) & Active Pair Emphasis — beats `.emde-ts-operator` cleanly */
-.emde-rb-0, .emde-cm-host .cm-line .emde-rb-0, .emde-cm-host .cm-line .emde-rb-0 span { color: var(--emde-rb-0) !important; }
-.emde-rb-1, .emde-cm-host .cm-line .emde-rb-1, .emde-cm-host .cm-line .emde-rb-1 span { color: var(--emde-rb-1) !important; }
-.emde-rb-2, .emde-cm-host .cm-line .emde-rb-2, .emde-cm-host .cm-line .emde-rb-2 span { color: var(--emde-rb-2) !important; }
-.emde-rb-3, .emde-cm-host .cm-line .emde-rb-3, .emde-cm-host .cm-line .emde-rb-3 span { color: var(--emde-rb-3) !important; }
-.emde-rb-unmatched, .emde-cm-host .cm-line .emde-rb-unmatched, .emde-cm-host .cm-line .emde-rb-unmatched span {
-  color: var(--emde-danger) !important;
+/* Rainbow Brackets (`()`, `{}`, `[]`) & Active Pair Emphasis — beats `.emde-ts-operator` via higher specificity without `!important` */
+.emde-rb-0, .emde-cm-host .cm-line span.emde-rb-0, .emde-cm-host .cm-line span.emde-rb-0 span, .emde-source-editor .cm-line span.emde-rb-0, .emde-source-editor .cm-line span.emde-rb-0 span { color: var(--emde-rb-0); }
+.emde-rb-1, .emde-cm-host .cm-line span.emde-rb-1, .emde-cm-host .cm-line span.emde-rb-1 span, .emde-source-editor .cm-line span.emde-rb-1, .emde-source-editor .cm-line span.emde-rb-1 span { color: var(--emde-rb-1); }
+.emde-rb-2, .emde-cm-host .cm-line span.emde-rb-2, .emde-cm-host .cm-line span.emde-rb-2 span, .emde-source-editor .cm-line span.emde-rb-2, .emde-source-editor .cm-line span.emde-rb-2 span { color: var(--emde-rb-2); }
+.emde-rb-3, .emde-cm-host .cm-line span.emde-rb-3, .emde-cm-host .cm-line span.emde-rb-3 span, .emde-source-editor .cm-line span.emde-rb-3, .emde-source-editor .cm-line span.emde-rb-3 span { color: var(--emde-rb-3); }
+.emde-rb-unmatched, .emde-cm-host .cm-line span.emde-rb-unmatched, .emde-cm-host .cm-line span.emde-rb-unmatched span, .emde-source-editor .cm-line span.emde-rb-unmatched, .emde-source-editor .cm-line span.emde-rb-unmatched span {
+  color: var(--emde-danger);
   text-decoration: underline wavy var(--emde-danger);
   text-underline-offset: 2px;
 }
@@ -340,14 +340,18 @@
   font-weight: 500;
 }
 
-/* Unified Ctrl+Hover jump affordance inside C/C++ CodeBlocks */
+/* Unified Ctrl+Hover jump affordance inside C/C++ CodeBlocks & SourceEditor */
 .emde-ctrl-link-hover,
-.emde-ctrl-link-hover span {
+.emde-ctrl-link-hover span,
+.emde-cm-host .cm-line span.emde-ctrl-link-hover,
+.emde-cm-host .cm-line span.emde-ctrl-link-hover span,
+.emde-source-editor .cm-line span.emde-ctrl-link-hover,
+.emde-source-editor .cm-line span.emde-ctrl-link-hover span {
   text-decoration: underline;
   text-decoration-color: var(--emde-accent);
   text-underline-offset: 2px;
-  color: var(--emde-accent) !important;
-  cursor: pointer !important;
+  color: var(--emde-accent);
+  cursor: pointer;
 }
 
 /* F8 6-color persistent highlights */
@@ -359,84 +363,8 @@
 .emde-f8-color-4 { background: rgba(192, 132, 252, 0.26); outline: 1px solid rgba(147, 51, 234, 0.42); }
 .emde-f8-color-5 { background: rgba(251, 146, 60, 0.28); outline: 1px solid rgba(234, 88, 12, 0.42); }
 
-/* ==================== CodeMirror Dark/Light Smooth Tri-State Cursor, Selection & Active Line ==================== */
-.cm-editor .cm-cursor,
-.cm-editor .cm-dropCursor {
-  border-left: none !important;
-  width: 2.2px !important;
-  border-radius: 2px;
-  background: var(--emde-caret-color) !important;
-  box-shadow: 0 0 8px rgba(var(--emde-caret-rgb), 0.36);
-  transition:
-    left 68ms cubic-bezier(0.22, 1, 0.36, 1),
-    top 68ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 75ms ease,
-    width 90ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 140ms ease,
-    border-color 140ms ease,
-    box-shadow 140ms ease;
-}
-
-.cm-editor .cm-cursorLayer {
-  animation: none !important;
-}
-
-.cm-editor.cm-focused .cm-cursor {
-  animation: emdeCaretBreathe 1.15s ease-in-out infinite;
-}
-
-:root.emde-caret-moving .cm-editor.cm-focused .cm-cursor {
-  animation: none;
-  opacity: 1;
-}
-
-/* CodeMirror Insert / Overtype Block Cursor (小方块) — EN Blue / ZH Red / CAPS Green */
-:root[data-caret-mode="overtype"] .cm-editor .cm-cursor {
-  width: 0.62em !important;
-  border-radius: 3px;
-  background: rgba(var(--emde-caret-rgb), 0.24) !important;
-  border: 1.5px solid var(--emde-caret-color) !important;
-  box-shadow: 0 0 10px rgba(var(--emde-caret-rgb), 0.28);
-}
-
-/* Suppress native browser ::selection inside CodeMirror so drawSelection() is the sole painter (zero double-tone overlap!) */
-.cm-editor ::selection {
-  background: transparent !important;
-  color: inherit !important;
-}
-
-.cm-editor .cm-selectionBackground,
-.cm-editor:not(.cm-focused) .cm-selectionBackground {
-  background: transparent !important;
-}
-
-.cm-editor.cm-focused .cm-selectionBackground {
-  background: var(--emde-selection-bg) !important;
-  border-radius: 2px;
-}
-
-/* Active line & active gutter ONLY appear when focused AND no range selection is active (clean triple-click line select!) */
-/* Use `background-color` (not shorthand `background`) so vertical dashed scope guide `background-image` stays visible! */
-.cm-editor .cm-activeLine,
-.cm-editor.cm-has-selection .cm-activeLine {
-  background-color: transparent !important;
-}
-
-.cm-editor.cm-focused:not(.cm-has-selection) .cm-activeLine {
-  background-color: rgba(127, 135, 152, 0.085) !important;
-}
-
-.cm-editor .cm-activeLineGutter {
-  background: transparent;
-  color: var(--emde-fg-muted);
-  font-weight: 400;
-}
-
-.cm-editor.cm-focused .cm-activeLineGutter {
-  background: transparent;
-  color: var(--emde-fg);
-  font-weight: 500;
-}
+/* CodeMirror cursor, selection & active-line rules live in shared `emdeCodeTheme` (`treeSitterPlugin.ts`)
+   so they cleanly override CM6 base theme without `!important`. */
 
 /* ==================== Phase 2: Inactive #if/#ifdef Regions & Source Drift Diff ==================== */
 .cm-editor .cm-line.emde-inactive-line {

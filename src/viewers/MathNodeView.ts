@@ -26,6 +26,12 @@ function loadKatex() {
   return (loading ??= Promise.all([
     import("katex"),
     import("katex/dist/katex.min.css"),
+    import("@fontsource/ibm-plex-sans/latin-400.css"),
+    import("@fontsource/ibm-plex-sans/latin-400-italic.css"),
+    import("@fontsource/ibm-plex-sans/latin-600.css"),
+    import("@fontsource/ibm-plex-sans/greek-400.css"),
+    import("@fontsource/ibm-plex-sans/greek-400-italic.css"),
+    import("@fontsource/ibm-plex-sans/greek-600.css"),
   ])
     .then(([module]) => {
       katex = module.default;

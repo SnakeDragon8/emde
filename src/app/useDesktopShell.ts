@@ -8,6 +8,7 @@ import type { CloseConfirmState } from "@/layout/CloseConfirmModal";
 import type { HunkReviewMode } from "@/layout/HunkReviewModal";
 import type { LightboxImage } from "@/layout/ImageLightbox";
 import { bridge } from "@/services/bridge";
+import { clearRecoveryDrafts } from "@/services/draftRecovery";
 import { markdownPath } from "@/services/fileLanguage";
 import type {
   ContextMenuState,
@@ -44,6 +45,7 @@ export interface UseDesktopShellOptions {
   activeTabRef: React.MutableRefObject<OpenTab | null>;
   activeTabIdRef: React.MutableRefObject<string | null>;
   writesRef: React.MutableRefObject<Map<string, Promise<void>>>;
+  pendingExternalRef?: React.MutableRefObject<Map<string, string>>;
   editorHandleRef: React.MutableRefObject<ProseMirrorEditorHandle | null>;
   sourceHandleRef: React.MutableRefObject<SourceEditorHandle | null>;
   handleLaunchTargetsRef: React.MutableRefObject<
@@ -60,8 +62,8 @@ export interface UseDesktopShellOptions {
   setCloseConfirm: React.Dispatch<React.SetStateAction<CloseConfirmState | null>>;
   setTree: React.Dispatch<React.SetStateAction<TreeNode[]>>;
   handleDocChange: (nextContent: string) => void;
-  handleSave: (silent?: boolean, explicitTab?: OpenTab) => Promise<boolean>;
-  handleSaveAs: (explicitTab?: OpenTab) => Promise<boolean>;
+  handleSave: (silent?: boolean, explicitTab?: OpenTab) => Promise<OpenTab | null>;
+  handleSaveAs: (explicitTab?: OpenTab) => Promise<OpenTab | null>;
   handleNewUntitledTab: () => void;
   handleOpenFileDialog: () => Promise<void>;
   handleOpenWorkspaceDialog: () => Promise<void>;
@@ -93,6 +95,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
     activeTabRef,
     activeTabIdRef,
     writesRef,
+    pendingExternalRef,
     editorHandleRef,
     sourceHandleRef,
     handleLaunchTargetsRef,
@@ -320,14 +323,18 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
     void bridge
       .onWindowCloseRequested(async (event, win) => {
         if (allowWindowCloseRef.current) return;
+        editorHandleRef.current?.flushPendingChanges();
         const curTabs = tabsRef.current;
+        const hasConflict = (t: OpenTab) =>
+          Boolean(pendingExternalRef?.current.has(t.externalPath ?? t.relPath));
         const savableDirty = autoSaveEnabled
-          ? curTabs.filter((t) => t.dirty && !t.isUntitled)
+          ? curTabs.filter((t) => t.dirty && !t.isUntitled && !hasConflict(t))
           : [];
         const needPrompt = curTabs.filter(
-          (t) => t.dirty && (t.isUntitled || !autoSaveEnabled)
+          (t) => t.dirty && (t.isUntitled || !autoSaveEnabled || hasConflict(t))
         );
         if (savableDirty.length === 0 && needPrompt.length === 0 && writesRef.current.size === 0) {
+          clearRecoveryDrafts();
           return;
         }
         event.preventDefault();
@@ -339,6 +346,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
         }
         const remainingDirty = tabsRef.current.filter((t) => t.dirty);
         if (remainingDirty.length === 0) {
+          clearRecoveryDrafts();
           allowWindowCloseRef.current = true;
           await win.close();
           return;
@@ -354,12 +362,14 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
                 const ok = await handleSave(false, t);
                 if (!ok) return;
               }
+              clearRecoveryDrafts();
               allowWindowCloseRef.current = true;
               await win.close();
             })();
           },
           onDiscardAndContinue: () => {
             setCloseConfirm(null);
+            clearRecoveryDrafts();
             allowWindowCloseRef.current = true;
             void win.close();
           },
@@ -375,7 +385,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
       disposed = true;
       unlisten?.();
     };
-  }, [autoSaveEnabled, handleSave, setCloseConfirm, tabsRef, writesRef]);
+  }, [autoSaveEnabled, editorHandleRef, handleSave, pendingExternalRef, setCloseConfirm, tabsRef, writesRef]);
 
   // Native OS file / folder / image drag-and-drop directly onto EMDE window
   useEffect(() => {

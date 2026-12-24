@@ -89,7 +89,7 @@ pub fn enrich_definition_span(
             "declaration" => {
                 let is_fn_proto = cur
                     .child_by_field_name("declarator")
-                    .map_or(false, is_function_declarator);
+                    .is_some_and(is_function_declarator);
                 if is_fn_proto {
                     return (
                         symbol_name.to_string(),
@@ -98,7 +98,7 @@ pub fn enrich_definition_span(
                         line_1based,
                     );
                 }
-                let is_top = cur.parent().map_or(false, |p| {
+                let is_top = cur.parent().is_some_and(|p| {
                     matches!(p.kind(), "translation_unit" | "preproc_if" | "preproc_ifdef" | "preproc_else")
                 });
                 return (
@@ -247,11 +247,10 @@ fn decl_declares_name(decl_node: Node, source: &[u8], target_name: &str) -> bool
                 | "array_declarator"
                 | "parenthesized_declarator"
                 | "function_declarator"
-        ) {
-            if extract_declarator_ident(child, source) == Some(target_name) {
+        )
+            && extract_declarator_ident(child, source) == Some(target_name) {
                 return true;
             }
-        }
     }
     false
 }
@@ -362,7 +361,7 @@ fn is_top_level_extern_decl(node: Node, source: &[u8]) -> bool {
     if node.kind() != "declaration" {
         return false;
     }
-    let is_top = node.parent().map_or(false, |p| {
+    let is_top = node.parent().is_some_and(|p| {
         matches!(
             p.kind(),
             "translation_unit" | "preproc_if" | "preproc_ifdef" | "preproc_else"
