@@ -33,6 +33,15 @@ pub struct CodeConfig {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub default_headers: Vec<String>,
+    /// Optional directories (relative to `projectRoot`/`workspaceRoot` or directory names such as
+    /// `"Drivers/CMSIS/DSP"`, `"Middlewares/Third_Party"`) excluded from source scanning & indexing.
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    /// Controls whether `defaultHeaders` are injected into unanchored Markdown virtual `clangd` TUs.
+    /// Set `false` in large HAL workspaces (e.g. STM32 HAL `main.h` with 19k+ macros) to avoid
+    /// repeating heavy PCH rebuilds per Markdown snippet while keeping static symbol lookup full.
+    #[serde(default)]
+    pub virtual_default_headers: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -312,6 +321,26 @@ pub fn merge_frontmatter_overrides(base: &WorkspaceConfig, frontmatter_yaml: &st
                         .default_headers = list;
                 }
             }
+            "excludeDirs" => {
+                let list = parse_inline_yaml_list(val_raw);
+                if !list.is_empty() {
+                    out.code
+                        .get_or_insert_with(CodeConfig::default)
+                        .exclude_dirs = list;
+                }
+            }
+            "virtualDefaultHeaders" => {
+                let low = val.to_ascii_lowercase();
+                if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+                    out.code
+                        .get_or_insert_with(CodeConfig::default)
+                        .virtual_default_headers = Some(false);
+                } else if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
+                    out.code
+                        .get_or_insert_with(CodeConfig::default)
+                        .virtual_default_headers = Some(true);
+                }
+            }
             _ => {}
         }
     }
@@ -397,15 +426,15 @@ mod tests {
 
         let merged = merge_frontmatter_overrides(
             &patched.config,
-            "pointerBits: 64\nendian: little\nsvdPaths: [\"STM32H7.svd\"]\ndefaultHeaders: [\"Core/Inc/main.h\"]\n",
+            "pointerBits: 64\nendian: little\nsvdPaths: [\"STM32H7.svd\"]\ndefaultHeaders: [\"Core/Inc/main.h\"]\nexcludeDirs: [\"Drivers/CMSIS/DSP\", \"Middlewares\"]\nvirtualDefaultHeaders: false\n",
         );
         let abi = merged.hardware.as_ref().unwrap().default_abi.as_ref().unwrap();
         assert_eq!(abi.pointer_bits, 64);
         assert_eq!(abi.endian, Endianness::Little);
         assert_eq!(merged.hardware.as_ref().unwrap().svd_paths, vec!["STM32H7.svd"]);
-        assert_eq!(
-            merged.code.as_ref().unwrap().default_headers,
-            vec!["Core/Inc/main.h"]
-        );
+        let code_cfg = merged.code.as_ref().unwrap();
+        assert_eq!(code_cfg.default_headers, vec!["Core/Inc/main.h"]);
+        assert_eq!(code_cfg.exclude_dirs, vec!["Drivers/CMSIS/DSP", "Middlewares"]);
+        assert_eq!(code_cfg.virtual_default_headers, Some(false));
     }
 }

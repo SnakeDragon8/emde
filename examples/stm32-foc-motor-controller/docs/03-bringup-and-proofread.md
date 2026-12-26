@@ -30,6 +30,33 @@ static const uint32_t FAULT_LOG_SAMPLE   = 0b10000011U; /* WDG | OV | OC */
 static const uint16_t ENCODER_RAW_SAMPLE = 0x3A7CU;     /* 14-bit 原始机械角 */
 ```
 
+```reg
+# svd: auto
+TIM1->BDTR = 0x0000902A
+```
+
+```regdiff
+# svd: auto
+USART1->CR1
+expect: 0x0000200C
+actual: 0x0000000C
+```
+
+```wavedrom
+{
+  signal: [
+    { name: "PWM_CLK",  wave: "p......." },
+    { name: "TIM1_CH1", wave: "0.1..0.." , node: "..a..b.." },
+    { name: "TIM1_CH1N",wave: "10...1.." },
+    { name: "BKIN#",    wave: "1.....0." },
+    { name: "PHASE_U",  wave: "2.3..2z.", data: ["LOW", "HIGH", "LOW"] }
+  ],
+  edge: ["a~>b T_on"],
+  head: { text: "TIM1 PWM & BKIN Trip", tick: 0 },
+  foot: { text: "DTG=42 (~250 ns @ 168 MHz)" }
+}
+```
+
 实测 CAN 遥测原始字节流（`ID = 0x281`, `DLC = 8`）：
 
 ```text

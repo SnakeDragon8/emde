@@ -11,10 +11,13 @@ export interface ContextHistoryState {
   focusSeq?: number;
 }
 
-export type RightPanelTab = "context" | "struct" | "references";
+export type RightPanelTab = "context" | "struct" | "references" | "inspector";
 
 export interface ContextScrollMemory {
-  savedScrollTop: number;
+  /** Scroll position saved ONLY when switching away from the `context` inspector tab
+   *  (e.g. `源码上下文` -> `结构体布局`), keyed by exact `focusKey` so it can never
+   *  override target-line centering when switching between history tabs. */
+  tabReturnScroll: { focusKey: string; scrollTop: number } | null;
   lastFlashedFocusKey: string;
   prevRelPath: string;
 }

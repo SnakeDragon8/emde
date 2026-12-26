@@ -1,7 +1,7 @@
 {
   "name": "emde",
   "private": true,
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Embedded Markdown Editor — local Markdown editor with C/C++ semantics, live source anchors, bit/struct inspectors, and offline interactive diagrams.",
   "license": "MIT",
   "keywords": [
@@ -19,6 +19,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:viewer": "vite build --config vite.viewer.config.ts",
     "preview": "vite preview --port 1420 --strictPort",
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
@@ -43,6 +44,7 @@
     "@fontsource/jetbrains-mono": "^5.3.1",
     "@fontsource/maple-mono": "^5.3.1",
     "@lezer/highlight": "^1.2.5",
+    "@mermaid-js/layout-elk": "^0.2.3",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",
     "katex": "^0.16.21",

@@ -1,4 +1,4 @@
-use crate::macros::{eval_c_const_expr, expand_macro_expr, MacroDef};
+use crate::macros::{eval_c_const_expr, expand_macro_expr, MacroLookup};
 use crate::{with_parser, SupportedLang};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ fn type_size_align(
     }
 }
 
-fn parse_array_len(dim_text: &str, defines: &HashMap<String, MacroDef>) -> Option<usize> {
+fn parse_array_len<L: MacroLookup + ?Sized>(dim_text: &str, defines: &L) -> Option<usize> {
     let trimmed = dim_text.trim();
     if trimmed.is_empty() {
         return None;
@@ -151,10 +151,10 @@ fn parse_array_len(dim_text: &str, defines: &HashMap<String, MacroDef>) -> Optio
     }
 }
 
-fn extract_field_declarator(
+fn extract_field_declarator<L: MacroLookup + ?Sized>(
     node: Node,
     src: &[u8],
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
 ) -> (String, bool, Option<usize>) {
     match node.kind() {
         "field_identifier" | "identifier" | "type_identifier" => {
@@ -202,10 +202,10 @@ fn extract_field_declarator(
     }
 }
 
-fn parse_struct_body(
+fn parse_struct_body<L: MacroLookup + ?Sized>(
     body: Node,
     src: &[u8],
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
 ) -> Vec<ParsedField> {
     let mut fields = Vec::new();
     let mut cur = body.walk();
@@ -355,11 +355,11 @@ fn node_has_packed_attribute(node: Node, body: Node, bytes: &[u8]) -> bool {
     false
 }
 
-fn collect_structs(
+fn collect_structs<L: MacroLookup + ?Sized>(
     node: Node,
     code: &str,
     pragma_timeline: &[(usize, Option<usize>)],
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     out: &mut Vec<ParsedStruct>,
 ) {
     let bytes = code.as_bytes();
@@ -470,20 +470,20 @@ fn resolve_typedef_chain(
 }
 
 /// Compute ABI-accurate memory layouts for all C `struct` definitions in `code`.
-pub fn compute_struct_layouts(
+pub fn compute_struct_layouts<L: MacroLookup + ?Sized>(
     code: &str,
     abi: &AbiSpec,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
 ) -> Vec<StructLayout> {
     compute_struct_layouts_with_known(code, abi, defines, None)
 }
 
 /// Compute ABI-accurate memory layouts with optional pre-populated external struct `(size, align)`
 /// definitions (e.g. from workspace headers or cross-file Phase 3 `hex` struct bindings).
-pub fn compute_struct_layouts_with_known(
+pub fn compute_struct_layouts_with_known<L: MacroLookup + ?Sized>(
     code: &str,
     abi: &AbiSpec,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     external_known: Option<&HashMap<String, (usize, usize)>>,
 ) -> Vec<StructLayout> {
     if !code.contains("struct") {

@@ -6,6 +6,7 @@ import {
   Code2,
   Command,
   Eye,
+  FileCode2,
   FilePlus2,
   FileText,
   FolderOpen,
@@ -78,6 +79,7 @@ interface TopBarProps {
   onResetFontSize: () => void;
   onSaveDocument: () => void;
   onPrintDocument: () => void;
+  onExportInteractiveHtml?: () => void;
   onOpenFind: () => void;
   onOpenHistory: () => void;
   autoSaveEnabled?: boolean;
@@ -136,6 +138,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onResetFontSize,
     onSaveDocument,
     onPrintDocument,
+    onExportInteractiveHtml,
     onOpenFind,
     onOpenHistory,
     autoSaveEnabled,
@@ -721,6 +724,19 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="emde-more-label">打印 / 导出 PDF</span>
                   <kbd className="emde-more-kbd">{modKey("P")}</kbd>
                 </button>
+                {onExportInteractiveHtml && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="menu-export-html"
+                    className="emde-more-item"
+                    disabled={!hasActiveTab}
+                    onClick={() => runMoreAction(onExportInteractiveHtml)}
+                  >
+                    <FileCode2 size={13.5} className="emde-more-icon" />
+                    <span className="emde-more-label">导出交互式 HTML…</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"

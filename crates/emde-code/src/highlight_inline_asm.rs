@@ -840,9 +840,9 @@ fn find_matching_brace(bytes: &[u8], open_brace: usize) -> Option<usize> {
 ///    and any GCC inline asm whose parent became an `ERROR` node).
 pub(crate) fn scan_c_inline_asm_regions(
     code: &str,
-) -> (Vec<BareAsmBlock>, HashSet<(usize, usize)>) {
+) -> (Vec<BareAsmBlock>, Vec<(usize, usize)>) {
     let mut bare_blocks = Vec::new();
-    let mut template_strings = HashSet::new();
+    let mut template_strings = Vec::new();
 
     if !code.contains("asm") && !code.contains("ASM") {
         return (bare_blocks, template_strings);
@@ -961,7 +961,7 @@ pub(crate) fn scan_c_inline_asm_regions(
                         }
                         q += 1;
                     }
-                    template_strings.insert((s_start, q));
+                    template_strings.push((s_start, q));
                     q = skip_ws_and_comments(bytes, q);
                 }
                 continue;
@@ -1020,5 +1020,8 @@ pub(crate) fn scan_c_inline_asm_regions(
         i += 1;
     }
 
+    bare_blocks.sort_unstable_by_key(|b| (b.body_open_brace, b.body_close_brace));
+    template_strings.sort_unstable();
+    template_strings.dedup();
     (bare_blocks, template_strings)
 }

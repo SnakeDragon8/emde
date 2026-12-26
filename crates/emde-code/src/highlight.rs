@@ -1,3 +1,4 @@
+use crate::cache::{CachedAnchorScope, CachedFile, CachedFunctionScope};
 use crate::fold::{extract_folds_from_tree, FoldRange};
 use crate::highlight_inline_asm::{
     emit_bare_asm_spans, emit_inline_asm_string_spans, scan_c_inline_asm_regions, BareAsmBlock,
@@ -72,6 +73,49 @@ pub fn analyze_code_syntax(language: &str, code: &str) -> CodeSyntaxResult {
 }
 
 /// Run Tree-sitter static syntax highlighting AND fold extraction from ONE shared AST parse,
+/// reusing the cached per-file anchor scope table on `CachedFile` so multiple anchored excerpts
+/// from the same large `.c/.h` file parse that file only once.
+pub fn analyze_code_syntax_with_cached_anchor(
+    language: &str,
+    code: &str,
+    cached_anchor: Option<&CachedFile>,
+    anchor_start_line: Option<usize>,
+) -> CodeSyntaxResult {
+    if code.is_empty() {
+        return CodeSyntaxResult {
+            spans: Vec::new(),
+            folds: Vec::new(),
+        };
+    }
+    let Some(lang) = SupportedLang::from_alias(language) else {
+        return CodeSyntaxResult {
+            spans: Vec::new(),
+            folds: Vec::new(),
+        };
+    };
+    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+        return CodeSyntaxResult {
+            spans: Vec::new(),
+            folds: Vec::new(),
+        };
+    };
+    let spans = highlight_from_tree(
+        lang,
+        code,
+        &tree,
+        cached_anchor.map(|cf| cf.content.as_str()),
+        cached_anchor,
+        anchor_start_line,
+    );
+    let folds = if code.contains('\n') {
+        extract_folds_from_tree(tree.root_node())
+    } else {
+        Vec::new()
+    };
+    CodeSyntaxResult { spans, folds }
+}
+
+/// Run Tree-sitter static syntax highlighting AND fold extraction from ONE shared AST parse,
 /// optionally inheriting real file-level globals and enclosing-function scopes from `anchor_source`.
 pub fn analyze_code_syntax_with_anchor(
     language: &str,
@@ -97,13 +141,39 @@ pub fn analyze_code_syntax_with_anchor(
             folds: Vec::new(),
         };
     };
-    let spans = highlight_from_tree(lang, code, &tree, anchor_source, anchor_start_line);
+    let spans = highlight_from_tree(lang, code, &tree, anchor_source, None, anchor_start_line);
     let folds = if code.contains('\n') {
         extract_folds_from_tree(tree.root_node())
     } else {
         Vec::new()
     };
     CodeSyntaxResult { spans, folds }
+}
+
+/// Run Tree-sitter static syntax highlighting reusing the cached per-file anchor scope table.
+pub fn highlight_code_with_cached_anchor(
+    language: &str,
+    code: &str,
+    cached_anchor: Option<&CachedFile>,
+    anchor_start_line: Option<usize>,
+) -> Vec<HighlightSpan> {
+    if code.is_empty() {
+        return Vec::new();
+    }
+    let Some(lang) = SupportedLang::from_alias(language) else {
+        return Vec::new();
+    };
+    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+        return Vec::new();
+    };
+    highlight_from_tree(
+        lang,
+        code,
+        &tree,
+        cached_anchor.map(|cf| cf.content.as_str()),
+        cached_anchor,
+        anchor_start_line,
+    )
 }
 
 /// Run Tree-sitter static syntax highlighting on a code snippet, optionally inheriting real
@@ -124,7 +194,65 @@ pub fn highlight_code_with_anchor(
     let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
         return Vec::new();
     };
-    highlight_from_tree(lang, code, &tree, anchor_source, anchor_start_line)
+    highlight_from_tree(lang, code, &tree, anchor_source, None, anchor_start_line)
+}
+
+fn collect_all_function_scopes(
+    node: Node,
+    source: &[u8],
+    out: &mut Vec<CachedFunctionScope>,
+) {
+    if node.kind() == "function_definition" {
+        let mut params = HashSet::new();
+        let mut locals = HashSet::new();
+        collect_function_scopes(node, source, &mut params, &mut locals);
+        out.push(CachedFunctionScope {
+            start_row: node.start_position().row,
+            end_row: node.end_position().row,
+            params: params.into_iter().map(str::to_string).collect(),
+            locals: locals.into_iter().map(str::to_string).collect(),
+        });
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "translation_unit"
+                | "preproc_ifdef"
+                | "preproc_if"
+                | "preproc_else"
+                | "preproc_elif"
+                | "linkage_specification"
+                | "namespace_definition"
+                | "declaration_list"
+                | "class_specifier"
+                | "struct_specifier"
+                | "field_declaration_list"
+        ) || child.kind() == "function_definition"
+        {
+            collect_all_function_scopes(child, source, out);
+        }
+    }
+}
+
+fn get_or_build_anchor_scope(lang: SupportedLang, cf: &CachedFile) -> std::sync::Arc<CachedAnchorScope> {
+    std::sync::Arc::clone(cf.anchor_scope.get_or_init(|| {
+        let mut built = CachedAnchorScope::default();
+        if let Some(anchor_tree) =
+            with_parser(lang, |parser| parser.parse(cf.content.as_str(), None)).flatten()
+        {
+            let anchor_bytes = cf.content.as_bytes();
+            if !is_function_body_fragment(anchor_tree.root_node()) {
+                let mut g = HashSet::new();
+                collect_file_globals(anchor_tree.root_node(), anchor_bytes, &mut g);
+                built.globals = g.into_iter().map(str::to_string).collect();
+            }
+            collect_all_function_scopes(anchor_tree.root_node(), anchor_bytes, &mut built.functions);
+            built.functions.sort_unstable_by_key(|f| (f.start_row, f.end_row));
+        }
+        std::sync::Arc::new(built)
+    }))
 }
 
 fn highlight_from_tree(
@@ -132,22 +260,58 @@ fn highlight_from_tree(
     code: &str,
     tree: &Tree,
     anchor_source: Option<&str>,
+    cached_anchor: Option<&CachedFile>,
     anchor_start_line: Option<usize>,
 ) -> Vec<HighlightSpan> {
-
     let bytes = code.as_bytes();
+    let cached_scope_holder = if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
+        cached_anchor.map(|cf| get_or_build_anchor_scope(lang, cf))
+    } else {
+        None
+    };
+
     let mut globals: HashSet<&str> = HashSet::new();
     let mut scope = ScopeContext::default();
     if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
         let mut inside_anchor_fn = false;
-        if let Some(full_src) = anchor_source {
-            if let Some(anchor_tree) = with_parser(lang, |parser| parser.parse(full_src, None)).flatten() {
+        if let (Some(full_src), Some(cached_scope)) = (anchor_source, cached_scope_holder.as_ref()) {
+            for g in &cached_scope.globals {
+                globals.insert(g.as_str());
+            }
+            if let Some(target_row) = locate_snippet_row_in_source(code, full_src, anchor_start_line) {
+                let idx = cached_scope
+                    .functions
+                    .partition_point(|f| f.start_row <= target_row);
+                for f in cached_scope.functions[..idx].iter().rev() {
+                    if target_row >= f.start_row && target_row <= f.end_row {
+                        for p in &f.params {
+                            scope.params.insert(p.as_str());
+                        }
+                        for l in &f.locals {
+                            scope.locals.insert(l.as_str());
+                        }
+                        inside_anchor_fn = true;
+                        break;
+                    }
+                    if f.end_row < target_row {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(full_src) = anchor_source {
+            if let Some(anchor_tree) =
+                with_parser(lang, |parser| parser.parse(full_src, None)).flatten()
+            {
                 let anchor_bytes = full_src.as_bytes();
                 if !is_function_body_fragment(anchor_tree.root_node()) {
                     collect_file_globals(anchor_tree.root_node(), anchor_bytes, &mut globals);
                 }
-                if let Some(target_row) = locate_snippet_row_in_source(code, full_src, anchor_start_line) {
-                    if let Some(fn_node) = find_enclosing_function(anchor_tree.root_node(), target_row) {
+                if let Some(target_row) =
+                    locate_snippet_row_in_source(code, full_src, anchor_start_line)
+                {
+                    if let Some(fn_node) =
+                        find_enclosing_function(anchor_tree.root_node(), target_row)
+                    {
                         collect_function_scopes(
                             fn_node,
                             anchor_bytes,
@@ -174,7 +338,7 @@ fn highlight_from_tree(
     let (bare_asm_blocks, inline_asm_strings) = if matches!(lang, SupportedLang::C | SupportedLang::Cpp) {
         scan_c_inline_asm_regions(code)
     } else {
-        (Vec::new(), HashSet::new())
+        (Vec::new(), Vec::new())
     };
 
     let mut spans = Vec::with_capacity(code.len() / 6);
@@ -506,20 +670,26 @@ fn is_inside_bare_asm_body(node: Node, bare_blocks: &[BareAsmBlock]) -> bool {
     }
     let ns = node.start_byte();
     let ne = node.end_byte();
-    bare_blocks
-        .iter()
-        .any(|b| ns >= b.body_open_brace && ne <= b.body_close_brace + 1)
+    let idx = bare_blocks.partition_point(|b| b.body_open_brace <= ns);
+    if idx == 0 {
+        return false;
+    }
+    let b = &bare_blocks[idx - 1];
+    ns >= b.body_open_brace && ne <= b.body_close_brace + 1
 }
 
-fn is_inside_inline_asm_string(node: Node, inline_asm_strings: &HashSet<(usize, usize)>) -> bool {
+fn is_inside_inline_asm_string(node: Node, inline_asm_strings: &[(usize, usize)]) -> bool {
     if inline_asm_strings.is_empty() {
         return false;
     }
     let ns = node.start_byte();
     let ne = node.end_byte();
-    inline_asm_strings
-        .iter()
-        .any(|&(s, e)| ns >= s && ne <= e)
+    let idx = inline_asm_strings.partition_point(|&(s, _)| s <= ns);
+    if idx == 0 {
+        return false;
+    }
+    let &(s, e) = &inline_asm_strings[idx - 1];
+    ns >= s && ne <= e
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,7 +700,7 @@ fn collect_spans<'a>(
     globals: &HashSet<&'a str>,
     scope: &mut ScopeContext<'a>,
     bare_blocks: &[BareAsmBlock],
-    inline_asm_strings: &HashSet<(usize, usize)>,
+    inline_asm_strings: &[(usize, usize)],
     out: &mut Vec<HighlightSpan>,
 ) {
     let kind = node.kind();

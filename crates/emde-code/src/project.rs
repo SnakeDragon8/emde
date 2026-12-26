@@ -1,7 +1,7 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -29,6 +29,10 @@ pub struct ProjectCompileInfo {
     pub system_include_dirs: Vec<String>,
     #[serde(default)]
     pub default_headers: Vec<String>,
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
+    #[serde(default)]
+    pub virtual_default_headers: Option<bool>,
     pub file_count: usize,
     pub regenerated: bool,
     /// Optional base directory of a real C/C++ entry in an external `compile_commands.json`
@@ -551,18 +555,33 @@ fn discover_toolchain_sysinc_uncached(
     None
 }
 
-/// Computes the virtual LSP document path for an unanchored Markdown C/C++ snippet.
-/// - For EMDE-managed compile databases (`keil_uvprojx`, `iar_ewp`, `auto_directory`), points
-///   to the explicit `.emde/cache/virtual/snippet.{c,cpp}` entry in `.emde/cache/compile_commands.json`.
-/// - For external user `compile_commands.json`, points to an in-memory path inside the project
-///   source directory so `clangd` interpolates exact flags without touching user files.
-pub fn virtual_snippet_path(
+/// Number of virtual TU slots per language (`snippet.c`, `snippet_1.c`, ..., `snippet_3.c`)
+/// so concurrent Markdown hover queries on distinct code blocks do not overwrite each other's AST.
+pub const VIRTUAL_TU_SLOTS: usize = 4;
+
+fn virtual_snippet_filename(is_cpp: bool, slot: usize, hidden_prefix: bool) -> String {
+    let ext = if is_cpp { "cpp" } else { "c" };
+    let stem = if hidden_prefix {
+        ".emde_virtual_snippet"
+    } else {
+        "snippet"
+    };
+    let s = slot % VIRTUAL_TU_SLOTS;
+    if s == 0 {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem}_{s}.{ext}")
+    }
+}
+
+/// Computes the virtual LSP document path for an unanchored Markdown C/C++ snippet slot.
+pub fn virtual_snippet_path_for_slot(
     workspace_root: &Path,
     project_root: Option<&Path>,
     info: &ProjectCompileInfo,
     is_cpp: bool,
+    slot: usize,
 ) -> PathBuf {
-    let ext = if is_cpp { "cpp" } else { "c" };
     if matches!(
         info.source_kind.as_str(),
         "keil_uvprojx" | "iar_ewp" | "auto_directory"
@@ -571,14 +590,24 @@ pub fn virtual_snippet_path(
             .join(".emde")
             .join("cache")
             .join("virtual")
-            .join(format!("snippet.{ext}"));
+            .join(virtual_snippet_filename(is_cpp, slot, false));
     }
     let base = info
         .virtual_base_dir
         .as_deref()
         .or(project_root)
         .unwrap_or(workspace_root);
-    base.join(format!(".emde_virtual_snippet.{ext}"))
+    base.join(virtual_snippet_filename(is_cpp, slot, true))
+}
+
+/// Computes the primary (slot 0) virtual LSP document path for an unanchored Markdown C/C++ snippet.
+pub fn virtual_snippet_path(
+    workspace_root: &Path,
+    project_root: Option<&Path>,
+    info: &ProjectCompileInfo,
+    is_cpp: bool,
+) -> PathBuf {
+    virtual_snippet_path_for_slot(workspace_root, project_root, info, is_cpp, 0)
 }
 
 fn infer_triple_from_compiler(compiler: &str) -> Option<String> {
@@ -605,45 +634,56 @@ struct ParsedCompileCommandsMeta {
     virtual_base_dir: Option<PathBuf>,
 }
 
+#[derive(Deserialize)]
+struct CompileCommandRow {
+    directory: String,
+    file: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    arguments: Option<Vec<String>>,
+}
+
 fn parse_compile_commands_metadata(
-    rows: &[serde_json::Value],
+    rows: &[CompileCommandRow],
     extra_defines: &[(String, String)],
 ) -> ParsedCompileCommandsMeta {
     let mut target_triple: Option<String> = None;
     let mut defines: Vec<(String, String)> = Vec::new();
+    let mut seen_defines: HashSet<String> = HashSet::new();
     let mut include_dirs: Vec<String> = Vec::new();
+    let mut seen_includes: HashSet<String> = HashSet::new();
     let mut system_include_dirs: Vec<String> = Vec::new();
+    let mut seen_sys_includes: HashSet<String> = HashSet::new();
     let mut compiler_hint: Option<String> = None;
     let mut virtual_base_dir: Option<PathBuf> = None;
 
     for entry in rows {
-        let dir_str = entry["directory"].as_str().unwrap_or("");
+        let dir_str = entry.directory.as_str();
         let dir_path = Path::new(dir_str);
 
-        if virtual_base_dir.is_none() {
-            if let Some(file_str) = entry["file"].as_str() {
-                let fp = Path::new(file_str);
-                let resolved = if fp.is_absolute() {
-                    fp.to_path_buf()
-                } else {
-                    dir_path.join(fp)
-                };
-                if let Some(parent) = resolved.parent() {
-                    if parent.is_dir() {
-                        virtual_base_dir = Some(parent.to_path_buf());
-                    }
+        if virtual_base_dir.is_none() && !entry.file.is_empty() {
+            let fp = Path::new(&entry.file);
+            let resolved = if fp.is_absolute() {
+                fp.to_path_buf()
+            } else {
+                dir_path.join(fp)
+            };
+            if let Some(parent) = resolved.parent() {
+                if parent.is_dir() {
+                    virtual_base_dir = Some(parent.to_path_buf());
                 }
             }
         }
 
-        let args: Vec<String> = if let Some(arr) = entry["arguments"].as_array() {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        } else if let Some(cmd) = entry["command"].as_str() {
-            split_command_args(cmd)
+        let owned_args: Vec<String>;
+        let args: &[String] = if let Some(ref arr) = entry.arguments {
+            arr.as_slice()
+        } else if let Some(ref cmd) = entry.command {
+            owned_args = split_command_args(cmd);
+            owned_args.as_slice()
         } else {
-            Vec::new()
+            &[]
         };
 
         if let Some(first) = args.first() {
@@ -660,32 +700,44 @@ fn parse_compile_commands_metadata(
             let arg = &args[i];
             if arg == "-I" {
                 if let Some(next) = args.get(i + 1) {
-                    push_unique_str(&mut include_dirs, resolve_dir_arg(dir_path, next));
+                    let resolved = resolve_dir_arg(dir_path, next);
+                    if !resolved.is_empty() && seen_includes.insert(resolved.clone()) {
+                        include_dirs.push(resolved);
+                    }
                     i += 2;
                     continue;
                 }
             } else if let Some(rest) = arg.strip_prefix("-I") {
                 if !rest.is_empty() {
-                    push_unique_str(&mut include_dirs, resolve_dir_arg(dir_path, rest));
+                    let resolved = resolve_dir_arg(dir_path, rest);
+                    if !resolved.is_empty() && seen_includes.insert(resolved.clone()) {
+                        include_dirs.push(resolved);
+                    }
                 }
             } else if arg == "-isystem" {
                 if let Some(next) = args.get(i + 1) {
-                    push_unique_str(&mut system_include_dirs, resolve_dir_arg(dir_path, next));
+                    let resolved = resolve_dir_arg(dir_path, next);
+                    if !resolved.is_empty() && seen_sys_includes.insert(resolved.clone()) {
+                        system_include_dirs.push(resolved);
+                    }
                     i += 2;
                     continue;
                 }
             } else if let Some(rest) = arg.strip_prefix("-isystem") {
                 if !rest.is_empty() {
-                    push_unique_str(&mut system_include_dirs, resolve_dir_arg(dir_path, rest));
+                    let resolved = resolve_dir_arg(dir_path, rest);
+                    if !resolved.is_empty() && seen_sys_includes.insert(resolved.clone()) {
+                        system_include_dirs.push(resolved);
+                    }
                 }
             } else if arg == "--sysroot" {
                 if let Some(next) = args.get(i + 1) {
                     let sr = PathBuf::from(resolve_dir_arg(dir_path, next));
                     let inc = sr.join("include");
-                    push_unique_str(
-                        &mut system_include_dirs,
-                        normalize_slashes(if inc.is_dir() { &inc } else { &sr }),
-                    );
+                    let resolved = normalize_slashes(if inc.is_dir() { &inc } else { &sr });
+                    if !resolved.is_empty() && seen_sys_includes.insert(resolved.clone()) {
+                        system_include_dirs.push(resolved);
+                    }
                     i += 2;
                     continue;
                 }
@@ -693,15 +745,15 @@ fn parse_compile_commands_metadata(
                 if !rest.is_empty() {
                     let sr = PathBuf::from(resolve_dir_arg(dir_path, rest));
                     let inc = sr.join("include");
-                    push_unique_str(
-                        &mut system_include_dirs,
-                        normalize_slashes(if inc.is_dir() { &inc } else { &sr }),
-                    );
+                    let resolved = normalize_slashes(if inc.is_dir() { &inc } else { &sr });
+                    if !resolved.is_empty() && seen_sys_includes.insert(resolved.clone()) {
+                        system_include_dirs.push(resolved);
+                    }
                 }
             } else if arg == "-D" {
                 if let Some(next) = args.get(i + 1) {
                     let pair = split_define(next);
-                    if !defines.iter().any(|(k, _)| k == &pair.0) {
+                    if seen_defines.insert(pair.0.clone()) {
                         defines.push(pair);
                     }
                     i += 2;
@@ -709,7 +761,7 @@ fn parse_compile_commands_metadata(
                 }
             } else if arg.starts_with("-D") && arg.len() > 2 {
                 let pair = split_define(arg);
-                if !defines.iter().any(|(k, _)| k == &pair.0) {
+                if seen_defines.insert(pair.0.clone()) {
                     defines.push(pair);
                 }
             } else if let Some(triple) = arg.strip_prefix("--target=") {
@@ -875,20 +927,23 @@ fn append_virtual_snippet_entries(
     extra_args: &[String],
 ) {
     let virtual_dir = cache_dir.join("virtual");
-    for (is_cpp, fname) in [(false, "snippet.c"), (true, "snippet.cpp")] {
-        let full_file = normalize_slashes(&virtual_dir.join(fname));
-        entries.push(build_compile_entry(
-            is_cpp,
-            dir_str,
-            full_file,
-            target_triple,
-            compat_str,
-            system_include_dirs,
-            pre_includes,
-            include_dirs,
-            defines,
-            extra_args,
-        ));
+    for slot in 0..VIRTUAL_TU_SLOTS {
+        for is_cpp in [false, true] {
+            let fname = virtual_snippet_filename(is_cpp, slot, false);
+            let full_file = normalize_slashes(&virtual_dir.join(fname));
+            entries.push(build_compile_entry(
+                is_cpp,
+                dir_str,
+                full_file,
+                target_triple,
+                compat_str,
+                system_include_dirs,
+                pre_includes,
+                include_dirs,
+                defines,
+                extra_args,
+            ));
+        }
     }
 }
 
@@ -987,6 +1042,9 @@ fn ide_path(raw: &str) -> String {
 /// Strictly scoped to the first `<Target>` block so Debug and Release targets never merge conflicting macros.
 pub fn parse_keil_uvprojx(xml_content: &str) -> ParsedIdeProject {
     let mut out = ParsedIdeProject::default();
+    let mut seen_defines: HashSet<String> = HashSet::new();
+    let mut seen_includes: HashSet<String> = HashSet::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
     let mut reader = Reader::from_str(xml_content);
     reader.config_mut().trim_text(true);
 
@@ -1032,7 +1090,7 @@ pub fn parse_keil_uvprojx(xml_content: &str) -> ParsedIdeProject {
                     "Define" if in_cads => {
                         for tok in text.split([',', ';', ' ']) {
                             let t = tok.trim();
-                            if !t.is_empty() && !out.defines.contains(&t.to_string()) {
+                            if !t.is_empty() && seen_defines.insert(t.to_string()) {
                                 out.defines.push(t.to_string());
                             }
                         }
@@ -1040,7 +1098,7 @@ pub fn parse_keil_uvprojx(xml_content: &str) -> ParsedIdeProject {
                     "IncludePath" if in_cads => {
                         for inc in text.split(';') {
                             let t = ide_path(inc);
-                            if !t.is_empty() && !out.include_dirs.contains(&t) {
+                            if !t.is_empty() && seen_includes.insert(t.clone()) {
                                 out.include_dirs.push(t);
                             }
                         }
@@ -1052,9 +1110,10 @@ pub fn parse_keil_uvprojx(xml_content: &str) -> ParsedIdeProject {
                             || lower.ends_with(".cpp")
                             || lower.ends_with(".cc")
                             || lower.ends_with(".cxx"))
-                            && !out.source_files.contains(&p) {
-                                out.source_files.push(p);
-                            }
+                            && seen_sources.insert(p.clone())
+                        {
+                            out.source_files.push(p);
+                        }
                     }
                     _ => {}
                 }
@@ -1073,6 +1132,10 @@ pub fn parse_keil_uvprojx(xml_content: &str) -> ParsedIdeProject {
 /// still reading project `<file>` entries declared after the `<configuration>` blocks.
 pub fn parse_iar_ewp(xml_content: &str) -> ParsedIdeProject {
     let mut out = ParsedIdeProject::default();
+    let mut seen_pre_includes: HashSet<String> = HashSet::new();
+    let mut seen_defines: HashSet<String> = HashSet::new();
+    let mut seen_includes: HashSet<String> = HashSet::new();
+    let mut seen_sources: HashSet<String> = HashSet::new();
     let mut reader = Reader::from_str(xml_content);
     reader.config_mut().trim_text(true);
 
@@ -1134,19 +1197,19 @@ pub fn parse_iar_ewp(xml_content: &str) -> ParsedIdeProject {
                     match current_option_name.as_str() {
                         "PreInclude" | "CCPreInclude" => {
                             let header = ide_path(&text);
-                            if !header.is_empty() && !out.pre_includes.contains(&header) {
+                            if !header.is_empty() && seen_pre_includes.insert(header.clone()) {
                                 out.pre_includes.push(header);
                             }
                         }
                         "CCDefines" => {
                             let t = text.trim();
-                            if !t.is_empty() && !out.defines.contains(&t.to_string()) {
+                            if !t.is_empty() && seen_defines.insert(t.to_string()) {
                                 out.defines.push(t.to_string());
                             }
                         }
                         "CCIncludePath2" | "newCCIncludePaths" => {
                             let cleaned = ide_path(&text);
-                            if !cleaned.is_empty() && !out.include_dirs.contains(&cleaned) {
+                            if !cleaned.is_empty() && seen_includes.insert(cleaned.clone()) {
                                 out.include_dirs.push(cleaned);
                             }
                         }
@@ -1162,9 +1225,10 @@ pub fn parse_iar_ewp(xml_content: &str) -> ParsedIdeProject {
                         || lower.ends_with(".cpp")
                         || lower.ends_with(".cc")
                         || lower.ends_with(".cxx"))
-                        && !out.source_files.contains(&cleaned) {
-                            out.source_files.push(cleaned);
-                        }
+                        && seen_sources.insert(cleaned.clone())
+                    {
+                        out.source_files.push(cleaned);
+                    }
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -1251,16 +1315,14 @@ pub fn ensure_compile_database(
         if let Some(rows) = fs::read_to_string(&cc_path)
             .ok()
             .and_then(|raw| {
-                serde_json::from_str::<Vec<serde_json::Value>>(raw.trim_start_matches('\u{feff}'))
+                serde_json::from_str::<Vec<CompileCommandRow>>(raw.trim_start_matches('\u{feff}'))
                     .ok()
             })
             .filter(|rows| {
                 !rows.is_empty()
-                    && rows.iter().all(|entry| {
-                        entry["file"].is_string()
-                            && entry["directory"].is_string()
-                            && (entry["arguments"].is_array() || entry["command"].is_string())
-                    })
+                    && rows
+                        .iter()
+                        .all(|entry| entry.arguments.is_some() || entry.command.is_some())
             })
         {
             let file_count = rows.len();
@@ -1295,6 +1357,8 @@ pub fn ensure_compile_database(
                 include_dirs: meta.include_dirs,
                 system_include_dirs: meta.system_include_dirs,
                 default_headers: Vec::new(),
+                exclude_dirs: Vec::new(),
+                virtual_default_headers: None,
                 file_count,
                 regenerated: false,
                 virtual_base_dir: meta.virtual_base_dir,
@@ -1325,6 +1389,8 @@ pub fn ensure_compile_database(
                 include_dirs: Vec::new(),
                 system_include_dirs: Vec::new(),
                 default_headers: Vec::new(),
+                exclude_dirs: Vec::new(),
+                virtual_default_headers: None,
                 file_count: 0,
                 regenerated: false,
                 virtual_base_dir: None,
@@ -1430,6 +1496,8 @@ pub fn ensure_compile_database(
             include_dirs: resolved_includes,
             system_include_dirs,
             default_headers: Vec::new(),
+            exclude_dirs: Vec::new(),
+            virtual_default_headers: None,
             file_count: auto_sources.len(),
             regenerated: need_regen,
             virtual_base_dir: None,
@@ -1580,6 +1648,8 @@ pub fn ensure_compile_database(
         include_dirs: resolved_includes,
         system_include_dirs,
         default_headers: Vec::new(),
+        exclude_dirs: Vec::new(),
+        virtual_default_headers: None,
         file_count: parsed.source_files.len(),
         regenerated: need_regen,
         virtual_base_dir: None,

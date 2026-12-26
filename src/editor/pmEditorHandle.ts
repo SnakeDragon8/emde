@@ -39,6 +39,12 @@ export interface ProseMirrorEditorHandle {
   extractDiagramAtPos: (pos: number, markdownImageRef: string) => void;
   restoreInlineAtPos: (pos: number, htmlSource: string) => void;
   convertToHexBlockAtPos: (pos: number, rawText: string) => void;
+  replaceImageWithAnnotationEmbed: (
+    pos: number,
+    markdownSrc: string,
+    alt: string,
+    annFile: string
+  ) => void;
   setSearch: (query: string, activeIndex: number) => number;
   replaceCurrent: (replacement: string) => number;
   replaceAll: (replacement: string) => number;
@@ -291,6 +297,35 @@ export function createProseMirrorEditorHandle(opts: {
       );
       const tr = view.state.tr.replaceWith(start, end, hexNode);
       view.dispatch(tr);
+    },
+    replaceImageWithAnnotationEmbed(
+      pos: number,
+      markdownSrc: string,
+      alt: string,
+      annFile: string
+    ) {
+      const safePos = Math.min(pos, view.state.doc.content.size);
+      const $pos = view.state.doc.resolve(safePos);
+      const parent = $pos.parent;
+      const annNode = emdeSchema.nodes.diagram_embed.create({
+        alt,
+        src: markdownSrc,
+        emdeFile: annFile,
+      });
+      // If the image is the sole child of its paragraph, replace the whole paragraph cleanly
+      if (parent.type === emdeSchema.nodes.paragraph && parent.childCount === 1) {
+        const start = $pos.before($pos.depth);
+        const end = $pos.after($pos.depth);
+        view.dispatch(closeHistory(view.state.tr.replaceWith(start, end, annNode)));
+      } else {
+        const imgNode = view.state.doc.nodeAt(safePos);
+        if (imgNode && imgNode.type === emdeSchema.nodes.image) {
+          const insertPos = $pos.after(1);
+          const tr = view.state.tr.delete(safePos, safePos + imgNode.nodeSize);
+          tr.insert(tr.mapping.map(insertPos), annNode);
+          view.dispatch(closeHistory(tr));
+        }
+      }
     },
     setSearch(query: string, activeIndex: number): number {
       const tr = view.state.tr.setMeta(pmSearchKey, { query, activeIndex });

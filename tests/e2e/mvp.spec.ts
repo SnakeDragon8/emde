@@ -576,6 +576,15 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     expect(immediateSvgCount).toBe(1);
     await expect(mmdBlock.locator(".emde-mermaid-box svg")).toBeVisible();
 
+    // 1c. Mermaid fullscreen Lightbox expansion via header expand button (`⤢`)
+    const mmdExpandBtn = mmdBlock.getByTestId("codeblock-expand-btn");
+    await expect(mmdExpandBtn).toBeVisible();
+    await mmdExpandBtn.click();
+    await expect(page.getByTestId("image-lightbox")).toBeVisible();
+    await expect(page.getByTestId("lightbox-svg-diagram").locator("svg")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("image-lightbox")).toHaveCount(0);
+
     // 2. Slash command block insertion menu (`/table` -> Enter inserts a table)
     const initialTables = await page.locator(".ProseMirror table").count();
     const firstPara = page.locator(".ProseMirror p").first();
@@ -1025,10 +1034,15 @@ test.describe("EMDE Phase 1 MVP & QA Polish E2E", () => {
     expect(structCheck.byteSize).toBeGreaterThanOrEqual(11.5);
     expect(structCheck.rowSize).toBeGreaterThanOrEqual(12);
     expect(structCheck.diagramTexts.some((t) => t.includes("timestamp_us"))).toBe(true);
-    expect(structCheck.fnameColor).not.toBe(structCheck.bodyColor);
+    // Scheme A: calm neutral foreground by default; illuminates with theme accent on hover
+    expect(structCheck.fnameColor).toBe(structCheck.bodyColor);
     const tsRow = structCard.locator("button.emde-struct-row", { hasText: "timestamp_us" });
     // Hovering a struct field in the breakdown list spotlights its diagram block, row offset, and column ticks!
     await tsRow.hover();
+    const hoveredFnameColor = await tsRow
+      .locator(".emde-struct-fname")
+      .evaluate((el) => getComputedStyle(el).color);
+    expect(hoveredFnameColor).not.toBe(structCheck.bodyColor);
     await expect(structCard.locator(".emde-struct-diagram")).toHaveClass(/has-hover/);
     await expect(structCard.locator(".emde-struct-fields")).toHaveClass(/has-hover/);
     await expect(structCard.locator(".emde-struct-mem-row.is-row-hover")).toHaveCount(1);

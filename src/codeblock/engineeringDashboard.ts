@@ -80,6 +80,7 @@ export interface EngineeringDashboardCardOptions {
   parsed: ParsedNumber | null;
   macroEval?: MacroEvalResult | null;
   definition?: SymbolLocation | null;
+  extraRows?: Array<{ label: string; value: string }>;
   initialPinned?: boolean;
   initialValueOverride?: bigint | null;
   rawCopyText: string;
@@ -670,6 +671,11 @@ export function mountEngineeringDashboardCard(
     const signed = buildRadixRow("i32", "i32");
     const bin = buildRadixRow("BIN", "bin");
     const ascii = buildRadixRow("ASCII", "ascii");
+    const extraRowCtrls = (opts.extraRows ?? []).map((er) => {
+      const ctrl = buildRadixRow(er.label, "dec");
+      ctrl.update(er.value);
+      return ctrl;
+    });
     list.append(hex.btn, dec.btn, bin.btn);
     const cells: HTMLButtonElement[] = [];
     const unsigned = () => currentValue < 0n ? BigInt.asUintN(32, currentValue) : currentValue;
@@ -678,6 +684,15 @@ export function mountEngineeringDashboardCard(
       hex.update(radices.hex);
       dec.update(radices.decUnsigned);
       bin.update(radices.binGrouped);
+      const modified = currentValue !== initialValue;
+      for (let i = extraRowCtrls.length - 1; i >= 0; i--) {
+        const ctrl = extraRowCtrls[i];
+        if (!modified) {
+          if (!ctrl.btn.parentNode) dec.btn.after(ctrl.btn);
+        } else {
+          ctrl.btn.remove();
+        }
+      }
       const sciStr = showSciRow ? formatScientificReadout(Number(currentValue), false) : null;
       if (sciStr) {
         sci.update(sciStr);
@@ -692,7 +707,6 @@ export function mountEngineeringDashboardCard(
         if (!ascii.btn.parentNode) list.append(ascii.btn);
       } else ascii.btn.remove();
 
-      const modified = currentValue !== initialValue;
       resetBtn.style.visibility = modified ? "visible" : "hidden";
       activeCopyText = modified ? radices.hex : originalRawCopy;
       const value = unsigned();
@@ -846,6 +860,7 @@ export interface FloatingBitCalculatorOptions {
   parsed: ParsedNumber | null;
   macroEval?: MacroEvalResult | null;
   definition?: SymbolLocation | null;
+  extraRows?: Array<{ label: string; value: string }>;
   initialPinned?: boolean;
   initialValueOverride?: bigint | null;
   rawCopyText?: string;
@@ -854,6 +869,7 @@ export interface FloatingBitCalculatorOptions {
   getDocKey?: () => string;
   scrollContainer?: Element | null;
   getAnchorBox?: () => AnchorBox | null;
+  onEscapeClose?: () => void;
   onOpenDefinition?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
   onPulseCopy?: () => void;
 }
@@ -941,6 +957,7 @@ export function openFloatingBitCalculator(opts: FloatingBitCalculatorOptions): v
     parsed: opts.parsed,
     macroEval: opts.macroEval ?? null,
     definition: opts.definition ?? null,
+    extraRows: opts.extraRows,
     initialPinned: opts.initialPinned,
     initialValueOverride: opts.initialValueOverride,
     rawCopyText: opts.rawCopyText ?? opts.parsed?.raw ?? opts.macroEval?.name ?? "",
@@ -1008,7 +1025,10 @@ export function openFloatingBitCalculator(opts: FloatingBitCalculatorOptions): v
   };
 
   const releaseOverlay = registerBlockingOverlay("floating-bit-calc", {
-    onEscape: () => cleanup(true),
+    onEscape: () => {
+      cleanup(true);
+      opts.onEscapeClose?.();
+    },
   });
 
   const unsubscribeBus = onDismissPassivePopovers(() => {

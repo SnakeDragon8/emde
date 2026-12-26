@@ -64,8 +64,15 @@ test("late save keeps newer edits dirty and offscreen C++ gets syntax and semant
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("saved"))).toContain("StartAB");
   await expect(page.locator(".emde-tab-dirty")).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("last"))).toBeNull();
+  // Off-screen code blocks render lightweight static placeholders instead of eagerly mounting 60 CM6 EditorViews
+  const initialCmCount = await page.locator(".emde-codeblock-wrapper .cm-editor").count();
+  const initialPlaceholderCount = await page.locator(".emde-codeblock-wrapper .emde-cm-placeholder").count();
+  expect(initialCmCount).toBeLessThan(20);
+  expect(initialPlaceholderCount).toBeGreaterThan(30);
+
   const last = page.locator(".emde-codeblock-wrapper").last();
   await last.scrollIntoViewIfNeeded();
+  await expect(last.locator(".cm-editor")).toBeVisible();
   await expect(last.locator(".emde-inactive-line .emde-ts-keyword")).toHaveText("int");
   await page.getByTestId("toggle-editor-mode").click();
   await expect(page.locator(".emde-print-source")).toContainText("StartAB");

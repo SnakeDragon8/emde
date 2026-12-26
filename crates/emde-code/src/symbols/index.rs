@@ -1,6 +1,6 @@
 use super::{
-    asm_ld, extract_declarator_ident, lang_for_path, node_line_range, node_text,
-    symbol_name_and_kind,
+    asm_ld, extract_declarator_ident, for_each_symbol_name_and_kind, lang_for_path,
+    node_line_range, node_text, symbol_kind_for_target,
 };
 use crate::cache::{
     CachedEnumFileIndex, CachedEnumerator, CachedFile, CachedFileIndex, CachedStructField,
@@ -271,7 +271,7 @@ fn build_file_ast_index(file: &CachedFile) -> CachedFileIndex {
             );
 
         if at_top_level && !child_top_level {
-            if let Some((name, kind)) = symbol_name_and_kind(node, bytes) {
+            for_each_symbol_name_and_kind(node, bytes, |name, kind| {
                 let line = node.start_position().row + 1;
                 let sig = lines
                     .get(line.saturating_sub(1))
@@ -286,11 +286,11 @@ fn build_file_ast_index(file: &CachedFile) -> CachedFileIndex {
                     end_line: line,
                     signature: sig,
                 });
-            }
+            });
         }
 
         // 2. All definition symbols
-        if let Some((name, _)) = symbol_name_and_kind(node, bytes) {
+        for_each_symbol_name_and_kind(node, bytes, |name, direct_kind| {
             if !out.all_def_symbols.contains_key(name) {
                 let target_node =
                     if node.kind() == "struct_specifier" || node.kind() == "enum_specifier" {
@@ -306,8 +306,7 @@ fn build_file_ast_index(file: &CachedFile) -> CachedFileIndex {
                     } else {
                         node
                     };
-                let (_, kind) =
-                    symbol_name_and_kind(target_node, bytes).unwrap_or((name, "symbol"));
+                let kind = symbol_kind_for_target(target_node, bytes, name).unwrap_or(direct_kind);
                 let (start_line, end_line) = node_line_range(target_node);
                 let signature = lines
                     .get(start_line.saturating_sub(1))
@@ -326,7 +325,7 @@ fn build_file_ast_index(file: &CachedFile) -> CachedFileIndex {
                     },
                 );
             }
-        }
+        });
         if matches!(node.kind(), "class_definition" | "function_definition") {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, bytes);

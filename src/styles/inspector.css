@@ -38,7 +38,7 @@
   overflow-x: auto;
   scrollbar-width: none;
   font-family: var(--emde-font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--emde-fg-muted);
 }
 
@@ -46,28 +46,84 @@
   display: none;
 }
 
+.emde-ctx-tab {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 170px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: var(--emde-bg-subtle);
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-ctx-tab:hover {
+  background: var(--emde-bg-hover);
+  border-color: var(--emde-border);
+}
+
+.emde-ctx-tab.is-current {
+  background: var(--emde-bg-elevated);
+  border-color: color-mix(in srgb, var(--emde-accent) 42%, var(--emde-border));
+}
+
 .emde-ctx-crumb-btn {
   border: none;
   background: transparent;
-  padding: 1px 4px;
-  border-radius: 4px;
+  padding: 2px 3px 2px 7px;
+  border-radius: 4px 0 0 4px;
   font-family: inherit;
   font-size: inherit;
+  line-height: 1.35;
   color: var(--emde-fg-muted);
   cursor: pointer;
   white-space: nowrap;
-  flex-shrink: 0;
-  transition: background 0.1s ease, color 0.1s ease;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  transition: color 0.1s ease;
 }
 
-.emde-ctx-crumb-btn:hover {
-  background: var(--emde-bg-hover);
+.emde-ctx-tab:hover .emde-ctx-crumb-btn {
   color: var(--emde-fg);
 }
 
 .emde-ctx-crumb-btn.is-current {
   color: var(--emde-fg);
   font-weight: 500;
+}
+
+.emde-ctx-tab-close {
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  width: 18px;
+  height: 18px;
+  margin-right: 2px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 0.1s ease, background 0.1s ease, color 0.1s ease;
+}
+
+.emde-ctx-tab:hover .emde-ctx-tab-close,
+.emde-ctx-tab.is-current .emde-ctx-tab-close {
+  opacity: 0.85;
+}
+
+.emde-ctx-tab-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--emde-fg) 12%, transparent);
+  color: var(--emde-fg);
+}
+
+.emde-ctx-clear-btn {
+  flex-shrink: 0;
 }
 
 .emde-ctx-macro-card {
@@ -212,12 +268,62 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   padding: 5px 8px 5px 10px;
   border-bottom: 1px solid var(--emde-border);
   background: var(--emde-bg-subtle);
   font-family: var(--emde-font-mono);
   font-size: 12px;
+}
+
+.emde-ctx-source-meta .emde-ctx-path-display {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: baseline;
+  overflow: hidden;
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 1px 3px;
+  margin-left: -3px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-ctx-source-meta .emde-ctx-path-display:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-ctx-source-meta .emde-ctx-path-display.is-copied .emde-ctx-path-file,
+.emde-ctx-source-meta .emde-ctx-path-display.is-copied .emde-ctx-path-line {
+  color: var(--emde-accent);
+}
+
+.emde-ctx-path-dir {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctx-path-tail {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.emde-ctx-path-sep {
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctx-path-file {
+  color: var(--emde-fg);
+  font-weight: 500;
+}
+
+.emde-ctx-path-line {
+  color: var(--emde-fg-secondary);
 }
 
 .emde-ctx-source-tools {
@@ -258,6 +364,7 @@
   max-height: 280px;
   overflow: hidden;
   padding: 0;
+  background: var(--emde-bg-code);
   contain: layout paint;
   font-family: var(--emde-font-mono);
   font-size: var(--emde-ui-mono-base);
@@ -401,6 +508,8 @@ html.emde-ctrl-pressed .emde-ctx-sym-link:hover {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
+  background: var(--emde-bg);
   padding: 12px 16px 36px;
   contain: layout paint;
   overscroll-behavior: contain;

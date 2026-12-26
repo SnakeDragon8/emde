@@ -1,7 +1,16 @@
 import { StateEffect, StateField, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView as CMView } from "@codemirror/view";
 import { bridge } from "@/services/bridge";
-import type { ContextMenuEntry, F8HighlightEntry, MacroEvalResult, SymbolLocation, SymbolLookupResult, ViewMode } from "@/types/emde";
+import type {
+  ContextMenuEntry,
+  F8HighlightEntry,
+  InspectorSelection,
+  MacroEvalResult,
+  SvdLookupHit,
+  SymbolLocation,
+  SymbolLookupResult,
+  ViewMode,
+} from "@/types/emde";
 import { claimInteractionFocus } from "@/editor/interactionBus";
 import { extractTermAtSelection } from "./f8Highlight";
 import {
@@ -192,6 +201,7 @@ interface ResolvedCodeContext {
   lang: string;
   code: string;
   peerCode?: string;
+  getPeerCode?: () => string | undefined;
   codeFrom: number;
   codeTo: number;
   localLine: number;
@@ -242,6 +252,31 @@ export interface CodeInteractionContext {
   onClearAllF8: () => void;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
+  onSelectInspector?: (sel: InspectorSelection) => void;
+}
+
+/** Extract an SVD peripheral register candidate like `USART1->CR1`, `TIM1.BDTR`, or `USART1_CR1` at `(line, col)`. */
+function extractSvdQueryAt(code: string, line: number, col: number, word: string): string | null {
+  if (!word) return null;
+  const lines = code.split(/\r?\n/);
+  const lineText = lines[line - 1] ?? "";
+  if (lineText) {
+    const idx = Math.max(0, Math.min(lineText.length, col - 1));
+    const before = lineText.slice(0, idx + word.length);
+    const arrowMatch = before.match(/([A-Z][A-Z0-9_]*)\s*(?:->|\.)\s*([A-Z][A-Z0-9_]*)$/);
+    if (arrowMatch && arrowMatch[2] === word) {
+      return `${arrowMatch[1]}->${arrowMatch[2]}`;
+    }
+    const after = lineText.slice(Math.max(0, idx - word.length));
+    const fwdMatch = after.match(/\b([A-Z][A-Z0-9_]*)\s*(?:->|\.)\s*([A-Z][A-Z0-9_]*)/);
+    if (fwdMatch && fwdMatch[1] === word) {
+      return `${fwdMatch[1]}->${fwdMatch[2]}`;
+    }
+  }
+  if (/^[A-Z][A-Z0-9]+_[A-Z0-9_]+$/.test(word)) {
+    return word;
+  }
+  return null;
 }
 
 interface Surface {
@@ -298,14 +333,16 @@ export class CodeInteractions {
       const fences = this.getMarkdownFences();
       const fence = findMarkdownFenceAt(fences, pos);
       if (fence) {
-        const peerSnippets = fences
-          .filter((f) => f !== fence && isSymbolNavigableLang(f.language) && f.code.trim().length > 0)
-          .map((f) => f.code);
         return {
           kind: "md-fence",
           lang: fence.language,
           code: fence.code,
-          peerCode: peerSnippets.length > 0 ? peerSnippets.join("\n") : undefined,
+          getPeerCode: () => {
+            const peerSnippets = fences
+              .filter((f) => f !== fence && isSymbolNavigableLang(f.language) && f.code.trim().length > 0)
+              .map((f) => f.code);
+            return peerSnippets.length > 0 ? peerSnippets.join("\n") : undefined;
+          },
           codeFrom: fence.contentFrom,
           codeTo: fence.contentTo,
           localLine: Math.max(1, line.number - fence.startLine + 1),
@@ -314,14 +351,16 @@ export class CodeInteractions {
       }
       const inlineHit = findMarkdownInlineCodeAt(line.text, pos - line.from);
       if (inlineHit) {
-        const allSnippets = fences
-          .filter((f) => isSymbolNavigableLang(f.language) && f.code.trim().length > 0)
-          .map((f) => f.code);
         return {
           kind: "md-inline",
           lang: "c",
           code: "",
-          peerCode: allSnippets.length > 0 ? allSnippets.join("\n") : undefined,
+          getPeerCode: () => {
+            const allSnippets = fences
+              .filter((f) => isSymbolNavigableLang(f.language) && f.code.trim().length > 0)
+              .map((f) => f.code);
+            return allSnippets.length > 0 ? allSnippets.join("\n") : undefined;
+          },
           codeFrom: line.from + inlineHit.start,
           codeTo: line.from + inlineHit.end,
           localLine: 1,
@@ -612,7 +651,14 @@ export class CodeInteractions {
       const numeric = resolved.kind === "number" ? resolved : null;
       const result =
         resolved.kind === "symbol"
-          ? await this.lookupSymbolForContext(resolved.word, resolved.line, resolved.col, resolved.ctx, false)
+          ? await this.lookupSymbolForContext(
+              resolved.word,
+              resolved.line,
+              resolved.col,
+              resolved.ctx,
+              false,
+              false
+            )
           : null;
       const evalNum = result?.macroEval?.numericValue ?? result?.peek?.numericValue;
       if (!ready() || (!numeric && evalNum == null)) return;
@@ -983,7 +1029,8 @@ export class CodeInteractions {
               top: Math.min(cStart.top, cEnd.top),
               bottom: Math.max(cStart.bottom, cEnd.bottom),
             },
-            () => this.lookupSymbolForContext(target.raw, target.line, target.col, target.ctx)
+            () =>
+              this.lookupSymbolForContext(target.raw, target.line, target.col, target.ctx, true, false)
           );
           return;
         }
@@ -1004,7 +1051,8 @@ export class CodeInteractions {
               top: Math.min(cStart.top, cEnd.top),
               bottom: Math.max(cStart.bottom, cEnd.bottom),
             },
-            () => this.lookupSymbolForContext(target.word, target.line, target.col, target.ctx)
+            () =>
+              this.lookupSymbolForContext(target.word, target.line, target.col, target.ctx, true, false)
           );
         }
         return;
@@ -1134,7 +1182,8 @@ export class CodeInteractions {
     line: number,
     col: number,
     ctx: ResolvedCodeContext,
-    allowClangd = true
+    allowClangd = true,
+    includeContextLines = true
   ): Promise<SymbolLookupResult | null> {
     if (ctx.kind !== "md-inline" && !isSymbolNavigableLang(ctx.lang)) return null;
     const virtual = ctx.kind === "md-inline" || Boolean(this.surface.isVirtual?.());
@@ -1143,24 +1192,79 @@ export class CodeInteractions {
       ctx.kind === "code" &&
       Boolean(this.surface.file || (this.surface.readOnly && anchor?.startLine === 1));
     try {
-      const peerCode = ctx.peerCode ?? this.surface.peerCode?.();
-      return await bridge.lookupCodeSymbol({
-        symbolName,
-        code: virtual ? "" : ctx.code,
-        peerCode: peerCode || null,
-        docPath: this.ctx.getDocKey() || null,
-        language: ctx.lang,
-        line: virtual ? undefined : line,
-        col: virtual ? undefined : col,
-        relPath: isWholeRealFile ? anchor?.src : undefined,
-        anchorSrc: anchor?.src ?? null,
-        anchorStartLine: anchor?.startLine ?? null,
-        allowClangd: allowClangd && isCLikeLang(ctx.lang) && this.ctx.getViewMode() !== "write",
-        abi: getCtrlPeekActiveAbi(),
-      });
+      const peerCode = ctx.peerCode ?? ctx.getPeerCode?.() ?? this.surface.peerCode?.();
+      const svdCandidate =
+        isCLikeLang(ctx.lang) && this.ctx.getViewMode() !== "write"
+          ? extractSvdQueryAt(ctx.code, line, col, symbolName)
+          : null;
+      const [symRes, svdHit] = await Promise.all([
+        bridge.lookupCodeSymbol({
+          symbolName,
+          code: virtual ? "" : ctx.code,
+          peerCode: peerCode || null,
+          docPath: this.ctx.getDocKey() || null,
+          language: ctx.lang,
+          line: virtual ? undefined : line,
+          col: virtual ? undefined : col,
+          relPath: isWholeRealFile ? anchor?.src : undefined,
+          anchorSrc: anchor?.src ?? null,
+          anchorStartLine: anchor?.startLine ?? null,
+          allowClangd: allowClangd && isCLikeLang(ctx.lang) && this.ctx.getViewMode() !== "write",
+          abi: getCtrlPeekActiveAbi(),
+          includeContextLines,
+        }),
+        svdCandidate ? bridge.lookupSvdRegister(svdCandidate).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      if (!svdHit) return symRes;
+      const enrichedPeek = symRes.peek
+        ? { ...symRes.peek, svdRegister: svdHit }
+        : {
+            kind: "macro",
+            signature: `${svdHit.peripheral}->${svdHit.register.name}`,
+            metaRight: svdHit.addressHex,
+            svdRegister: svdHit,
+          };
+      return {
+        ...symRes,
+        peek: enrichedPeek,
+      };
     } catch {
       return null;
     }
+  }
+
+  private openSvdInspector(hit: SvdLookupHit): void {
+    if (!this.ctx.onSelectInspector) return;
+    const query = `${hit.peripheral}->${hit.register.name}`;
+    void bridge
+      .listSvdChips()
+      .catch(() => [])
+      .then((chips) => {
+        if (this.disposed) return;
+        this.ctx.onSelectInspector?.({
+          kind: "svd",
+          peripheral: hit.peripheral,
+          register: hit.register.name,
+          address: hit.addressHex,
+          resetValue: hit.resetHex,
+          autoOpen: true,
+          hit,
+          chips,
+          onSelectRegister: (nextQ) => {
+            void bridge.lookupSvdRegister(nextQ).then((nextHit) => {
+              if (nextHit && !this.disposed) this.openSvdInspector(nextHit);
+            });
+          },
+          onSelectChip: (chipId) => {
+            void bridge.setActiveSvdChip(chipId).then(() =>
+              bridge.lookupSvdRegister(query).then((nextHit) => {
+                if (nextHit && !this.disposed) this.openSvdInspector(nextHit);
+              })
+            );
+          },
+        });
+      });
   }
 
   private async inspectSymbolInContext(
@@ -1178,6 +1282,8 @@ export class CodeInteractions {
           ? { ...res.definition, language: ctx.lang }
           : res.definition;
       this.ctx.onOpenSymbolContext?.(def, res.macroEval);
+    } else if (res.peek?.svdRegister) {
+      this.openSvdInspector(res.peek.svdRegister);
     } else if (res.macroEval) {
       this.ctx.onOpenSymbolContext?.(buildFallbackMacroLocation(res.macroEval), res.macroEval);
     }

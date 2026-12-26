@@ -72,13 +72,26 @@ function readOutlineHeightPref(): number {
   return 228;
 }
 
-export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
-  width,
+interface FileTreePaneProps {
+  tree: TreeNode[];
+  activeRelPath: string | null;
+  filesOpen: boolean;
+  onToggleOpen: () => void;
+  onOpenFile: (relPath: string) => void;
+  onCreateFile: (relPath: string) => void;
+  onCreateDir: (relPath: string) => void;
+  onRenameEntry: (oldRelPath: string, newRelPath: string) => void;
+  onDeleteEntry: (relPath: string, isDir: boolean) => void;
+  onRevealInExplorer?: (relPath: string) => void;
+  onCopyFullPath?: (relPath: string) => void;
+  onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
+}
+
+const FileTreePane: React.FC<FileTreePaneProps> = React.memo(({
   tree,
   activeRelPath,
-  outline,
-  activeOutlineId,
-  f8Highlights,
+  filesOpen,
+  onToggleOpen,
   onOpenFile,
   onCreateFile,
   onCreateDir,
@@ -87,23 +100,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   onRevealInExplorer,
   onCopyFullPath,
   onOpenContextMenu,
-  onJumpOutline,
-  onCycleF8Term,
-  onRemoveF8Term,
-  onClearAllF8,
 }) => {
-  const sidebarRef = useRef<HTMLElement | null>(null);
-  const [filesOpen, setFilesOpen] = useState(true);
-  // Positions shift on every insertion above a heading. Read the latest
-  // committed position on click without rerendering every outline row.
-  const navigation = useRef({ outline, onJumpOutline });
-  React.useLayoutEffect(() => { navigation.current = { outline, onJumpOutline }; }, [outline, onJumpOutline]);
-  const jump = React.useCallback((index: number) => {
-    const item = navigation.current.outline[index];
-    if (item) navigation.current.onJumpOutline(item.pos);
-  }, []);
-  const [outlineOpen, setOutlineOpen] = useState(true);
-  const [outlineHeight, setOutlineHeight] = useState<number>(readOutlineHeightPref);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({
     docs: true,
     ".emde": false,
@@ -111,56 +108,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   const [editMode, setEditMode] = useState<InlineEditMode>(null);
   const [draftName, setDraftName] = useState("");
 
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-    };
-  }, []);
-
-  const startVerticalResize = (startY: number) => {
-    dragCleanupRef.current?.();
-    const startH = outlineHeight;
-    const totalH = sidebarRef.current?.clientHeight ?? 680;
-    const maxH = Math.max(150, Math.min(460, totalH - 160));
-    let latestH = startH;
-
-    document.body.style.cursor = "row-resize";
-    document.body.style.userSelect = "none";
-
-    const onMove = (ev: MouseEvent) => {
-      latestH = Math.max(110, Math.min(maxH, Math.round(startH - (ev.clientY - startY))));
-      setOutlineHeight(latestH);
-    };
-
-    const cleanup = (persist: boolean) => {
-      dragCleanupRef.current = null;
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      if (persist) {
-        try {
-          localStorage.setItem("emde:leftOutlineHeight", String(latestH));
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    const onUp = () => cleanup(true);
-    dragCleanupRef.current = () => cleanup(false);
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
-
   const toggleDir = (relPath: string) => {
     setExpanded((prev) => ({ ...prev, [relPath]: !prev[relPath] }));
   };
 
   const startCreate = (kind: "new-file" | "new-dir", parentDir = "") => {
-    setFilesOpen(true);
+    if (!filesOpen) onToggleOpen();
     if (parentDir) {
       setExpanded((prev) => ({ ...prev, [parentDir]: true }));
     }
@@ -295,6 +248,149 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
     });
   };
 
+  return (
+    <section
+      className={`emde-sidebar-pane is-files ${filesOpen ? "is-open" : ""}`}
+      style={{ flex: filesOpen ? "1 1 0" : "0 0 auto" }}
+      data-testid="left-files-pane"
+    >
+      <div className="emde-sidebar-pane-head">
+        <button
+          type="button"
+          className="emde-sidebar-pane-toggle"
+          onClick={onToggleOpen}
+          aria-expanded={filesOpen}
+        >
+          <ChevronRight
+            size={12.5}
+            className={`emde-chevron-h ${filesOpen ? "is-open" : ""}`}
+          />
+          <FolderTree size={13} className="emde-pane-icon" />
+          <span>文件</span>
+        </button>
+        <div className="emde-sidebar-actions">
+          <button
+            type="button"
+            className="emde-sidebar-action"
+            onClick={() => startCreate("new-file")}
+            title="新建文档"
+            aria-label="新建 Markdown 文档"
+          >
+            <FilePlus size={13.5} />
+          </button>
+          <button
+            type="button"
+            className="emde-sidebar-action"
+            onClick={() => startCreate("new-dir")}
+            title="新建文件夹"
+            aria-label="新建文件夹"
+          >
+            <FolderPlus size={13.5} />
+          </button>
+        </div>
+      </div>
+
+      {filesOpen && (
+        <div className="emde-sidebar-pane-body emde-view-enter">
+          {(editMode?.kind === "new-file" || editMode?.kind === "new-dir") && (
+            <form className="emde-new-file-form" onSubmit={submitEdit}>
+              <input
+                type="text"
+                autoFocus
+                placeholder={editMode.kind === "new-file" ? "docs/note.md" : "docs/subfolder"}
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setEditMode(null);
+                }}
+              />
+            </form>
+          )}
+          <div className="emde-tree-list">{renderTree(tree)}</div>
+        </div>
+      )}
+    </section>
+  );
+});
+
+export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
+  width,
+  tree,
+  activeRelPath,
+  outline,
+  activeOutlineId,
+  f8Highlights,
+  onOpenFile,
+  onCreateFile,
+  onCreateDir,
+  onRenameEntry,
+  onDeleteEntry,
+  onRevealInExplorer,
+  onCopyFullPath,
+  onOpenContextMenu,
+  onJumpOutline,
+  onCycleF8Term,
+  onRemoveF8Term,
+  onClearAllF8,
+}) => {
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const [filesOpen, setFilesOpen] = useState(true);
+  // Positions shift on every insertion above a heading. Read the latest
+  // committed position on click without rerendering every outline row.
+  const navigation = useRef({ outline, onJumpOutline });
+  React.useLayoutEffect(() => { navigation.current = { outline, onJumpOutline }; }, [outline, onJumpOutline]);
+  const jump = React.useCallback((index: number) => {
+    const item = navigation.current.outline[index];
+    if (item) navigation.current.onJumpOutline(item.pos);
+  }, []);
+  const [outlineOpen, setOutlineOpen] = useState(true);
+  const [outlineHeight, setOutlineHeight] = useState<number>(readOutlineHeightPref);
+  const handleToggleFilesOpen = React.useCallback(() => setFilesOpen((v) => !v), []);
+
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const startVerticalResize = (startY: number) => {
+    dragCleanupRef.current?.();
+    const startH = outlineHeight;
+    const totalH = sidebarRef.current?.clientHeight ?? 680;
+    const maxH = Math.max(150, Math.min(460, totalH - 160));
+    let latestH = startH;
+
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: MouseEvent) => {
+      latestH = Math.max(110, Math.min(maxH, Math.round(startH - (ev.clientY - startY))));
+      setOutlineHeight(latestH);
+    };
+
+    const cleanup = (persist: boolean) => {
+      dragCleanupRef.current = null;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (persist) {
+        try {
+          localStorage.setItem("emde:leftOutlineHeight", String(latestH));
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const onUp = () => cleanup(true);
+    dragCleanupRef.current = () => cleanup(false);
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   const outlinePaneStyle: React.CSSProperties =
     outlineOpen && filesOpen
       ? { height: `${outlineHeight}px`, flex: "0 0 auto" }
@@ -309,68 +405,21 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
       data-testid="left-sidebar"
       style={{ width: `${width}px` }}
     >
-      {/* Top Pane: Workspace File Tree */}
-      <section
-        className={`emde-sidebar-pane is-files ${filesOpen ? "is-open" : ""}`}
-        style={{ flex: filesOpen ? "1 1 0" : "0 0 auto" }}
-        data-testid="left-files-pane"
-      >
-        <div className="emde-sidebar-pane-head">
-          <button
-            type="button"
-            className="emde-sidebar-pane-toggle"
-            onClick={() => setFilesOpen((v) => !v)}
-            aria-expanded={filesOpen}
-          >
-            <ChevronRight
-              size={12.5}
-              className={`emde-chevron-h ${filesOpen ? "is-open" : ""}`}
-            />
-            <FolderTree size={13} className="emde-pane-icon" />
-            <span>文件</span>
-          </button>
-          <div className="emde-sidebar-actions">
-            <button
-              type="button"
-              className="emde-sidebar-action"
-              onClick={() => startCreate("new-file")}
-              title="新建文档"
-              aria-label="新建 Markdown 文档"
-            >
-              <FilePlus size={13.5} />
-            </button>
-            <button
-              type="button"
-              className="emde-sidebar-action"
-              onClick={() => startCreate("new-dir")}
-              title="新建文件夹"
-              aria-label="新建文件夹"
-            >
-              <FolderPlus size={13.5} />
-            </button>
-          </div>
-        </div>
-
-        {filesOpen && (
-          <div className="emde-sidebar-pane-body emde-view-enter">
-            {(editMode?.kind === "new-file" || editMode?.kind === "new-dir") && (
-              <form className="emde-new-file-form" onSubmit={submitEdit}>
-                <input
-                  type="text"
-                  autoFocus
-                  placeholder={editMode.kind === "new-file" ? "docs/note.md" : "docs/subfolder"}
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setEditMode(null);
-                  }}
-                />
-              </form>
-            )}
-            <div className="emde-tree-list">{renderTree(tree)}</div>
-          </div>
-        )}
-      </section>
+      {/* Top Pane: Memoized Workspace File Tree (isolated from outline/scroll-spy updates) */}
+      <FileTreePane
+        tree={tree}
+        activeRelPath={activeRelPath}
+        filesOpen={filesOpen}
+        onToggleOpen={handleToggleFilesOpen}
+        onOpenFile={onOpenFile}
+        onCreateFile={onCreateFile}
+        onCreateDir={onCreateDir}
+        onRenameEntry={onRenameEntry}
+        onDeleteEntry={onDeleteEntry}
+        onRevealInExplorer={onRevealInExplorer}
+        onCopyFullPath={onCopyFullPath}
+        onOpenContextMenu={onOpenContextMenu}
+      />
 
       {/* Draggable Vertical Split Handle between Files and Outline */}
       {filesOpen && outlineOpen && (

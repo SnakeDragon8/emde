@@ -34,6 +34,9 @@ export interface PaletteCommandDeps {
   onSaveAs: () => void;
   onRevealActiveInExplorer?: () => void;
   onOpenDesktopIntegration: () => void;
+  onExportInteractiveHtml?: () => void;
+  onMountSvdFile?: () => void;
+  onGenerateAgentRules?: (target: "agentsMd" | "claudeMd" | "cursorRule") => void;
   onToggleFullscreen: () => void;
   onPrint: () => void;
   onOpenFind: () => void;
@@ -141,6 +144,18 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
       shortcut: modKey("P"),
       run: d.onPrint,
     },
+    ...(d.onExportInteractiveHtml
+      ? [
+          {
+            id: "cmd-export-html",
+            label: "导出单文件交互式 HTML…",
+            category: "command" as const,
+            group: "文档",
+            keywords: "export html offline interactive viewer share daochu fenxiang",
+            run: d.onExportInteractiveHtml,
+          },
+        ]
+      : []),
     {
       id: "cmd-find",
       label: "页内查找",
@@ -412,6 +427,46 @@ export function buildPaletteCommands(d: PaletteCommandDeps): PaletteCommand[] {
         });
       },
     },
+    ...(d.onMountSvdFile
+      ? [
+          {
+            id: "cmd-mount-svd",
+            label: "挂载本地 .svd 芯片寄存器定义…",
+            category: "command" as const,
+            group: "工程",
+            keywords: "svd cmsis register chip mount guazai jicunqi",
+            run: d.onMountSvdFile,
+          },
+        ]
+      : []),
+    ...(d.onGenerateAgentRules
+      ? [
+          {
+            id: "cmd-agent-rules-agents",
+            label: "生成 Agent 协作规则（写入 AGENTS.md）",
+            category: "command" as const,
+            group: "工程",
+            keywords: "agent rules agents md annotation ai xiezuo guize",
+            run: () => d.onGenerateAgentRules?.("agentsMd"),
+          },
+          {
+            id: "cmd-agent-rules-claude",
+            label: "生成 Claude 协作规则（写入 CLAUDE.md）",
+            category: "command" as const,
+            group: "工程",
+            keywords: "agent rules claude md annotation ai",
+            run: () => d.onGenerateAgentRules?.("claudeMd"),
+          },
+          {
+            id: "cmd-agent-rules-cursor",
+            label: "生成 Cursor 协作规则（.cursor/rules/emde.mdc）",
+            category: "command" as const,
+            group: "工程",
+            keywords: "agent rules cursor mdc annotation ai",
+            run: () => d.onGenerateAgentRules?.("cursorRule"),
+          },
+        ]
+      : []),
     {
       id: "cmd-clear-f8",
       label: "清除 F8 高亮",

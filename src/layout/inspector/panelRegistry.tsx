@@ -1,5 +1,8 @@
 import React from "react";
-import { Code2, Layers, Waypoints } from "lucide-react";
+import { Code2, Layers, SlidersHorizontal, Waypoints } from "lucide-react";
+import { AnnotationInspectorPane } from "./AnnotationInspectorPane";
+import { HexInspectorPane } from "./HexInspectorPane";
+import { SvdInspectorPane } from "./SvdInspectorPane";
 import type {
   AbiSpec,
   ContextMenuEntry,
@@ -12,6 +15,7 @@ import type {
   ThemeMode,
   ViewMode,
 } from "@/types/emde";
+import type { OpenLightboxFn } from "@/layout/ImageLightbox";
 import type { FindReferences, ReferenceHit, ReferenceResults } from "@/services/references";
 import type { ContextHistoryState, RightPanelTab } from "./types";
 
@@ -41,13 +45,7 @@ export interface InspectorCallbacks {
   onToggleExpandWidth: () => void;
   onChangeTab: (tab: RightPanelTab) => void;
   onChangeAbi: (abi: AbiSpec) => void;
-  onOpenLightbox?: (
-    src: string,
-    alt: string,
-    rawSrc?: string,
-    adaptKey?: string,
-    asciiDiagram?: { code: string; title?: string }
-  ) => void;
+  onOpenLightbox?: OpenLightboxFn;
   onOpenLink?: (href: string) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;
@@ -62,6 +60,7 @@ export interface InspectorCallbacks {
   onContextBack: () => void;
   onContextForward: () => void;
   onContextJumpIndex: (idx: number) => void;
+  onCloseContextIndex: (idx: number) => void;
   onClearContext: () => void;
   onRefreshProofread: () => void;
   onJumpIssueLine: (line: number) => void;
@@ -77,10 +76,17 @@ export interface WorkbenchTabDescriptor {
     hasContext: boolean;
     hasStruct: boolean;
     hasReferences: boolean;
+    hasSelectionInspector?: boolean;
   }) => boolean;
 }
 
 export const WORKBENCH_TAB_REGISTRY: readonly WorkbenchTabDescriptor[] = [
+  {
+    id: "inspector",
+    label: "属性",
+    renderIcon: () => <SlidersHorizontal size={13} />,
+    isAvailable: (s) => Boolean(s.hasSelectionInspector),
+  },
   {
     id: "context",
     label: "源码上下文",
@@ -146,18 +152,20 @@ registerSelectionInspector({
 
 registerSelectionInspector({
   kind: "hex",
-  title: "字节流检视",
+  title: "字节流解析",
   render: (sel) => (
-    <div className="emde-prop-group">
-      <div className="emde-prop-section no-top">
-        <div className="emde-prop-kv-card">
-          <div className="emde-prop-kv-path" title={sel.label}>
-            {sel.label} · {sel.byteLength} B
-            {sel.structName ? ` · ${sel.structName}` : ""}
-          </div>
-        </div>
-      </div>
-    </div>
+    <HexInspectorPane
+      label={sel.label}
+      byteLength={sel.byteLength}
+      structName={sel.structName}
+      analysis={sel.analysis}
+      selectionOffset={sel.selectionOffset}
+      selectionLength={sel.selectionLength}
+      selectionInfo={sel.selectionInfo}
+      overrides={sel.overrides}
+      onPreviewOverrides={sel.onPreviewOverrides}
+      onWriteHeader={sel.onWriteHeader}
+    />
   ),
 });
 
@@ -165,17 +173,18 @@ registerSelectionInspector({
   kind: "svd",
   title: "寄存器详情",
   render: (sel) => (
-    <div className="emde-prop-group">
-      <div className="emde-prop-section no-top">
-        <div className="emde-prop-kv-card">
-          <div className="emde-prop-kv-path">
-            {sel.peripheral}
-            {sel.register ? `.${sel.register}` : ""}
-            {sel.address ? ` @ ${sel.address}` : ""}
-          </div>
-        </div>
-      </div>
-    </div>
+    <SvdInspectorPane
+      peripheral={sel.peripheral}
+      register={sel.register}
+      address={sel.address}
+      resetValue={sel.resetValue}
+      hit={sel.hit}
+      chips={sel.chips}
+      peripherals={sel.peripherals}
+      onSelectRegister={sel.onSelectRegister}
+      onSelectChip={sel.onSelectChip}
+      onMountSvd={sel.onMountSvd}
+    />
   ),
 });
 
@@ -183,16 +192,17 @@ registerSelectionInspector({
   kind: "annotation",
   title: "图注侧车",
   render: (sel) => (
-    <div className="emde-prop-group">
-      <div className="emde-prop-section no-top">
-        <div className="emde-prop-kv-card">
-          <div className="emde-prop-kv-path" title={sel.annFile}>
-            {sel.annFile}
-            {typeof sel.layerCount === "number" ? ` · ${sel.layerCount} 层` : ""}
-          </div>
-        </div>
-      </div>
-    </div>
+    <AnnotationInspectorPane
+      annFile={sel.annFile}
+      layerCount={sel.layerCount}
+      loaded={sel.loaded}
+      selectedItemId={sel.selectedItemId}
+      onSelectItem={sel.onSelectItem}
+      onUpdateDoc={sel.onUpdateDoc}
+      onOpenStudio={sel.onOpenStudio}
+      onOpenLinkSymbol={sel.onOpenLinkSymbol}
+      onOpenLinkReg={sel.onOpenLinkReg}
+    />
   ),
 });
 
@@ -243,8 +253,23 @@ export function resolveInspectorView(params: {
     };
   }
 
-  const avail = { hasContext, hasStruct, hasReferences };
+  const selEntry = getSelectionInspector(selection.kind);
+  const avail = {
+    hasContext,
+    hasStruct,
+    hasReferences,
+    hasSelectionInspector: Boolean(selEntry),
+  };
   const visibleTabs = WORKBENCH_TAB_REGISTRY.filter((t) => t.isAvailable(avail));
+
+  if (activeTab === "inspector" && selEntry) {
+    return {
+      mode: "selection",
+      kind: selection.kind,
+      title: selEntry.title,
+      visibleTabs,
+    };
+  }
 
   // Explicit workbench tab resolution priority:
   // 1. References when requested or sole workbench tab
@@ -272,7 +297,6 @@ export function resolveInspectorView(params: {
     };
   }
 
-  const selEntry = getSelectionInspector(selection.kind);
   if (selEntry) {
     return {
       mode: "selection",

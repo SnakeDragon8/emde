@@ -6,9 +6,8 @@ use super::{
 };
 use crate::cache::{get_or_load_file, scan_project_files};
 use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
-use crate::macros::{MacroDef, MacroEvalResult};
+use crate::macros::{MacroEvalResult, MacroLookup};
 use crate::{with_parser, SupportedLang};
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
@@ -542,9 +541,50 @@ fn format_macro_or_enum_meta(
     }
 }
 
+/// Borrow a contiguous UTF-8 subslice covering 1-based inclusive
+/// `[target_line - before_lines ..= target_line + after_lines]` with ZERO heap allocation,
+/// returning `(slice, rel_target_line_1based)`.
+fn borrow_line_window(
+    source: &str,
+    target_line_1based: usize,
+    before_lines: usize,
+    after_lines: usize,
+) -> (&str, usize) {
+    if source.is_empty() || target_line_1based == 0 {
+        return (source, target_line_1based);
+    }
+    let from_line = target_line_1based.saturating_sub(before_lines).max(1);
+    let to_line = target_line_1based.saturating_add(after_lines);
+    let bytes = source.as_bytes();
+    let mut cur_line = 1usize;
+    let mut start_byte = 0usize;
+    let mut end_byte = source.len();
+    let mut found_start = from_line == 1;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if cur_line == to_line {
+                end_byte = i + 1;
+                break;
+            }
+            cur_line += 1;
+            if !found_start && cur_line == from_line {
+                start_byte = i + 1;
+                found_start = true;
+            }
+        }
+    }
+    if !found_start {
+        return ("", 0);
+    }
+    (&source[start_byte..end_byte], target_line_1based - from_line + 1)
+}
+
 /// Extract an underlying pointer / function-pointer type hidden behind a typedef (e.g. `MotorHandle_t` -> `MotorState_t *`).
+#[allow(clippy::too_many_arguments)]
 fn resolve_hidden_typedef_sub_type(
     clangd_aka: Option<&str>,
+    from_clangd: bool,
     signature: &str,
     symbol_name: &str,
     workspace_root: Option<&Path>,
@@ -561,11 +601,15 @@ fn resolve_hidden_typedef_sub_type(
         if clean.contains('*') {
             return Some(clean);
         }
+        // Compiler-verified canonical type does not contain `*` — never scan the workspace!
+        if from_clangd {
+            return None;
+        }
     }
     // Tree-sitter AST fallback: check if custom type is `typedef ... *CustomType_t;`
     let ty = extract_custom_type_from_decl(signature, symbol_name)?;
     for snippet in [current_code, peer_code].into_iter().flatten() {
-        if snippet.contains("typedef") && snippet.contains(&ty) {
+        if snippet.contains("typedef") && snippet.contains('*') && snippet.contains(&ty) {
             if let Some(hit) = extract_hidden_pointer_typedefs_from_str(snippet).remove(&ty) {
                 return Some(hit);
             }
@@ -573,13 +617,42 @@ fn resolve_hidden_typedef_sub_type(
     }
     let search_root = project_root.or(workspace_root)?;
     let scanned = scan_project_files(search_root);
+    let is_header = |cf: &crate::cache::CachedFile| {
+        cf.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("h")
+                    || ext.eq_ignore_ascii_case("hpp")
+                    || ext.eq_ignore_ascii_case("hh")
+                    || ext.eq_ignore_ascii_case("hxx")
+            })
+    };
+
+    let mut pass1_headers = Vec::new();
+    let mut pass1_sources = Vec::new();
     for cf in scanned.files.iter() {
         if !cf.has_typedef {
             continue;
         }
-        if cf.ast_index.get().is_none() && !cf.content.contains(&ty) {
+        if cf.ast_index.get().is_some() {
+            if let Some(hit) = cached_file_index(cf).hidden_typedefs.get(&ty) {
+                return Some(hit.clone());
+            }
             continue;
         }
+        if !cf.content.contains('*') || !cf.content.contains(&ty) {
+            continue;
+        }
+        if super::file_likely_defines_symbol(&cf.content, &ty) {
+            if is_header(cf) {
+                pass1_headers.push(cf);
+            } else {
+                pass1_sources.push(cf);
+            }
+        }
+    }
+    for cf in pass1_headers.into_iter().chain(pass1_sources) {
         if let Some(hit) = cached_file_index(cf).hidden_typedefs.get(&ty) {
             return Some(hit.clone());
         }
@@ -592,6 +665,10 @@ fn resolve_hidden_typedef_sub_type(
 /// Note: NEVER scrape prose/doc_comment from clangd's generated markdown (which injects boilerplate like
 /// `Parameters:`, `- \`MotorState_t * motor\``, `Passed as motor`, etc.); real comments ONLY come from
 /// the actual source file via `extract_decl_doc_comment`.
+pub(crate) fn parse_clangd_hover_kind(hover_text: &str) -> Option<String> {
+    parse_clangd_hover(hover_text).map(|p| p.kind)
+}
+
 pub(super) fn parse_clangd_hover(hover_text: &str) -> Option<ParsedClangdHover> {
     let mut header_kind: Option<String> = None;
     let mut owner: Option<String> = None;
@@ -791,17 +868,51 @@ fn format_field_meta(f: &crate::layout::StructFieldLayout, abi: &AbiSpec) -> Str
     parts.join(" · ")
 }
 
-fn find_struct_layout_in_project(
+fn compute_single_struct_layout<L: MacroLookup + ?Sized>(
+    source: &str,
+    struct_name: &str,
+    span_lines: Option<(usize, usize)>,
+    abi: &AbiSpec,
+    defines: &L,
+) -> Option<StructLayout> {
+    // For huge CMSIS device headers (>32 KiB without `#pragma pack`), slice the exact struct
+    // range first so hovering `TIM_TypeDef` lays out 1 struct instead of 60 peripheral structs.
+    if source.len() > 32_768 && !source.contains("pragma") {
+        if let Some((s, e)) = span_lines {
+            let (slice, _) = borrow_line_window(source, s, 2, e.saturating_sub(s) + 4);
+            if let Some(hit) = compute_struct_layouts(slice, abi, defines)
+                .into_iter()
+                .find(|st| st.name == struct_name)
+            {
+                let has_unresolved_custom = hit.fields.iter().any(|f| {
+                    if f.is_padding || f.type_name.contains('*') {
+                        return false;
+                    }
+                    let clean = crate::layout::strip_c_type_qualifiers(&f.type_name);
+                    !clean.is_empty() && !is_builtin_c_type(&clean)
+                });
+                if !has_unresolved_custom {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    compute_struct_layouts(source, abi, defines)
+        .into_iter()
+        .find(|s| s.name == struct_name)
+}
+
+fn find_struct_layout_in_project<L: MacroLookup + ?Sized>(
     struct_name: &str,
     workspace_root: Option<&Path>,
     project_root: Option<&Path>,
     abi: &AbiSpec,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     extra_code: Option<&str>,
     peer_code: Option<&str>,
 ) -> Option<StructLayout> {
     for snippet in [extra_code, peer_code].into_iter().flatten() {
-        if snippet.contains(struct_name) && snippet.contains("struct") {
+        if snippet.contains(struct_name) && (snippet.contains("struct") || snippet.contains("union")) {
             if let Some(hit) = compute_struct_layouts(snippet, abi, defines)
                 .into_iter()
                 .find(|s| s.name == struct_name)
@@ -812,14 +923,72 @@ fn find_struct_layout_in_project(
     }
     let search_root = project_root.or(workspace_root)?;
     let scanned = scan_project_files(search_root);
+    let is_header = |cf: &crate::cache::CachedFile| {
+        cf.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("h")
+                    || ext.eq_ignore_ascii_case("hpp")
+                    || ext.eq_ignore_ascii_case("hh")
+                    || ext.eq_ignore_ascii_case("hxx")
+            })
+    };
+    let mut pass1_headers = Vec::new();
+    let mut pass1_sources = Vec::new();
+    let mut pass2 = Vec::new();
     for cf in scanned.files.iter() {
-        if !cf.has_struct_or_union || !cf.content.contains(struct_name) {
+        if !cf.has_struct_or_union {
             continue;
         }
-        if let Some(hit) = compute_struct_layouts(&cf.content, abi, defines)
-            .into_iter()
-            .find(|s| s.name == struct_name)
-        {
+        if cf.ast_index.get().is_some() {
+            if let Some(sym) = cached_file_index(cf).all_def_symbols.get(struct_name) {
+                if matches!(sym.kind, "struct" | "union") {
+                    if let Some(hit) = compute_single_struct_layout(
+                        &cf.content,
+                        struct_name,
+                        Some((sym.start_line, sym.end_line)),
+                        abi,
+                        defines,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+            }
+            continue;
+        }
+        if !cf.content.contains(struct_name) {
+            continue;
+        }
+        if super::file_likely_defines_symbol(&cf.content, struct_name) {
+            if is_header(cf) {
+                pass1_headers.push(cf);
+            } else {
+                pass1_sources.push(cf);
+            }
+        } else {
+            pass2.push(cf);
+        }
+    }
+    for cf in pass1_headers
+        .into_iter()
+        .chain(pass1_sources)
+        .chain(pass2)
+    {
+        let idx = cached_file_index(cf);
+        let Some(sym) = idx.all_def_symbols.get(struct_name) else {
+            continue;
+        };
+        if !matches!(sym.kind, "struct" | "union") {
+            continue;
+        }
+        if let Some(hit) = compute_single_struct_layout(
+            &cf.content,
+            struct_name,
+            Some((sym.start_line, sym.end_line)),
+            abi,
+            defines,
+        ) {
             return Some(hit);
         }
     }
@@ -833,13 +1002,13 @@ fn find_struct_layout_in_project(
 /// - Strictly layered by symbol intent: NEVER attaches struct size/padding to variable pointers, and
 ///   NEVER repeats obvious fixed-width scalar sizes (`uint16_t` -> no `2 B`, `uint32_t` -> no `4 B`).
 #[allow(clippy::too_many_arguments)]
-pub fn build_symbol_peek_info(
+pub fn build_symbol_peek_info<L: MacroLookup + ?Sized>(
     symbol_name: &str,
     definition: Option<&SymbolLocation>,
     macro_eval: Option<&MacroEvalResult>,
     hover_text: Option<&str>,
     abi: &AbiSpec,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     workspace_root: &Path,
     project_root: Option<&Path>,
     current_code: Option<&str>,
@@ -859,38 +1028,85 @@ pub fn build_symbol_peek_info(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_symbol_peek_info_in_scope(
+pub fn build_symbol_peek_info_in_scope<L: MacroLookup + ?Sized>(
     symbol_name: &str,
     definition: Option<&SymbolLocation>,
     macro_eval: Option<&MacroEvalResult>,
     hover_text: Option<&str>,
     abi: &AbiSpec,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     workspace_root: Option<&Path>,
     project_root: Option<&Path>,
     current_code: Option<&str>,
     peer_code: Option<&str>,
 ) -> Option<SymbolPeekInfo> {
-    let (def_text_owned, def_rel_line) = match definition {
-        Some(def) if !def.context_lines.is_empty() => {
-            let base = def.context_lines.first().map(|l| l.line_no).unwrap_or(1);
-            let txt = def
-                .context_lines
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let rel_ln = def.start_line.saturating_sub(base) + 1;
-            (Some(txt), Some(rel_ln))
-        }
-        Some(def) if def.origin.is_real_file() => (
-            get_or_load_file(Path::new(&def.file_path))
-                .map(|f| f.content.as_str().to_string())
-                .or_else(|| fs::read_to_string(&def.file_path).ok()),
-            Some(def.start_line),
-        ),
-        Some(_) | None => (None, None),
-    };
+    build_symbol_peek_info_with_source(
+        symbol_name,
+        definition,
+        None,
+        macro_eval,
+        hover_text,
+        abi,
+        defines,
+        workspace_root,
+        project_root,
+        current_code,
+        peer_code,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_symbol_peek_info_with_source<L: MacroLookup + ?Sized>(
+    symbol_name: &str,
+    definition: Option<&SymbolLocation>,
+    def_source_override: Option<&str>,
+    macro_eval: Option<&MacroEvalResult>,
+    hover_text: Option<&str>,
+    abi: &AbiSpec,
+    defines: &L,
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    current_code: Option<&str>,
+    peer_code: Option<&str>,
+) -> Option<SymbolPeekInfo> {
+    let cached_def_file: Option<std::sync::Arc<crate::cache::CachedFile>>;
+    let owned_def_text: Option<String>;
+
+    let (def_text, def_rel_line, def_rel_end_line): (Option<&str>, Option<usize>, Option<usize>) =
+        match definition {
+            Some(def) if !def.context_lines.is_empty() => {
+                let base = def.context_lines.first().map(|l| l.line_no).unwrap_or(1);
+                let txt = def
+                    .context_lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                owned_def_text = Some(txt);
+                let rel_start = def.start_line.saturating_sub(base) + 1;
+                let rel_end = def.end_line.saturating_sub(base) + 1;
+                (owned_def_text.as_deref(), Some(rel_start), Some(rel_end))
+            }
+            Some(def) if def_source_override.is_some() => {
+                (def_source_override, Some(def.start_line), Some(def.end_line))
+            }
+            Some(def) if def.origin.is_real_file() => {
+                cached_def_file = get_or_load_file(Path::new(&def.file_path));
+                if let Some(ref cf) = cached_def_file {
+                    (Some(cf.content.as_str()), Some(def.start_line), Some(def.end_line))
+                } else {
+                    owned_def_text = fs::read_to_string(&def.file_path).ok();
+                    (owned_def_text.as_deref(), Some(def.start_line), Some(def.end_line))
+                }
+            }
+            Some(def) if matches!(def.origin, SymbolOrigin::CurrentSnippet) => {
+                (current_code, Some(def.start_line), Some(def.end_line))
+            }
+            Some(def) if matches!(def.origin, SymbolOrigin::CurrentDocument) => {
+                (peer_code, Some(def.start_line), Some(def.end_line))
+            }
+            Some(_) | None => (None, None, None),
+        };
 
     let def_is_asm = definition.is_some_and(|d| {
         is_asm_path(Path::new(&d.rel_path))
@@ -907,11 +1123,11 @@ pub fn build_symbol_peek_info_in_scope(
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("sct"))
     });
-    let def_doc_comment = def_text_owned
-        .as_deref()
+    let def_doc_comment = def_text
         .zip(def_rel_line)
         .and_then(|(txt, ln)| {
-            extract_decl_doc_comment_with_style(txt, ln, def_is_asm || def_is_sct, def_is_asm)
+            let (win, rel_ln) = borrow_line_window(txt, ln, 24, 2);
+            extract_decl_doc_comment_with_style(win, rel_ln, def_is_asm || def_is_sct, def_is_asm)
         });
     let def_file_short = definition.and_then(|d| d.origin.peek_scope_label());
 
@@ -923,10 +1139,12 @@ pub fn build_symbol_peek_info_in_scope(
         let meta_tone = meta_right.as_ref().map(|_| "accent".to_string());
 
         let scope_label = if is_enum {
-            let enum_name = def_text_owned
-                .as_deref()
+            let enum_name = def_text
                 .zip(def_rel_line)
-                .and_then(|(txt, ln)| extract_enclosing_enum_name(txt, ln));
+                .and_then(|(txt, ln)| {
+                    let (win, rel_ln) = borrow_line_window(txt, ln, 250, 120);
+                    extract_enclosing_enum_name(win, rel_ln)
+                });
             Some(match enum_name {
                 Some(en) => format!("enum {en}"),
                 None => "enum".to_string(),
@@ -946,10 +1164,16 @@ pub fn build_symbol_peek_info_in_scope(
             let src_ln = me.source_line?;
             match &me.origin {
                 SymbolOrigin::CurrentSnippet => {
-                    current_code.and_then(|c| extract_decl_doc_comment(c, src_ln))
+                    current_code.and_then(|c| {
+                        let (win, rel_ln) = borrow_line_window(c, src_ln, 24, 2);
+                        extract_decl_doc_comment(win, rel_ln)
+                    })
                 }
                 SymbolOrigin::CurrentDocument => {
-                    peer_code.and_then(|c| extract_decl_doc_comment(c, src_ln))
+                    peer_code.and_then(|c| {
+                        let (win, rel_ln) = borrow_line_window(c, src_ln, 24, 2);
+                        extract_decl_doc_comment(win, rel_ln)
+                    })
                 }
                 SymbolOrigin::WorkspaceFile { rel_path } => {
                     let p = Path::new(rel_path);
@@ -966,7 +1190,8 @@ pub fn build_symbol_peek_info_in_scope(
                             })
                     }?;
                     let cached = get_or_load_file(&resolved)?;
-                    extract_decl_doc_comment(&cached.content, src_ln)
+                    let (win, rel_ln) = borrow_line_window(&cached.content, src_ln, 24, 2);
+                    extract_decl_doc_comment(win, rel_ln)
                 }
                 SymbolOrigin::Sysinc { .. }
                 | SymbolOrigin::Toolchain { .. }
@@ -1000,32 +1225,47 @@ pub fn build_symbol_peek_info_in_scope(
         let doc_comment = def_doc_comment.clone();
 
         if parsed.kind == "typedef" || parsed.kind == "struct" || parsed.kind == "union" {
-            if let Some(st) = def_text_owned
-                .as_deref()
-                .and_then(|txt| {
-                    compute_struct_layouts(txt, abi, defines)
-                        .into_iter()
-                        .find(|s| s.name == symbol_name)
-                })
-                .or_else(|| {
-                    find_struct_layout_in_project(
-                        symbol_name,
-                        workspace_root,
-                        project_root,
-                        abi,
-                        defines,
-                        current_code,
-                        peer_code,
-                    )
-                })
-            {
+            let def_decl_line = def_text
+                .zip(def_rel_line)
+                .and_then(|(txt, ln)| borrow_line_window(txt, ln, 0, 0).0.lines().next())
+                .unwrap_or("");
+            let maybe_struct_typedef = if parsed.kind == "typedef" {
+                parsed.signature.contains("struct")
+                    || parsed.signature.contains("union")
+                    || parsed
+                        .aka_type
+                        .as_deref()
+                        .is_some_and(|a| a.contains("struct") || a.contains("union"))
+                    || definition.is_some_and(|d| matches!(d.kind.as_str(), "struct" | "union"))
+                    || def_decl_line.contains("struct")
+                    || def_decl_line.contains("union")
+            } else {
+                true
+            };
+            let struct_hit = if maybe_struct_typedef {
+                let span_lines = def_rel_line.zip(def_rel_end_line);
+                def_text
+                    .and_then(|txt| {
+                        compute_single_struct_layout(txt, symbol_name, span_lines, abi, defines)
+                    })
+                    .or_else(|| {
+                        find_struct_layout_in_project(
+                            symbol_name,
+                            workspace_root,
+                            project_root,
+                            abi,
+                            defines,
+                            current_code,
+                            peer_code,
+                        )
+                    })
+            } else {
+                None
+            };
+            if let Some(st) = struct_hit {
                 let kw = if parsed.kind == "union" { "union" } else { "struct" };
                 let is_typedef = parsed.kind == "typedef"
-                    || def_text_owned
-                        .as_deref()
-                        .zip(def_rel_line)
-                        .and_then(|(txt, ln)| txt.lines().nth(ln.saturating_sub(1)))
-                        .is_some_and(|l| l.trim_start().starts_with("typedef"));
+                    || def_decl_line.trim_start().starts_with("typedef");
                 let sig = if is_typedef {
                     format!("typedef {kw} {}", st.name)
                 } else {
@@ -1065,12 +1305,10 @@ pub fn build_symbol_peek_info_in_scope(
                 .or(parsed.owner.clone())
                 .unwrap_or_default();
             let meta_right = if !struct_name.is_empty() {
-                def_text_owned
-                    .as_deref()
+                def_text
                     .and_then(|txt| {
-                        compute_struct_layouts(txt, abi, defines)
-                            .into_iter()
-                            .find(|s| s.name == struct_name)
+                        let span_lines = def_rel_line.map(|ln| (ln.saturating_sub(120).max(1), ln + 120));
+                        compute_single_struct_layout(txt, &struct_name, span_lines, abi, defines)
                     })
                     .or_else(|| {
                         find_struct_layout_in_project(
@@ -1094,6 +1332,7 @@ pub fn build_symbol_peek_info_in_scope(
             };
             let sub_type = resolve_hidden_typedef_sub_type(
                 parsed.aka_type.as_deref(),
+                true,
                 &parsed.signature,
                 symbol_name,
                 workspace_root,
@@ -1114,10 +1353,19 @@ pub fn build_symbol_peek_info_in_scope(
         }
 
         if matches!(parsed.kind.as_str(), "param" | "local" | "global") {
-            let ast_details = def_text_owned
-                .as_deref()
+            let ast_details = def_text
                 .zip(def_rel_line)
-                .map(|(txt, ln)| inspect_var_decl_ast(txt, symbol_name, ln))
+                .map(|(txt, ln)| {
+                    if parsed.kind == "global" {
+                        let (win, rel_ln) = borrow_line_window(txt, ln, 16, 16);
+                        inspect_var_decl_ast(win, symbol_name, rel_ln)
+                    } else if txt.len() > 32_768 {
+                        let (win, rel_ln) = borrow_line_window(txt, ln, 300, 30);
+                        inspect_var_decl_ast(win, symbol_name, rel_ln)
+                    } else {
+                        inspect_var_decl_ast(txt, symbol_name, ln)
+                    }
+                })
                 .unwrap_or_default();
 
             let signature = if matches!(parsed.kind.as_str(), "local" | "global")
@@ -1132,6 +1380,7 @@ pub fn build_symbol_peek_info_in_scope(
             let enclosing_fn = parsed.owner.clone().or(ast_details.enclosing_fn);
             let sub_type = resolve_hidden_typedef_sub_type(
                 parsed.aka_type.as_deref(),
+                true,
                 &signature,
                 symbol_name,
                 workspace_root,
@@ -1229,13 +1478,9 @@ pub fn build_symbol_peek_info_in_scope(
             };
             let sig = clean_sig(&def.signature);
             let eval_info = if def_is_ld || def.kind == "region" {
-                def_text_owned
-                    .as_deref()
-                    .and_then(|txt| eval_linker_symbol_info(txt, &def.name))
+                def_text.and_then(|txt| eval_linker_symbol_info(txt, &def.name))
             } else if def.kind == "macro" {
-                def_text_owned
-                    .as_deref()
-                    .and_then(|txt| eval_asm_constant_info(txt, &def.name))
+                def_text.and_then(|txt| eval_asm_constant_info(txt, &def.name))
             } else {
                 None
             };
@@ -1292,12 +1537,10 @@ pub fn build_symbol_peek_info_in_scope(
     let def = definition?;
     match def.kind.as_str() {
         "struct" | "union" => {
-            let layout = def_text_owned
-                .as_deref()
+            let span_lines = def_rel_line.zip(def_rel_end_line);
+            let layout = def_text
                 .and_then(|txt| {
-                    compute_struct_layouts(txt, abi, defines)
-                        .into_iter()
-                        .find(|s| s.name == def.name)
+                    compute_single_struct_layout(txt, &def.name, span_lines, abi, defines)
                 })
                 .or_else(|| {
                     find_struct_layout_in_project(
@@ -1342,12 +1585,10 @@ pub fn build_symbol_peek_info_in_scope(
             let sig = strip_decl_initializer(&def.signature);
             let sig = if sig.is_empty() { def.name.clone() } else { sig };
             let meta_right = if !struct_name.is_empty() {
-                def_text_owned
-                    .as_deref()
+                def_text
                     .and_then(|txt| {
-                        compute_struct_layouts(txt, abi, defines)
-                            .into_iter()
-                            .find(|s| s.name == struct_name)
+                        let span_lines = def_rel_line.map(|ln| (ln.saturating_sub(120).max(1), ln + 120));
+                        compute_single_struct_layout(txt, struct_name, span_lines, abi, defines)
                     })
                     .or_else(|| {
                         find_struct_layout_in_project(
@@ -1371,6 +1612,7 @@ pub fn build_symbol_peek_info_in_scope(
             };
             let sub_type = resolve_hidden_typedef_sub_type(
                 None,
+                false,
                 &sig,
                 field_name,
                 workspace_root,
@@ -1394,10 +1636,19 @@ pub fn build_symbol_peek_info_in_scope(
             })
         }
         "local" | "parameter" | "variable" => {
-            let ast_details = def_text_owned
-                .as_deref()
+            let ast_details = def_text
                 .zip(def_rel_line)
-                .map(|(txt, ln)| inspect_var_decl_ast(txt, &def.name, ln))
+                .map(|(txt, ln)| {
+                    if def.kind == "variable" {
+                        let (win, rel_ln) = borrow_line_window(txt, ln, 16, 16);
+                        inspect_var_decl_ast(win, &def.name, rel_ln)
+                    } else if txt.len() > 32_768 {
+                        let (win, rel_ln) = borrow_line_window(txt, ln, 300, 30);
+                        inspect_var_decl_ast(win, &def.name, rel_ln)
+                    } else {
+                        inspect_var_decl_ast(txt, &def.name, ln)
+                    }
+                })
                 .unwrap_or_default();
 
             let is_param = def.kind == "parameter" || ast_details.is_param;
@@ -1416,6 +1667,7 @@ pub fn build_symbol_peek_info_in_scope(
             let sig = if sig.is_empty() { def.name.clone() } else { sig };
             let sub_type = resolve_hidden_typedef_sub_type(
                 None,
+                false,
                 &sig,
                 &def.name,
                 workspace_root,

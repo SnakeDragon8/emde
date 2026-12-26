@@ -91,14 +91,46 @@ pub fn record_snapshot(
     reason: &str,
 ) -> Result<Option<HistoryEntry>> {
     let dir = doc_history_dir(workspace_root, doc_key)?;
-    let content_hash = hash_content(content);
-
-    // Collect existing snapshot filenames once (sorted oldest -> newest by timestamp ID)
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
         .filter_map(|e| e.ok().map(|x| x.path()))
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
         .collect();
     files.sort();
+    record_snapshot_in_dir(&dir, &mut files, doc_key, content, reason)
+}
+
+/// Record a pre-save -> post-save snapshot pair in a single directory scan (`read_dir` + `sort` once),
+/// preserving exact history deduplication semantics while halving filesystem metadata overhead on save.
+pub fn record_save_transition(
+    workspace_root: &Path,
+    doc_key: &str,
+    previous: Option<&str>,
+    current: &str,
+) -> Result<()> {
+    let dir = doc_history_dir(workspace_root, doc_key)?;
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+
+    if let Some(prev) = previous {
+        if prev != current {
+            let _ = record_snapshot_in_dir(&dir, &mut files, doc_key, prev, "save");
+        }
+    }
+    let _ = record_snapshot_in_dir(&dir, &mut files, doc_key, current, "save");
+    Ok(())
+}
+
+fn record_snapshot_in_dir(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    doc_key: &str,
+    content: &str,
+    reason: &str,
+) -> Result<Option<HistoryEntry>> {
+    let content_hash = hash_content(content);
 
     // Check only the latest snapshot for deduplication (0 full-file reads on standard filenames!)
     if let Some(latest_path) = files.last() {
@@ -166,6 +198,7 @@ pub fn record_snapshot(
         for old in &files[..to_remove] {
             let _ = fs::remove_file(old);
         }
+        files.drain(..to_remove);
     }
 
     Ok(Some(entry))

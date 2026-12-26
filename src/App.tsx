@@ -18,7 +18,8 @@ import { StatusBar } from "@/layout/StatusBar";
 import { ToastHost } from "@/layout/ToastHost";
 import { ContextMenu } from "@/layout/ContextMenu";
 import { FindBar } from "@/layout/FindBar";
-import type { LightboxImage } from "@/layout/ImageLightbox";
+import type { LightboxImage, LightboxSvgDiagram } from "@/layout/ImageLightbox";
+import type { AnnotationStudioRequest } from "@/layout/AnnotationStudioModal";
 import { CloseConfirmModal, type CloseConfirmState } from "@/layout/CloseConfirmModal";
 import {
   ProseMirrorEditor,
@@ -52,6 +53,9 @@ const HunkReviewModal = React.lazy(async () => ({
 }));
 const ImageLightbox = React.lazy(async () => ({
   default: (await import("@/layout/ImageLightbox")).ImageLightbox,
+}));
+const AnnotationStudioModal = React.lazy(async () => ({
+  default: (await import("@/layout/AnnotationStudioModal")).AnnotationStudioModal,
 }));
 const DesktopIntegrationModal = React.lazy(async () => ({
   default: (await import("@/layout/DesktopIntegrationModal")).DesktopIntegrationModal,
@@ -103,6 +107,7 @@ export const App: React.FC = () => {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
+  const [annotationStudio, setAnnotationStudio] = useState<AnnotationStudioRequest | null>(null);
   const [desktopModalOpen, setDesktopModalOpen] = useState(false);
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmState | null>(null);
 
@@ -151,6 +156,7 @@ export const App: React.FC = () => {
     sourceScroller,
     docScrollRef,
     editorHandleRef,
+    sourceHandleRef,
     pendingExternalRef,
     lastDiskMtimeRef,
     onWorkspaceResetRef,
@@ -240,6 +246,7 @@ export const App: React.FC = () => {
 
   const inspector = useSymbolInspector({
     viewMode,
+    rightSidebarOpen,
     selection,
     sourceFile: isSourceFile ? activeTab : null,
     setSelection,
@@ -272,8 +279,10 @@ export const App: React.FC = () => {
     handleContextBack,
     handleContextForward,
     handleContextJumpIndex,
+    handleCloseContextIndex,
     handleClearContext,
     handleOpenStructLayout,
+    handleInspectSvdRegister,
     resetForWorkspaceSwitch,
   } = inspector;
 
@@ -370,10 +379,17 @@ export const App: React.FC = () => {
     setSelection({ kind: "none" });
   }, [activeTabId, editorMode, isSourceFile]);
 
-  // Outline scroll-spy
+  // Outline scroll-spy: read committed outline via ref so typing above headings
+  // never re-binds scroll listeners or triggers synchronous forced reflows.
+  const outlineRef = useRef<OutlineItem[]>(outline);
+  useLayoutEffect(() => {
+    outlineRef.current = outline;
+  }, [outline]);
+  const outlineCount = outline.length;
+
   useEffect(() => {
     const container = docScrollRef.current;
-    if (!container || editorMode !== "wysiwyg" || outline.length === 0) return;
+    if (!container || editorMode !== "wysiwyg" || outlineCount === 0) return;
 
     let rafId = 0;
     const selector = ".ProseMirror :is(h1,h2,h3,h4,h5,h6)";
@@ -381,6 +397,11 @@ export const App: React.FC = () => {
     const syncActiveHeading = () => {
       rafId = 0;
       if (Date.now() < outlineLockUntilRef.current) return;
+      const curOutline = outlineRef.current;
+      if (curOutline.length === 0) return;
+      if (headings.length !== curOutline.length) {
+        headings = container.querySelectorAll(selector);
+      }
       const topEdge = container.getBoundingClientRect().top + 96;
       let lo = 0;
       let hi = headings.length;
@@ -396,8 +417,8 @@ export const App: React.FC = () => {
         else hi = mid;
       }
       const activeIdx = Math.max(0, lo - 1);
-      const item = outline[activeIdx];
-      if (item) setActiveOutlineId(item.id);
+      const item = curOutline[activeIdx];
+      if (item) setActiveOutlineId((prev) => (prev === item.id ? prev : item.id));
     };
 
     const onScroll = () => {
@@ -410,11 +431,12 @@ export const App: React.FC = () => {
       if (rafId) cancelAnimationFrame(rafId);
       container.removeEventListener("scroll", onScroll);
     };
-  }, [outline, editorMode, activeTab?.relPath]);
+  }, [outlineCount, editorMode, activeTab?.relPath]);
 
   const handleToggleEditorMode = useCallback(() => {
     if (isSourceFile) return;
     editorHandleRef.current?.flushPendingChanges();
+    sourceHandleRef.current?.flushPendingChanges();
     setEditorMode((m) => (m === "wysiwyg" ? "source" : "wysiwyg"));
   }, [isSourceFile, setEditorMode]);
 
@@ -566,6 +588,122 @@ export const App: React.FC = () => {
     void handleSaveAs();
   }, [handleSaveAs]);
 
+  const handleMountSvdFile = useCallback(() => {
+    void (async () => {
+      try {
+        const picked = await bridge.openSvdDialog();
+        if (!picked) return;
+        const chips = await bridge.mountSvdFile(picked);
+        const active = chips.find((c) => c.isActive) ?? chips[chips.length - 1];
+        pushToast(
+          active
+            ? `已挂载 SVD：${active.chipName}（${active.peripheralCount} 外设）`
+            : "已挂载 SVD 文件",
+          { tone: "success" }
+        );
+      } catch (err) {
+        pushToast(`挂载 SVD 失败：${String(err)}`, { tone: "warning" });
+      }
+    })();
+  }, [pushToast]);
+
+  const handleGenerateAgentRules = useCallback(
+    (target: "agentsMd" | "claudeMd" | "cursorRule") => {
+      void (async () => {
+        try {
+          const res = await bridge.generateAgentRules(target);
+          void bridge.listWorkspaceTree().then(setTree).catch(() => {});
+          pushToast(
+            res.updatedExisting
+              ? `已更新 EMDE 协作规则：${res.relPath}`
+              : `已写入 EMDE 协作规则：${res.relPath}`,
+            { tone: "success" }
+          );
+        } catch (err) {
+          pushToast(`生成协作规则失败：${String(err)}`, { tone: "warning" });
+        }
+      })();
+    },
+    [pushToast, setTree]
+  );
+
+  const handleExportInteractiveHtml = useCallback(() => {
+    const cur = activeTabRef.current;
+    if (!cur) return;
+    void (async () => {
+      try {
+        const stem = cur.name.replace(/\.(md|markdown|mdown|mkd)$/i, "") || "document";
+        const outputPath = await bridge.saveHtmlDialog(`${stem}.html`);
+        if (!outputPath) return;
+
+        // Pre-render any Mermaid fences with exact 0-based fenceIndex matching ViewerApp & Rust exporter
+        const stripped = cur.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+        const lines = stripped.split(/\r?\n/);
+        const mermaidBlocks: Array<{ key: string; code: string }> = [];
+        let fenceIdx = 0;
+        for (let i = 0; i < lines.length; ) {
+          const t = lines[i].trimStart();
+          if (t.startsWith("```") || t.startsWith("~~~")) {
+            const ch = t[0];
+            let fLen = 0;
+            while (fLen < t.length && t[fLen] === ch) fLen++;
+            const lang = (t.slice(fLen).trim().split(/\s+/)[0] || "").toLowerCase();
+            i++;
+            const buf: string[] = [];
+            while (i < lines.length) {
+              const lt = lines[i].trimStart();
+              let cLen = 0;
+              while (cLen < lt.length && lt[cLen] === ch) cLen++;
+              if (cLen >= fLen && lt.slice(cLen).trim() === "") {
+                i++;
+                break;
+              }
+              buf.push(lines[i]);
+              i++;
+            }
+            if (lang === "mermaid") {
+              mermaidBlocks.push({ key: String(fenceIdx), code: buf.join("\n") });
+            }
+            fenceIdx++;
+          } else {
+            i++;
+          }
+        }
+
+        const mermaidSvgs: Record<string, string> = {};
+        if (mermaidBlocks.length > 0) {
+          try {
+            const { renderMermaidToSvg } = await import("@/codeblock/mermaidPreview");
+            for (const blk of mermaidBlocks) {
+              try {
+                mermaidSvgs[blk.key] = await renderMermaidToSvg(blk.code, theme);
+              } catch {
+                // Skip invalid mermaid block without aborting HTML export
+              }
+            }
+          } catch {
+            // Mermaid chunk unavailable
+          }
+        }
+
+        const res = await bridge.exportInteractiveHtml({
+          markdown: cur.content,
+          title: stem,
+          theme,
+          docPath: cur.isUntitled ? null : cur.externalPath ?? cur.relPath,
+          outputPath,
+          mermaidSvgs,
+        });
+        const kb = Math.max(1, Math.round(res.bytesWritten / 1024));
+        const warnSuffix =
+          res.warnings.length > 0 ? `（含 ${res.warnings.length} 条提示）` : "";
+        pushToast(`已导出单文件交互式 HTML（${kb} KB）${warnSuffix}`, { tone: "success" });
+      } catch (err) {
+        pushToast(`导出交互式 HTML 失败：${String(err)}`, { tone: "warning" });
+      }
+    })();
+  }, [activeTabRef, pushToast, theme]);
+
   const paletteCommands = useMemo<PaletteCommand[]>(
     () =>
       !paletteOpen
@@ -591,6 +729,9 @@ export const App: React.FC = () => {
                 ? () => handleRevealInExplorer(activeTab.externalPath ?? activeTab.relPath)
                 : undefined,
             onOpenDesktopIntegration: () => setDesktopModalOpen(true),
+            onMountSvdFile: handleMountSvdFile,
+            onGenerateAgentRules: handleGenerateAgentRules,
+            onExportInteractiveHtml: activeTab ? handleExportInteractiveHtml : undefined,
             onToggleFullscreen: handleToggleFullscreen,
             onPrint: () => void handlePrint(),
             onOpenFind: handleOpenFind,
@@ -660,6 +801,9 @@ export const App: React.FC = () => {
       handleReopenClosedTab,
       handleSave,
       handleSaveAs,
+      handleMountSvdFile,
+      handleGenerateAgentRules,
+      handleExportInteractiveHtml,
       handleRevealInExplorer,
       handleToggleFullscreen,
       handlePrint,
@@ -721,11 +865,49 @@ export const App: React.FC = () => {
       alt: string,
       rawSrc?: string,
       adaptKey?: string,
-      asciiDiagram?: { code: string; title?: string }
+      asciiDiagram?: { code: string; title?: string },
+      svgDiagram?: LightboxSvgDiagram
     ) => {
-      setLightboxImage({ src, alt, rawSrc, adaptKey, asciiDiagram });
+      setLightboxImage({ src, alt, rawSrc, adaptKey, asciiDiagram, svgDiagram });
     },
     []
+  );
+
+  const handleAnnotateImage = useCallback(
+    (pos: number, rawSrc: string, alt: string) => {
+      const curTab = activeTabRef.current;
+      const docPath = curTab && !curTab.isUntitled ? curTab.relPath : null;
+      void (async () => {
+        try {
+          const created = await bridge.createAnnotationForImage(docPath, rawSrc, alt);
+          editorHandleRef.current?.replaceImageWithAnnotationEmbed(
+            pos,
+            created.markdownSrc,
+            alt,
+            created.annFileName
+          );
+          const baseImageUrl = bridge.resolveAssetUrl("", created.loaded.baseImageRelPath);
+          setAnnotationStudio({
+            title: alt || created.annFileName,
+            baseImageUrl,
+            doc: created.loaded.doc,
+            onSave: async (nextDoc, pngBase64) => {
+              await bridge.saveAnnotationSidecar({
+                currentDocPath: docPath,
+                imgSrc: created.markdownSrc,
+                annParam: created.annFileName,
+                doc: nextDoc,
+                pngBase64,
+              });
+              pushToast(`已保存标注并合成静态图：${created.annFileName}`, { tone: "success" });
+            },
+          });
+        } catch (err) {
+          pushToast(`创建分层标注失败：${String(err)}`, { tone: "warning" });
+        }
+      })();
+    },
+    [pushToast]
   );
 
   const pendingHeadingFragmentRef = useRef<{ relPath: string; fragment: string } | null>(null);
@@ -950,6 +1132,11 @@ export const App: React.FC = () => {
     ]
   );
 
+  const openDocKeys = useMemo(
+    () => tabHeaders.map((t) => (t.isUntitled ? t.id : t.relPath)),
+    [tabHeaders]
+  );
+
   const focusedStructTarget = structSourcePref === "context" ? ctxFocusTarget : null;
   const inspectorWorkbench = useMemo<InspectorWorkbenchData>(
     () => ({
@@ -988,6 +1175,7 @@ export const App: React.FC = () => {
       onContextBack: handleContextBack,
       onContextForward: handleContextForward,
       onContextJumpIndex: handleContextJumpIndex,
+      onCloseContextIndex: handleCloseContextIndex,
       onClearContext: handleClearContext,
       onRefreshProofread: handleRefreshProofread,
       onJumpIssueLine: handleJumpIssueLine,
@@ -1009,6 +1197,7 @@ export const App: React.FC = () => {
       handleContextBack,
       handleContextForward,
       handleContextJumpIndex,
+      handleCloseContextIndex,
       handleClearContext,
       handleRefreshProofread,
       handleJumpIssueLine,
@@ -1066,6 +1255,7 @@ export const App: React.FC = () => {
         onResetFontSize={handleResetFontSize}
         onSaveDocument={handleSaveCommand}
         onPrintDocument={handlePrint}
+        onExportInteractiveHtml={handleExportInteractiveHtml}
         onOpenFind={handleOpenFind}
         onOpenHistory={handleOpenHistory}
         autoSaveEnabled={autoSaveEnabled}
@@ -1250,62 +1440,74 @@ export const App: React.FC = () => {
                 </div>
               )}
             </div>
-          ) : editorMode === "wysiwyg" ? (
-            <div className="emde-document-scroll" ref={docScrollRef}>
-              <ProseMirrorEditor
-                key={root}
-                docKey={activeTab.isUntitled ? activeTab.id : activeTab.relPath}
-                markdown={activeTab.content}
-                viewMode={viewMode}
-                theme={theme}
-                f8Highlights={f8Highlights}
-                anchorChecks={anchorChecks}
-                onChange={handleDocChange}
-                onOutlineChange={setOutline}
-                onSelectInspector={handleSelectInspector}
-                onToggleF8Term={handleToggleF8Term}
-                onClearAllF8={handleClearAllF8}
-                onOpenContextMenu={handleOpenContextMenu}
-                onPickImage={handlePickImage}
-                onPasteImage={handlePasteImage}
-                onLargeHtmlPasted={handleLargeHtmlPasted}
-                onHexDumpPasted={handleHexDumpPasted}
-                onExtractDiagram={handleExtractDiagram}
-                onOpenLightbox={handleOpenLightbox}
-                onOpenLink={handleOpenMarkdownLink}
-                onOpenSymbolContext={handleOpenSymbolContext}
-                onFindReferences={findReferences}
-                onTrackSymbol={handleTrackSymbolStable}
-                onOpenStructLayout={handleOpenStructLayout}
-                onAnchorSynced={handleAnchorSynced}
-                onHistoryApplied={dismissUndoToasts}
-                editorRef={editorHandleRef}
-              />
-            </div>
           ) : (
             <>
-              {!isSourceFile && <pre className="emde-print-source">{activeTab.content}</pre>}
-              <React.Suspense fallback={null}>
-                <SourceEditor
-                  onScroller={setSourceScroller}
+              <div
+                className="emde-document-scroll"
+                ref={docScrollRef}
+                style={editorMode === "wysiwyg" ? undefined : { display: "none" }}
+              >
+                <ProseMirrorEditor
                   key={root}
+                  active={editorMode === "wysiwyg"}
+                  openDocKeys={openDocKeys}
                   docKey={activeTab.isUntitled ? activeTab.id : activeTab.relPath}
-                  value={activeTab.content}
-                  language={fileLanguage(activeTab.relPath)}
-                  histories={histories}
-                  wrapped={wrapped}
-                  onToggleWrap={toggleWrap}
+                  markdown={activeTab.content}
                   viewMode={viewMode}
+                  theme={theme}
                   f8Highlights={f8Highlights}
+                  anchorChecks={anchorChecks}
+                  onChange={handleDocChange}
+                  onOutlineChange={setOutline}
+                  onSelectInspector={handleSelectInspector}
                   onToggleF8Term={handleToggleF8Term}
                   onClearAllF8={handleClearAllF8}
+                  onOpenContextMenu={handleOpenContextMenu}
+                  onPickImage={handlePickImage}
+                  onPasteImage={handlePasteImage}
+                  onLargeHtmlPasted={handleLargeHtmlPasted}
+                  onHexDumpPasted={handleHexDumpPasted}
+                  onExtractDiagram={handleExtractDiagram}
+                  onOpenLightbox={handleOpenLightbox}
+                  onOpenLink={handleOpenMarkdownLink}
                   onOpenSymbolContext={handleOpenSymbolContext}
                   onFindReferences={findReferences}
-                  onChange={handleDocChange}
-                  onOpenContextMenu={handleOpenContextMenu}
-                  editorRef={sourceHandleRef}
+                  onTrackSymbol={handleTrackSymbolStable}
+                  onOpenStructLayout={handleOpenStructLayout}
+                  onOpenAnnotationStudio={setAnnotationStudio}
+                  onAnnotateImage={handleAnnotateImage}
+                  onInspectSvdReg={handleInspectSvdRegister}
+                  onAnchorSynced={handleAnchorSynced}
+                  onHistoryApplied={dismissUndoToasts}
+                  editorRef={editorHandleRef}
                 />
-              </React.Suspense>
+              </div>
+              {editorMode !== "wysiwyg" && (
+                <>
+                  {!isSourceFile && <pre className="emde-print-source">{activeTab.content}</pre>}
+                  <React.Suspense fallback={null}>
+                    <SourceEditor
+                      onScroller={setSourceScroller}
+                      key={root}
+                      docKey={activeTab.isUntitled ? activeTab.id : activeTab.relPath}
+                      value={activeTab.content}
+                      language={fileLanguage(activeTab.relPath)}
+                      histories={histories}
+                      wrapped={wrapped}
+                      onToggleWrap={toggleWrap}
+                      viewMode={viewMode}
+                      f8Highlights={f8Highlights}
+                      onToggleF8Term={handleToggleF8Term}
+                      onClearAllF8={handleClearAllF8}
+                      onOpenSymbolContext={handleOpenSymbolContext}
+                      onFindReferences={findReferences}
+                      onChange={handleDocChange}
+                      onOpenContextMenu={handleOpenContextMenu}
+                      editorRef={sourceHandleRef}
+                    />
+                  </React.Suspense>
+                </>
+              )}
             </>
           )}
         </main>
@@ -1385,6 +1587,15 @@ export const App: React.FC = () => {
             image={lightboxImage}
             theme={theme}
             onClose={() => setLightboxImage(null)}
+          />
+        </React.Suspense>
+      )}
+
+      {annotationStudio && (
+        <React.Suspense fallback={null}>
+          <AnnotationStudioModal
+            request={annotationStudio}
+            onClose={() => setAnnotationStudio(null)}
           />
         </React.Suspense>
       )}

@@ -38,6 +38,7 @@ describe("Flagship Showcase Project Markdown Roundtrip & Assets", () => {
       "docs/02-can-protocol-and-memory.md",
       "docs/03-bringup-and-proofread.md",
       "docs/04-embedded-languages-and-sandbox.md",
+      "docs/06-hardware-debug-workbench.md",
     ]) {
       const raw = files.get(mdPath)!;
       const { doc, ctx } = parseMarkdownToDoc(raw);

@@ -25,6 +25,10 @@ const MIRROR_STYLE_PROPS: Array<keyof CSSStyleDeclaration> = [
   "paddingLeft",
   "fontStyle",
   "fontVariant",
+  "fontVariantLigatures",
+  "fontVariantNumeric",
+  "fontFeatureSettings",
+  "fontKerning",
   "fontWeight",
   "fontStretch",
   "fontSize",
@@ -33,6 +37,7 @@ const MIRROR_STYLE_PROPS: Array<keyof CSSStyleDeclaration> = [
   "textAlign",
   "textTransform",
   "textIndent",
+  "textRendering",
   "letterSpacing",
   "wordSpacing",
   "tabSize",
@@ -119,6 +124,8 @@ class InputCaretController {
     document.addEventListener("mousedown", this.onPointer, true);
     document.addEventListener("mouseup", this.onPointer, true);
     document.addEventListener("scroll", this.onScroll, true);
+    document.addEventListener("animationend", this.onLayoutMotionEnd, true);
+    document.addEventListener("transitionend", this.onLayoutMotionEnd, true);
     window.addEventListener("resize", this.onScroll, { passive: true });
     window.addEventListener("focus", this.onWindowFocus);
     window.addEventListener("blur", this.onWindowBlur);
@@ -171,6 +178,8 @@ class InputCaretController {
     document.removeEventListener("mousedown", this.onPointer, true);
     document.removeEventListener("mouseup", this.onPointer, true);
     document.removeEventListener("scroll", this.onScroll, true);
+    document.removeEventListener("animationend", this.onLayoutMotionEnd, true);
+    document.removeEventListener("transitionend", this.onLayoutMotionEnd, true);
     window.removeEventListener("resize", this.onScroll);
     window.removeEventListener("focus", this.onWindowFocus);
     window.removeEventListener("blur", this.onWindowBlur);
@@ -283,15 +292,24 @@ class InputCaretController {
     }
   }
 
+  private activeCmEditor: HTMLElement | null = null;
+
   private markTyping() {
     if (!this.caretEl) return;
     this.caretEl.classList.add("is-moving");
-    document.documentElement.classList.add("emde-caret-moving");
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const cmEl = activeEl?.closest<HTMLElement>(".cm-editor") ?? null;
+    if (this.activeCmEditor && this.activeCmEditor !== cmEl) {
+      this.activeCmEditor.classList.remove("emde-cm-caret-moving");
+    }
+    this.activeCmEditor = cmEl;
+    cmEl?.classList.add("emde-cm-caret-moving");
     if (this.movingTimer !== null) window.clearTimeout(this.movingTimer);
     this.movingTimer = window.setTimeout(() => {
       this.movingTimer = null;
       this.caretEl?.classList.remove("is-moving");
-      document.documentElement.classList.remove("emde-caret-moving");
+      this.activeCmEditor?.classList.remove("emde-cm-caret-moving");
+      this.activeCmEditor = null;
     }, 420);
   }
 
@@ -375,7 +393,8 @@ class InputCaretController {
       window.clearTimeout(this.movingTimer);
       this.movingTimer = null;
     }
-    document.documentElement.classList.remove("emde-caret-moving");
+    this.activeCmEditor?.classList.remove("emde-cm-caret-moving");
+    this.activeCmEditor = null;
     if (this.caretEl) {
       this.caretEl.classList.remove("is-visible", "is-moving");
     }
@@ -591,11 +610,30 @@ class InputCaretController {
     this.scheduleSettledSnap();
   };
 
+  private onLayoutMotionEnd = (event: Event) => {
+    const host = this.activeHost;
+    if (!host || !host.isConnected) return;
+    const target = event.target as Node | null;
+    if (target && (target === host || target.contains(host))) {
+      this.scheduleUpdate(true);
+    }
+  };
+
   private onScroll = (event: Event) => {
-    if (event.type === "scroll" && !this.activeHost) {
-      // The caret may be outside the viewport while its editor still has focus.
-      const active = document.activeElement;
-      if (!active || active === document.body || active.closest(".cm-editor")) return;
+    if (event.type === "scroll") {
+      const host =
+        this.activeHost ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      if (!host || host === document.body || host.closest(".cm-editor")) return;
+      const target = event.target;
+      // Ignore scroll events from unrelated containers (sidebar, inspector, nested viewers)
+      if (
+        target instanceof Node &&
+        target !== document &&
+        target !== host &&
+        !target.contains(host)
+      ) {
+        return;
+      }
     }
     this.scheduleUpdate(true);
   };
@@ -663,6 +701,9 @@ class InputCaretController {
     const scaleY = layoutH > 0 ? rect.height / layoutH : 1;
 
     const mirror = this.getOrCreateMirror();
+    // CSS ignores `border*Width` unless `borderStyle` is non-none; without this the mirror loses
+    // `borderLeftWidth` and shifts single-line `<input>` carets left by the border thickness.
+    mirror.style.borderStyle = "solid";
     for (const prop of MIRROR_STYLE_PROPS) {
       (mirror.style as unknown as Record<string, string>)[prop as string] = cs[prop] as string;
     }
@@ -692,10 +733,23 @@ class InputCaretController {
       : fontSize * 1.25) * scaleY;
 
     const relLeft = (markerRect.left - mirrorRect.left - el.scrollLeft) * scaleX;
-    const relTop = (markerRect.top - mirrorRect.top - el.scrollTop) * scaleY;
-
     const left = rect.left + relLeft;
-    const top = rect.top + relTop + Math.max(0, (markerRect.height * scaleY - height) / 2);
+
+    let top: number;
+    if (isInput) {
+      // Chromium vertically centers single-line `<input>` text inside its content box regardless
+      // of `paddingTop`, whereas a `<div>` mirror places text flush at `borderTop + paddingTop`.
+      const contentTop =
+        (Number.parseFloat(cs.borderTopWidth) || 0) + (Number.parseFloat(cs.paddingTop) || 0);
+      const contentBottom =
+        (Number.parseFloat(cs.borderBottomWidth) || 0) + (Number.parseFloat(cs.paddingBottom) || 0);
+      const innerH = Math.max(0, layoutH - contentTop - contentBottom);
+      const caretUnscaledH = scaleY > 0 ? height / scaleY : height;
+      top = rect.top + (contentTop + Math.max(0, (innerH - caretUnscaledH) / 2)) * scaleY;
+    } else {
+      const relTop = (markerRect.top - mirrorRect.top - el.scrollTop) * scaleY;
+      top = rect.top + relTop + Math.max(0, (markerRect.height * scaleY - height) / 2);
+    }
 
     // Ensure caret stays strictly inside visible input bounds
     if (
@@ -714,7 +768,7 @@ class InputCaretController {
   private measureProseMirrorCaret(
     pm: HTMLElement
   ): { left: number; top: number; height: number; charWidth: number } | null {
-    if (pm.querySelector(".emde-chip-selected")) return null;
+    if (pm.dataset.hasChipSelected === "1") return null;
 
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;

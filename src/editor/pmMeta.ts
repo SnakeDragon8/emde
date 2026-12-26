@@ -12,7 +12,7 @@ export function extractOutline(doc: PMNode): OutlineItem[] {
   doc.descendants((node, pos) => {
     if (node.type === emdeSchema.nodes.heading) {
       items.push({
-        id: `h-${idx++}-${pos}`,
+        id: `h-${idx++}`,
         level: Number(node.attrs.level) || 1,
         text: node.textContent.trim() || "—",
         pos,

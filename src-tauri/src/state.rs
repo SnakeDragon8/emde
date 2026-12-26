@@ -4,11 +4,12 @@ use emde_code::project::{ensure_compile_database, ensure_shared_sysinc_dir, Proj
 use emde_core::fs::{canonical_normalized, path_starts_with_norm};
 use emde_core::watcher::WorkspaceWatcher;
 use emde_core::workspace::WorkspaceConfig;
+use emde_hw::svd::SvdRegistry;
 use emde_hw::{HwEngineStatus, SvdIndexState};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use tauri::{AppHandle, Manager};
 
 /// Bounded binary source handle store supporting Phase 3 >64 KB Hex/SVD/VCD raw-byte slicing
@@ -87,7 +88,9 @@ pub struct AppState {
     /// async background workers (Watcher, compile_info, clangd, future SVD indexer) never commit.
     pub workspace_epoch: AtomicU64,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
-    pub compile_info: Mutex<Option<ProjectCompileInfo>>,
+    /// Normalized workspace/project roots currently registered with `emde_code::cache::register_watched_root`.
+    pub watched_code_roots: Mutex<Vec<PathBuf>>,
+    pub compile_info: Mutex<Option<Arc<ProjectCompileInfo>>>,
     /// Serializes cold compile-database generation so parallel first-paint IPCs don't stampede disk scans.
     pub compile_info_lock: Mutex<()>,
     pub clangd: Mutex<Option<Arc<ClangdClient>>>,
@@ -111,6 +114,11 @@ pub struct AppState {
     pub hw_status: Mutex<Option<HwEngineStatus>>,
     /// Phase 3 reserved SVD peripheral/register index slot gated by `workspace_epoch`.
     pub svd_index: Mutex<SvdIndexState>,
+    /// Phase 3.2 full multi-chip CMSIS-SVD register registry gated by `workspace_epoch` (`RwLock`
+    /// so read-heavy hover/chip-list paths never serialize behind slow XML parsing).
+    pub svd_registry: RwLock<SvdRegistry>,
+    /// Serializes cold SVD discovery & XML parsing outside `svd_registry.write()`.
+    pub svd_load_lock: Mutex<()>,
 }
 
 #[inline]
@@ -281,20 +289,20 @@ pub fn ensure_compile_info_cached(
     ws_root: &Path,
     cfg: &WorkspaceConfig,
     state: &AppState,
-) -> ProjectCompileInfo {
+) -> Arc<ProjectCompileInfo> {
     let epoch = current_epoch(state);
     if let Ok(guard) = state.compile_info.lock() {
         if let Some(ref info) = *guard {
-            return info.clone();
+            return Arc::clone(info);
         }
     }
     let _build_guard = state.compile_info_lock.lock().ok();
     if current_epoch(state) != epoch {
-        return ProjectCompileInfo::default();
+        return Arc::new(ProjectCompileInfo::default());
     }
     if let Ok(guard) = state.compile_info.lock() {
         if let Some(ref info) = *guard {
-            return info.clone();
+            return Arc::clone(info);
         }
     }
     let proj_root = resolve_project_root(ws_root, cfg);
@@ -309,12 +317,17 @@ pub fn ensure_compile_info_cached(
     info.default_headers = code_cfg
         .map(|c| c.default_headers.clone())
         .unwrap_or_default();
+    info.exclude_dirs = code_cfg
+        .map(|c| c.exclude_dirs.clone())
+        .unwrap_or_default();
+    info.virtual_default_headers = code_cfg.and_then(|c| c.virtual_default_headers);
+    let shared = Arc::new(info);
     if current_epoch(state) == epoch {
         if let Ok(mut guard) = state.compile_info.lock() {
-            *guard = Some(info.clone());
+            *guard = Some(Arc::clone(&shared));
         }
     }
-    info
+    shared
 }
 
 pub fn has_clangd(state: &AppState) -> bool {

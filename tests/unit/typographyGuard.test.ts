@@ -122,4 +122,22 @@ describe("Typography & Monospace Guardrails", () => {
       expect(Math.max(r, g, b) - Math.min(r, g, b), `${themeFile} table hover must be neutral (no blue cast)`).toBeLessThanOrEqual(4);
     }
   });
+
+  it("keeps scrollbars always visible across all themes and avoids content-visibility scroll flicker on blocks", () => {
+    const baseCss = fs.readFileSync(path.join(ROOT, "src/styles/base.css"), "utf8");
+    const thumbMatch = baseCss.match(/::-webkit-scrollbar-thumb\s*\{([\s\S]*?)\}/);
+    expect(thumbMatch).toBeTruthy();
+    expect(thumbMatch![1]).not.toMatch(/background\s*:\s*transparent\s*;/);
+    expect(thumbMatch![1]).toContain("--emde-scrollbar-thumb");
+
+    for (const themeFile of ["light.css", "dark.css", "sepia.css"]) {
+      const css = fs.readFileSync(path.join(ROOT, "src/themes", themeFile), "utf8");
+      expect(css, `${themeFile} should define --emde-scrollbar-thumb`).toContain("--emde-scrollbar-thumb:");
+    }
+
+    const codeblockCss = fs.readFileSync(path.join(ROOT, "src/styles/codeblock.css"), "utf8");
+    const viewersCss = fs.readFileSync(path.join(ROOT, "src/styles/viewers.css"), "utf8");
+    expect(codeblockCss).not.toMatch(/content-visibility\s*:\s*auto/);
+    expect(viewersCss).not.toMatch(/content-visibility\s*:\s*auto/);
+  });
 });

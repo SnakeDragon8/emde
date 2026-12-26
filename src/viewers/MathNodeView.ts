@@ -20,7 +20,45 @@ import { registerBlockingOverlay } from "@/utils/overlayBus";
 type Katex = typeof import("katex").default;
 let katex: Katex | undefined;
 let loading: Promise<void> | undefined;
-const mathByView = new WeakMap<EditorView, Map<string, string>>();
+
+// P1-F4: Cross-tab bounded LRU KaTeX HTML cache (survives tab evictions & reopenings)
+const MAX_MATH_HTML_CACHE = 512;
+const globalMathHtmlCache = new Map<string, string>();
+
+// Shared lazy block-math IntersectionObserver + eager budget per EditorView
+const EAGER_MATH_BLOCKS_PER_VIEW = 12;
+const blockMathCountByView = new WeakMap<EditorView, number>();
+const lazyMathViewsByDom = new WeakMap<Element, MathNodeView>();
+const activeLazyMathViews = new Set<MathNodeView>();
+let lazyMathObserver: IntersectionObserver | null = null;
+let printFlushBound = false;
+
+function onBeforePrintFlushMath() {
+  for (const mv of Array.from(activeLazyMathViews)) {
+    mv.hydrateNow();
+  }
+}
+
+function ensureLazyMathObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === "undefined") return null;
+  if (!lazyMathObserver) {
+    lazyMathObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            lazyMathViewsByDom.get(entry.target)?.hydrateNow();
+          }
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+  }
+  if (!printFlushBound && typeof window !== "undefined") {
+    printFlushBound = true;
+    window.addEventListener("beforeprint", onBeforePrintFlushMath);
+  }
+  return lazyMathObserver;
+}
 
 function loadKatex() {
   return (loading ??= Promise.all([
@@ -60,6 +98,7 @@ export class MathNodeView implements NodeView {
   private getPos: () => number | undefined;
   private isBlock: boolean;
   private editing = false;
+  private deferredHydration = false;
   private blockCopyBtn: HTMLButtonElement | null = null;
   private popoverEl: HTMLDivElement | null = null;
   private cleanupEditListeners: (() => void) | null = null;
@@ -140,11 +179,37 @@ export class MathNodeView implements NodeView {
       if (!this.editing) this.enterEdit();
     });
 
+    const latex = String(this.node.attrs.latex || "");
+    if (isBlock) {
+      const seen = (blockMathCountByView.get(this.view) ?? 0) + 1;
+      blockMathCountByView.set(this.view, seen);
+      const obs = seen > EAGER_MATH_BLOCKS_PER_VIEW ? ensureLazyMathObserver() : null;
+      if (obs) {
+        this.deferredHydration = true;
+        this.renderHost.textContent = latex.trim() || "…";
+        lazyMathViewsByDom.set(this.dom, this);
+        activeLazyMathViews.add(this);
+        obs.observe(this.dom);
+      } else {
+        this.renderMath(latex);
+      }
+    } else {
+      this.renderMath(latex);
+    }
+  }
+
+  public hydrateNow(): void {
+    if (!this.deferredHydration) return;
+    this.deferredHydration = false;
+    lazyMathObserver?.unobserve(this.dom);
+    lazyMathViewsByDom.delete(this.dom);
+    activeLazyMathViews.delete(this);
     this.renderMath(String(this.node.attrs.latex || ""));
   }
 
   selectNode(): void {
     this.dom.draggable = false;
+    this.hydrateNow();
     if (!this.editing) {
       this.dom.classList.add("ProseMirror-selectednode");
     }
@@ -187,15 +252,20 @@ export class MathNodeView implements NodeView {
       return;
     }
     try {
-      let cache = mathByView.get(this.view);
-      if (!cache) mathByView.set(this.view, cache = new Map());
       const key = (this.isBlock ? "b" : "i") + trimmed;
-      let html = cache.get(key);
-      if (html === undefined) {
+      let html = globalMathHtmlCache.get(key);
+      if (html !== undefined) {
+        // Touch LRU order
+        globalMathHtmlCache.delete(key);
+        globalMathHtmlCache.set(key, html);
+      } else {
         html = katex.renderToString(trimmed, { displayMode: this.isBlock, throwOnError: false });
         if (key.length + html.length <= 8192) {
-          if (cache.size >= 64) cache.delete(cache.keys().next().value!);
-          cache.set(key, html);
+          if (globalMathHtmlCache.size >= MAX_MATH_HTML_CACHE) {
+            const oldest = globalMathHtmlCache.keys().next().value;
+            if (oldest !== undefined) globalMathHtmlCache.delete(oldest);
+          }
+          globalMathHtmlCache.set(key, html);
         }
       }
       this.renderHost.innerHTML = html;
@@ -219,6 +289,7 @@ export class MathNodeView implements NodeView {
 
   private enterEdit() {
     if (this.editing || !this.view.editable) return;
+    this.hydrateNow();
     this.editing = true;
     this.dom.draggable = false;
     this.dom.classList.remove("ProseMirror-selectednode", "emde-chip-selected", "emde-chip-copied");
@@ -492,7 +563,11 @@ export class MathNodeView implements NodeView {
     this.node = node;
     // Never wipe KaTeX DOM on decoration-only updates (preserves native dblclick!)
     if (!this.editing && nextLatex !== prevLatex) {
-      this.renderMath(nextLatex);
+      if (this.deferredHydration) {
+        this.renderHost.textContent = nextLatex.trim() || "…";
+      } else {
+        this.renderMath(nextLatex);
+      }
     }
     return true;
   }
@@ -507,6 +582,12 @@ export class MathNodeView implements NodeView {
 
   destroy(): void {
     ++this.renderVersion;
+    if (this.deferredHydration) {
+      this.deferredHydration = false;
+      lazyMathObserver?.unobserve(this.dom);
+      lazyMathViewsByDom.delete(this.dom);
+      activeLazyMathViews.delete(this);
+    }
     this.teardownEditPopover();
   }
 }

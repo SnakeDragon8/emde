@@ -249,6 +249,30 @@ pub fn check_document_anchors<F>(
 where
     F: Fn(&str, &str, &str) -> Option<(usize, usize, String)>,
 {
+    check_document_anchors_with_hooks(
+        workspace_root,
+        config,
+        current_doc_path,
+        markdown,
+        |path| crate::fs::read_text_auto_encoding(path).ok().map(std::sync::Arc::new),
+        |_path, lang, src, sym| symbol_extractor(lang, src, sym),
+    )
+}
+
+/// Cache-aware variant of [`check_document_anchors`] allowing callers to supply a shared
+/// source-file cache (`FILE_CACHE`) and AST-indexed symbol extractor (`extract_symbol_source_from_file`).
+pub fn check_document_anchors_with_hooks<R, F>(
+    workspace_root: &Path,
+    config: &WorkspaceConfig,
+    current_doc_path: Option<&str>,
+    markdown: &str,
+    file_reader: R,
+    symbol_extractor: F,
+) -> Vec<AnchorCheckResult>
+where
+    R: Fn(&Path) -> Option<std::sync::Arc<String>>,
+    F: Fn(&Path, &str, &str, &str) -> Option<(usize, usize, String)>,
+{
     if !markdown.contains("emde:src=") {
         return Vec::new();
     }
@@ -256,7 +280,7 @@ where
     let lines: Vec<&str> = norm_md.lines().collect();
     let fence_re = anchor_fence_re();
     let mut resolved_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
-    let mut source_cache: HashMap<PathBuf, String> = HashMap::new();
+    let mut source_cache: HashMap<PathBuf, std::sync::Arc<String>> = HashMap::new();
 
     let mut results = Vec::new();
     let mut i = 0usize;
@@ -346,18 +370,18 @@ where
                                 let source_text = source_cache
                                     .entry(path.clone())
                                     .or_insert_with(|| {
-                                        crate::fs::read_text_auto_encoding(&path)
-                                            .unwrap_or_default()
+                                        file_reader(&path)
+                                            .unwrap_or_else(|| std::sync::Arc::new(String::new()))
                                     });
                                 let extracted = match &anchor.locator {
                                     AnchorLocator::Symbol(sym) => {
-                                        symbol_extractor(&lang, source_text, sym)
+                                        symbol_extractor(&path, &lang, source_text.as_str(), sym)
                                     }
                                     AnchorLocator::Region(reg) => {
-                                        extract_region(source_text, reg)
+                                        extract_region(source_text.as_str(), reg)
                                     }
                                     AnchorLocator::Lines { start, end } => {
-                                        extract_lines(source_text, *start, *end)
+                                        extract_lines(source_text.as_str(), *start, *end)
                                     }
                                 };
 

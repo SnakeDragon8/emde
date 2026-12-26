@@ -154,6 +154,7 @@ export interface ProseContextMenuDeps {
   onOpenLightbox?: (src: string, alt: string, rawSrc?: string, adaptKey?: string) => void;
   onOpenLink?: (href: string) => void;
   onPickImage?: () => void;
+  onAnnotateImage?: (pos: number, rawSrc: string, alt: string) => void;
   onTrackSymbol?: (symbolName: string, contextCode?: string) => void;
   onFindReferences: FindReferences;
   onOpenLinkPopover: (state: LinkPopoverState) => void;
@@ -276,6 +277,17 @@ export function handleProseContextMenu(
     if (activeChip.kind === "image" && chipNode) {
       const imgSrc = String(chipNode.attrs.src || "");
       if (imgSrc) {
+        if (!deps.readOnly && deps.onAnnotateImage) {
+          const imgAlt = String(chipNode.attrs.alt || "");
+          const chipFrom = activeChip.from;
+          extras.push({
+            id: "chip-image-annotate",
+            label: "分层标注",
+            run: () => {
+              deps.onAnnotateImage?.(chipFrom, imgSrc, imgAlt);
+            },
+          });
+        }
         if (deps.getTheme() === "dark") {
           const resolved = bridge.resolveAssetUrl(deps.getDocKey(), imgSrc);
           const adaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${imgSrc}`);

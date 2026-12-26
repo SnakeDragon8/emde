@@ -2,7 +2,7 @@ import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { clearCtrlPeekCache, invalidateCtrlPeekCache } from "@/codeblock/ctrlHoverPeek";
 import type { ProseMirrorEditorHandle } from "@/editor/ProseMirrorEditor";
-import type { SourceHistories } from "@/editor/SourceEditor";
+import type { SourceEditorHandle, SourceHistories } from "@/editor/SourceEditor";
 import type { CloseConfirmState } from "@/layout/CloseConfirmModal";
 import type { TopBarTab } from "@/layout/TopBar";
 import { consumePrefetchedWorkspace } from "@/services/bootWorkspace";
@@ -50,6 +50,7 @@ export interface UseWorkspaceDocumentsOptions {
   sourceScroller: HTMLElement | null;
   docScrollRef: React.MutableRefObject<HTMLDivElement | null>;
   editorHandleRef: React.MutableRefObject<ProseMirrorEditorHandle | null>;
+  sourceHandleRef?: React.MutableRefObject<SourceEditorHandle | null>;
   pendingExternalRef: React.MutableRefObject<Map<string, string>>;
   lastDiskMtimeRef: React.MutableRefObject<Map<string, number>>;
   onWorkspaceResetRef: React.MutableRefObject<() => void>;
@@ -72,6 +73,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     sourceScroller,
     docScrollRef,
     editorHandleRef,
+    sourceHandleRef,
     pendingExternalRef,
     lastDiskMtimeRef,
     onWorkspaceResetRef,
@@ -190,7 +192,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           bridge.readMarkdownFile(relPath),
           bridge.statFile(relPath).catch(() => null),
         ]);
-        if (markdownPath.test(relPath)) await prepareMath(content);
+        if (markdownPath.test(relPath)) void prepareMath(content);
         if (st?.exists && st.mtimeMs > 0) {
           lastDiskMtimeRef.current.set(relPath, st.mtimeMs);
         }
@@ -238,7 +240,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           bridge.readExternalFile(norm),
           bridge.statExternalFile(norm).catch(() => null),
         ]);
-        if (markdownPath.test(norm)) await prepareMath(content);
+        if (markdownPath.test(norm)) void prepareMath(content);
         if (st?.exists && st.mtimeMs > 0) {
           lastDiskMtimeRef.current.set(norm, st.mtimeMs);
         }
@@ -311,7 +313,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           bundle.files
         );
         if (restored.active && markdownPath.test(restored.active)) {
-          await prepareMath(
+          void prepareMath(
             restored.tabs.find((tab) => tab.id === restored.active)?.content ?? ""
           );
         }
@@ -573,10 +575,15 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         timer = window.setTimeout(() => writeSessions(sessionsRef.current), 160);
       }
     };
+    const onUserScrollIntent = () => {
+      if (settleActive) stopSettle();
+    };
     // StrictMode may rebuild the editor DOM before the first paint. Ignore those resets.
     const frame = requestAnimationFrame(() => {
       restore();
       host.addEventListener("scroll", record, { passive: true });
+      host.addEventListener("wheel", onUserScrollIntent, { passive: true });
+      host.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
       if (settleActive && typeof ResizeObserver !== "undefined" && host.firstElementChild) {
         ro = new ResizeObserver(() => {
           if (!settleActive || host.scrollHeight === lastScrollHeight) return;
@@ -591,6 +598,8 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
       stopSettle();
       window.clearTimeout(timer);
       host.removeEventListener("scroll", record);
+      host.removeEventListener("wheel", onUserScrollIntent);
+      host.removeEventListener("pointerdown", onUserScrollIntent);
       if (root) writeSessions(sessionsRef.current);
     };
   }, [root, activeTabId, editorMode, sourceScroller, docScrollRef]);
@@ -769,6 +778,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     async (explicitTab?: OpenTab): Promise<OpenTab | null> => {
       if (!explicitTab || explicitTab.id === activeTabRef.current?.id) {
         editorHandleRef.current?.flushPendingChanges();
+        sourceHandleRef?.current?.flushPendingChanges();
       }
       const tab = explicitTab
         ? tabsRef.current.find((t) => t.id === explicitTab.id) ?? explicitTab
@@ -860,6 +870,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     async (silent = false, explicitTab?: OpenTab): Promise<OpenTab | null> => {
       if (!explicitTab || explicitTab.id === activeTabRef.current?.id) {
         editorHandleRef.current?.flushPendingChanges();
+        sourceHandleRef?.current?.flushPendingChanges();
       }
       const tab = explicitTab
         ? tabsRef.current.find((t) => t.id === explicitTab.id) ?? explicitTab
@@ -1000,10 +1011,12 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     };
   }, []);
 
-  // Debounced crash-recovery draft persistence (never wipes un-recovered crash drafts before user acts)
+  // Debounced crash-recovery draft persistence off the active input path (never wipes un-recovered crash drafts)
   useEffect(() => {
     if (!bootCompletedRef.current) return;
-    const timer = window.setTimeout(() => {
+    let idleId: number | null = null;
+    const persistDrafts = () => {
+      idleId = null;
       const wsRoot = currentWorkspaceRef.current?.workspaceRoot ?? null;
       const unrecovered = recoveryDraftsRef.current;
       if (unrecovered.length === 0) {
@@ -1026,7 +1039,6 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
               relPath: t.relPath,
               name: t.name,
               content: t.content,
-              savedContent: t.savedContent,
               workspaceRoot: scopeRoot,
               externalPath: t.externalPath,
               isUntitled: t.isUntitled,
@@ -1036,8 +1048,20 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
           writeRecoveryDrafts(Array.from(merged.values()));
         }
       }
+    };
+    const timer = window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(persistDrafts, { timeout: 2000 });
+      } else {
+        persistDrafts();
+      }
     }, 1200);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (idleId !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+    };
   }, [tabs, root]);
 
   const handleRecoverDrafts = useCallback(async () => {
@@ -1126,6 +1150,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
   const runWithUnsavedGuard = useCallback(
     async (action: () => Promise<void> | void, confirmTitle: string) => {
       editorHandleRef.current?.flushPendingChanges();
+      sourceHandleRef?.current?.flushPendingChanges();
       const curTabs = tabsRef.current;
       const hasConflict = (t: OpenTab) =>
         pendingExternalRef.current.has(t.externalPath ?? t.relPath);
@@ -1258,6 +1283,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     (id: string) => {
       if (activeTabIdRef.current === id) {
         editorHandleRef.current?.flushPendingChanges();
+        sourceHandleRef?.current?.flushPendingChanges();
       }
       const closing =
         activeTabRef.current?.id === id
@@ -1349,6 +1375,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
   const handleCycleTab = useCallback(
     (delta: number) => {
       editorHandleRef.current?.flushPendingChanges();
+      sourceHandleRef?.current?.flushPendingChanges();
       const list = tabsRef.current;
       if (list.length < 2) return;
       const idx = list.findIndex((t) => t.id === activeTabIdRef.current);
@@ -1362,6 +1389,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
   const handleCloseOtherTabs = useCallback(
     (keepId: string) => {
       editorHandleRef.current?.flushPendingChanges();
+      sourceHandleRef?.current?.flushPendingChanges();
       const snapshot = tabsRef.current.map((t) =>
         activeTabRef.current?.id === t.id ? activeTabRef.current : t
       );
@@ -1512,6 +1540,7 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
     (id: string) => {
       if (activeTabIdRef.current && activeTabIdRef.current !== id) {
         editorHandleRef.current?.flushPendingChanges();
+        sourceHandleRef?.current?.flushPendingChanges();
       }
       setActiveTabId(id);
       setSelection({ kind: "none" });

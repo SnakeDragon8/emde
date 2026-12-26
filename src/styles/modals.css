@@ -294,6 +294,29 @@ button.emde-btn-compact {
   user-select: none;
 }
 
+.emde-lightbox-svg {
+  padding: 24px 28px;
+  border-radius: 12px;
+  border: 1px solid var(--emde-border-strong);
+  background: var(--emde-bg-code);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+  transition: transform 0.12s ease-out;
+  transform-origin: center center;
+  cursor: grab;
+  flex: 0 0 auto;
+}
+
+.emde-lightbox-svg svg {
+  display: block;
+  max-width: none;
+}
+
+.emde-lightbox-stage.is-dragging .emde-lightbox-svg {
+  transition: none;
+  cursor: grabbing;
+  user-select: none;
+}
+
 :root[data-theme="dark"] .emde-lightbox-stage img[data-dark-adapt="invert"] {
   filter: invert(0.88) hue-rotate(180deg) saturate(1.1);
 }

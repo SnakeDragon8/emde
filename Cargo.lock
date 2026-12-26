@@ -582,6 +582,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -892,7 +907,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
 name = "emde-app"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "emde-code",
  "emde-core",
@@ -907,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "emde-code"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "emde-core",
  "encoding_rs",
@@ -927,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "emde-core"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -944,10 +959,18 @@ dependencies = [
 
 [[package]]
 name = "emde-hw"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
+ "crc",
  "emde-core",
+ "ihex",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "svd-parser",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1779,6 +1802,12 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
 ]
+
+[[package]]
+name = "ihex"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "365a784774bb381e8c19edb91190a90d7f2625e057b55de2bc0f6b57bc779ff2"
 
 [[package]]
 name = "indexmap"
@@ -2994,6 +3023,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3450,6 +3485,29 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "svd-parser"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4075d0263bd3e233a1b875f61ea5994049780146e8fed2221e55d5a84b7574e0"
+dependencies = [
+ "anyhow",
+ "roxmltree",
+ "svd-rs",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "svd-rs"
+version = "0.14.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bdc28d45e4e7ce6e3b65f489048cae2ef8411a4fcd6d5367a9e8dc26acf2260"
+dependencies = [
+ "once_cell",
+ "regex",
+ "thiserror 1.0.69",
+]
 
 [[package]]
 name = "swift-rs"

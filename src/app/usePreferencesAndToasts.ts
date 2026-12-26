@@ -193,14 +193,14 @@ export function usePreferencesAndToasts() {
     }
   }, [sidebarOpen, viewMode]);
 
-  useEffect(() => {
+  const persistSidebarWidths = useCallback((nextLeft: number, nextRight: number) => {
     try {
-      localStorage.setItem("emde:leftWidth", String(leftWidth));
-      localStorage.setItem("emde:rightWidth", String(rightWidth));
+      localStorage.setItem("emde:leftWidth", String(nextLeft));
+      localStorage.setItem("emde:rightWidth", String(nextRight));
     } catch {
       // ignore
     }
-  }, [leftWidth, rightWidth]);
+  }, []);
 
   useEffect(() => {
     try {
@@ -259,25 +259,48 @@ export function usePreferencesAndToasts() {
     (side: "left" | "right", startX: number) => {
       resizeCleanupRef.current?.();
       const startW = side === "left" ? leftWidth : rightWidth;
+      let latestWidth = startW;
+      let rafId = 0;
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
 
+      const applyWidth = () => {
+        rafId = 0;
+        if (side === "left") {
+          setLeftWidth(latestWidth);
+        } else {
+          setRightWidth(latestWidth);
+        }
+      };
+
       const onMove = (ev: MouseEvent) => {
         const delta = ev.clientX - startX;
-        if (side === "left") {
-          setLeftWidth(Math.max(LEFT_WIDTH_MIN, Math.min(LEFT_WIDTH_MAX, startW + delta)));
-        } else {
-          setRightWidth(Math.max(RIGHT_WIDTH_MIN, Math.min(RIGHT_WIDTH_MAX, startW - delta)));
+        latestWidth =
+          side === "left"
+            ? Math.max(LEFT_WIDTH_MIN, Math.min(LEFT_WIDTH_MAX, startW + delta))
+            : Math.max(RIGHT_WIDTH_MIN, Math.min(RIGHT_WIDTH_MAX, startW - delta));
+        if (!rafId) {
+          rafId = requestAnimationFrame(applyWidth);
         }
       };
 
       const onUp = () => {
         resizeCleanupRef.current = null;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+          applyWidth();
+        }
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
         window.removeEventListener("blur", onUp);
+        // Persist sidebar widths once at drag end instead of synchronous localStorage writes per mousemove
+        persistSidebarWidths(
+          side === "left" ? latestWidth : leftWidth,
+          side === "right" ? latestWidth : rightWidthRef.current
+        );
       };
 
       resizeCleanupRef.current = onUp;
@@ -285,19 +308,22 @@ export function usePreferencesAndToasts() {
       window.addEventListener("mouseup", onUp);
       window.addEventListener("blur", onUp);
     },
-    [leftWidth, rightWidth]
+    [leftWidth, persistSidebarWidths, rightWidth]
   );
 
   const isRightExpandedWidth = rightWidth >= RIGHT_WIDTH_EXPANDED_MIN;
   const handleToggleExpandRightWidth = useCallback(() => {
     const cur = rightWidthRef.current;
+    let nextRight: number;
     if (cur >= RIGHT_WIDTH_EXPANDED_MIN) {
-      setRightWidth(Math.max(360, Math.min(540, rightPrevWidthRef.current || RIGHT_WIDTH_DEFAULT)));
+      nextRight = Math.max(360, Math.min(540, rightPrevWidthRef.current || RIGHT_WIDTH_DEFAULT));
     } else {
       rightPrevWidthRef.current = cur;
-      setRightWidth(Math.round(Math.min(RIGHT_WIDTH_MAX, Math.max(620, window.innerWidth * 0.46))));
+      nextRight = Math.round(Math.min(RIGHT_WIDTH_MAX, Math.max(620, window.innerWidth * 0.46)));
     }
-  }, []);
+    setRightWidth(nextRight);
+    persistSidebarWidths(leftWidth, nextRight);
+  }, [leftWidth, persistSidebarWidths]);
 
   const handleAdjustFontSize = useCallback((delta: number) => {
     setFontSize((s) => Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, s + delta)));

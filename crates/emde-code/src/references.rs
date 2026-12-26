@@ -786,7 +786,7 @@ pub fn find_references_scoped(
                             out.push(r);
                         }
                     }
-                } else if cf.content.contains(name) && cf.content.contains("asm") {
+                } else if cf.has_inline_asm && cf.content.contains(name) {
                     let mut extra = Vec::new();
                     scan_inline_asm_refs_cached(cf, &rel, name, &mut extra);
                     for r in extra {
@@ -1058,11 +1058,16 @@ fn collect_workspace_markdown_files(ws_root: &Path) -> Vec<(String, PathBuf)> {
         "build",
         "__pycache__",
         ".emde",
+        "Objects",
+        "Listings",
+        "Debug",
+        "Release",
+        "CMakeFiles",
     ];
     let mut out = Vec::new();
     let ws_canon = emde_core::fs::canonical_normalized(ws_root);
-    let mut stack = vec![ws_canon.clone()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(ws_canon.clone(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -1074,17 +1079,27 @@ fn collect_workspace_markdown_files(ws_root: &Path) -> Vec<(String, PathBuf)> {
                 continue;
             }
             let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if SKIP_DIRS.contains(&name.as_str()) {
+                if SKIP_DIRS.contains(&name.as_str())
+                    || name.starts_with("cmake-build-")
+                    || crate::cache::is_dir_excluded_active(&path, &ws_canon)
+                {
                     continue;
                 }
-                stack.push(path);
-            } else if ft.is_file() {
-                let rel = emde_core::fs::relative_posix_path(&ws_canon, &path);
-                if is_markdown_rel(&rel) {
-                    out.push((rel, path));
-                }
+                let child_rel = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                stack.push((path, child_rel));
+            } else if ft.is_file() && is_markdown_rel(&name) {
+                let rel = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                out.push((rel, path));
             }
         }
     }
@@ -1228,8 +1243,8 @@ pub fn find_references_in_scope(opts: ReferenceSearchOptions<'_>) -> Vec<Referen
                 if !scanned_md.insert(rel.clone()) {
                     continue;
                 }
-                if let Ok(text) = emde_core::fs::read_text_auto_encoding(&abs) {
-                    scan_markdown_text(&rel, &text, opts.symbol, &mut out);
+                if let Some(cf) = get_or_load_file(&abs) {
+                    scan_markdown_text(&rel, cf.content.as_str(), opts.symbol, &mut out);
                 }
             }
         }

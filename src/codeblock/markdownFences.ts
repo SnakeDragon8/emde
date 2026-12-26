@@ -1,9 +1,29 @@
 import type { EditorView } from "@codemirror/view";
-import type { FenceHighlightRequest } from "@/types/emde";
+import type { FenceHighlightRequest, HighlightSpan } from "@/types/emde";
 import { bridge } from "@/services/bridge";
 import { parseSourceAnchorMeta } from "@/utils/anchorComment";
 import { utf8ByteOffsetAt } from "@/utils/utf8";
 import { isTreeSitterBackendLang, setTsSpansEffect } from "./treeSitterPlugin";
+
+const MAX_FENCE_SPAN_CACHE = 512;
+const fenceSpanCache = new Map<string, HighlightSpan[]>();
+
+function makeFenceContentKey(r: MarkdownFenceRegion): string {
+  return `${r.language}\0${r.anchor?.src ?? ""}\0${r.anchor?.startLine ?? 0}\0${r.code}`;
+}
+
+function putFenceSpanCache(key: string, spans: HighlightSpan[]): void {
+  if (fenceSpanCache.has(key)) fenceSpanCache.delete(key);
+  fenceSpanCache.set(key, spans);
+  if (fenceSpanCache.size > MAX_FENCE_SPAN_CACHE) {
+    const oldest = fenceSpanCache.keys().next().value;
+    if (oldest !== undefined) fenceSpanCache.delete(oldest);
+  }
+}
+
+export function clearMarkdownFenceCache(): void {
+  fenceSpanCache.clear();
+}
 
 export interface MarkdownFenceRegion {
   language: string;
@@ -212,8 +232,9 @@ export function findMarkdownInlineCodeAt(
 }
 
 /**
- * Batch-highlight all Tree-sitter-backed fenced code blocks inside a Markdown CodeMirror view
- * in ONE IPC call, dispatching unified `.emde-ts-*` decorations + AST navigation token roles.
+ * Batch-highlight all Tree-sitter-backed fenced code blocks inside a Markdown CodeMirror view.
+ * Caches each fence's relative spans strictly by content (decoupled from document `byteOffset`),
+ * so editing prose or 1 line above 40 code blocks incurs ZERO Rust re-parses for unchanged blocks.
  */
 export async function syncMarkdownFences(
   view: EditorView,
@@ -230,25 +251,97 @@ export async function syncMarkdownFences(
   // Compute exact UTF-8 byte offsets in a single incremental forward pass over the Markdown doc
   let charCursor = 0;
   let byteCursor = 0;
-  const requests: FenceHighlightRequest[] = [];
+  const located: Array<{ region: MarkdownFenceRegion; byteOffset: number; key: string }> = [];
   for (const r of tsRegions) {
     if (r.contentFrom > charCursor) {
       byteCursor += utf8ByteOffsetAt(docText.slice(charCursor, r.contentFrom), r.contentFrom - charCursor);
       charCursor = r.contentFrom;
     }
-    requests.push({
-      language: r.language,
-      code: r.code,
-      byteOffset: byteCursor,
-      ...(r.anchor?.src ? { anchorSrc: r.anchor.src } : {}),
-      ...(r.anchor?.startLine ? { anchorStartLine: r.anchor.startLine } : {}),
+    located.push({ region: r, byteOffset: byteCursor, key: makeFenceContentKey(r) });
+  }
+
+  // Pack ONLY uncached unique fences into a single batch IPC using synthetic non-overlapping strides
+  const missingByKey = new Map<
+    string,
+    { region: MarkdownFenceRegion; strideStart: number; strideEnd: number }
+  >();
+  const batchRequests: FenceHighlightRequest[] = [];
+  let syntheticOffset = 0;
+  for (const item of located) {
+    if (fenceSpanCache.has(item.key) || missingByKey.has(item.key)) continue;
+    const codeByteLen = utf8ByteOffsetAt(item.region.code, item.region.code.length);
+    const strideStart = syntheticOffset;
+    const strideEnd = strideStart + codeByteLen;
+    syntheticOffset = strideEnd + 16; // clean gap between packed virtual fences
+    missingByKey.set(item.key, { region: item.region, strideStart, strideEnd });
+    batchRequests.push({
+      language: item.region.language,
+      code: item.region.code,
+      byteOffset: strideStart,
+      ...(item.region.anchor?.src ? { anchorSrc: item.region.anchor.src } : {}),
+      ...(item.region.anchor?.startLine ? { anchorStartLine: item.region.anchor.startLine } : {}),
     });
   }
 
   try {
-    const spans = await bridge.highlightMarkdownFences(requests, isCurrent);
+    if (batchRequests.length > 0) {
+      const fetched = await bridge.highlightMarkdownFences(batchRequests, isCurrent);
+      if (!isCurrent() || view.state.doc.toString() !== docText) return;
+
+      // Demultiplex packed spans back to 0-based per-fence relative coordinates & cache each fence
+      const missingEntries = Array.from(missingByKey.entries());
+      const buckets: HighlightSpan[][] = missingEntries.map(() => []);
+      let bIdx = 0;
+      for (let i = 0; i < fetched.length; i++) {
+        const s = fetched[i];
+        while (bIdx < missingEntries.length && s.startByte >= missingEntries[bIdx][1].strideEnd) {
+          bIdx++;
+        }
+        if (bIdx >= missingEntries.length) break;
+        const entry = missingEntries[bIdx][1];
+        if (s.startByte >= entry.strideStart && s.endByte <= entry.strideEnd) {
+          buckets[bIdx].push(
+            s.role
+              ? {
+                  startByte: s.startByte - entry.strideStart,
+                  endByte: s.endByte - entry.strideStart,
+                  kind: s.kind,
+                  role: s.role,
+                }
+              : {
+                  startByte: s.startByte - entry.strideStart,
+                  endByte: s.endByte - entry.strideStart,
+                  kind: s.kind,
+                }
+          );
+        }
+      }
+      for (let i = 0; i < missingEntries.length; i++) {
+        putFenceSpanCache(missingEntries[i][0], buckets[i]);
+      }
+    }
+
     if (!isCurrent() || view.state.doc.toString() !== docText) return;
-    view.dispatch({ effects: setTsSpansEffect.of(spans) });
+
+    // Shift cached relative spans by each fence's current document byteOffset (already sorted)
+    const merged: HighlightSpan[] = [];
+    for (const item of located) {
+      const relSpans = fenceSpanCache.get(item.key);
+      if (!relSpans || relSpans.length === 0) continue;
+      // Touch LRU order
+      fenceSpanCache.delete(item.key);
+      fenceSpanCache.set(item.key, relSpans);
+      const off = item.byteOffset;
+      for (let i = 0; i < relSpans.length; i++) {
+        const s = relSpans[i];
+        merged.push(
+          s.role
+            ? { startByte: s.startByte + off, endByte: s.endByte + off, kind: s.kind, role: s.role }
+            : { startByte: s.startByte + off, endByte: s.endByte + off, kind: s.kind }
+        );
+      }
+    }
+    view.dispatch({ effects: setTsSpansEffect.of(merged) });
   } catch {
     // Keep CM6 Markdown fallback highlighting on error
   }

@@ -404,6 +404,7 @@ export function createInlineCodeNavController(opts: {
               language: "c",
               allowClangd: false,
               abi: getCtrlPeekActiveAbi(),
+              includeContextLines: false,
             });
             peek = res.peek ?? null;
           } catch {
@@ -439,6 +440,7 @@ export function createInlineCodeNavController(opts: {
           language: "c",
           allowClangd: false,
           abi: getCtrlPeekActiveAbi(),
+          includeContextLines: false,
         });
         if (res.definition || res.macroEval) {
           resolved = {

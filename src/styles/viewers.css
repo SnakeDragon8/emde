@@ -10,7 +10,7 @@
   transition: border-color 0.15s;
 }
 
-.emde-scroll-passthrough[data-sandbox-active="true"] {
+.emde-scroll-passthrough:not([data-passthrough-mode="native"])[data-sandbox-active="true"] {
   border-color: var(--emde-accent);
 }
 
@@ -77,18 +77,70 @@
 
 /* Mermaid & Math */
 .emde-mermaid-box {
-  padding: 18px;
+  position: relative;
+  background: var(--emde-bg-code);
+  border-radius: 0 0 calc(var(--emde-radius-md) - 1px) calc(var(--emde-radius-md) - 1px);
+  overflow: hidden;
+}
+
+.emde-mermaid-viewport {
   display: flex;
   justify-content: center;
-  background: var(--emde-bg);
-  border-radius: var(--emde-radius-md);
+  padding: 20px 18px;
   overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.emde-mermaid-box.is-scrollable .emde-mermaid-viewport {
+  justify-content: flex-start;
+  cursor: grab;
+}
+
+.emde-mermaid-box.is-dragging .emde-mermaid-viewport {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.emde-mermaid-canvas {
+  flex: 0 0 auto;
+}
+
+.emde-mermaid-canvas svg {
+  display: block;
+  max-width: none;
+}
+
+.emde-mermaid-fade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 44px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.emde-mermaid-fade-left {
+  left: 0;
+  background: linear-gradient(90deg, var(--emde-bg-code) 0%, transparent 100%);
+}
+
+.emde-mermaid-fade-right {
+  right: 0;
+  background: linear-gradient(270deg, var(--emde-bg-code) 0%, transparent 100%);
+}
+
+.emde-mermaid-box.has-fade-left .emde-mermaid-fade-left,
+.emde-mermaid-box.has-fade-right .emde-mermaid-fade-right {
+  opacity: 0.92;
 }
 
 .emde-mermaid-err {
+  padding: 16px 18px;
   color: var(--emde-danger);
   font-size: 12px;
   font-family: var(--emde-font-mono);
+  white-space: pre-wrap;
 }
 
 /* ==================== KaTeX Engineering Math Typography (IBM Plex Sans ss01) ==================== */

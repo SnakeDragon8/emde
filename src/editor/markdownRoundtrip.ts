@@ -361,7 +361,8 @@ registerPairedScriptRule("emde_sub", 0x7e /* ~ */, "sub_open", "sub_close", "sub
 
 export interface RawOriginEntry {
   rawSource: string;
-  rawHash: string;
+  origNode: PMNode;
+  rawHash?: string;
 }
 
 export interface RoundtripContext {
@@ -425,16 +426,6 @@ function mapToLineRange(
 }
 let nextRawOriginId = 1;
 
-function registerRawOrigin(
-  origins: Map<number, RawOriginEntry>,
-  rawSource: string,
-  rawHash: string
-): number {
-  const id = nextRawOriginId++;
-  origins.set(id, { rawSource, rawHash });
-  return id;
-}
-
 function fingerprint(node: PMNode, serialized: string): string {
   let h = 2166136261;
   for (let i = 0; i < serialized.length; i++) {
@@ -457,8 +448,7 @@ function attachRoundtripMeta(
     blockSources.set(node, rawSource);
     return node;
   }
-  const rawHash = computeNodeFingerprint(node);
-  const rawId = registerRawOrigin(rawOrigins, rawSource, rawHash);
+  const rawId = nextRawOriginId++;
   const tagged = node.type.create(
     {
       ...node.attrs,
@@ -467,6 +457,7 @@ function attachRoundtripMeta(
     node.content,
     node.marks
   );
+  rawOrigins.set(rawId, { rawSource, origNode: tagged });
   blockSources.set(tagged, rawSource);
   const existingRange = nodeLineRanges.get(node);
   if (existingRange) nodeLineRanges.set(tagged, existingRange);
@@ -857,12 +848,21 @@ function tryExtractDiagramEmbed(
   const img = children[0];
   const src = img.attrGet("src") || "";
   const route = parseImageFragment(src);
-  if (route.kind !== "diagram") return null;
-  return {
-    alt: img.content || "",
-    src,
-    emdeFile: route.emdeFile,
-  };
+  if (route.kind === "diagram") {
+    return {
+      alt: img.content || "",
+      src,
+      emdeFile: route.emdeFile,
+    };
+  }
+  if (route.kind === "annotation") {
+    return {
+      alt: img.content || "",
+      src,
+      emdeFile: route.annFile,
+    };
+  }
+  return null;
 }
 
 function findClosingIndex(
@@ -1240,13 +1240,19 @@ function popMark(stack: Mark[], name: string) {
 export function getBlockSource(child: PMNode, ctx?: RoundtripContext): string {
   let source = blockSources.get(child);
   if (source === undefined) {
-    const fresh = serializeBlockFresh(child);
     const rawId = child.attrs.rawId as number | null | undefined;
     const entry = rawId != null ? ctx?.rawOrigins?.get(rawId) : undefined;
-    source =
-      entry && fingerprint(child, fresh) === entry.rawHash
-        ? entry.rawSource
-        : fresh;
+    if (entry && child.eq(entry.origNode)) {
+      source = entry.rawSource;
+    } else {
+      const fresh = serializeBlockFresh(child);
+      if (entry) {
+        entry.rawHash ??= fingerprint(entry.origNode, serializeBlockFresh(entry.origNode));
+        source = fingerprint(child, fresh) === entry.rawHash ? entry.rawSource : fresh;
+      } else {
+        source = fresh;
+      }
+    }
     blockSources.set(child, source);
   }
   return source;

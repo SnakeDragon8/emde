@@ -15,6 +15,12 @@ body,
   color: var(--emde-fg);
   /* Preserve native Windows ClearType subpixel rendering across all themes (avoid grayscale AA thinning/blurring CJK in Dark mode) */
   -webkit-font-smoothing: auto;
+}
+
+.ProseMirror h1,
+.ProseMirror h2,
+.ProseMirror h3,
+.ProseMirror h4 {
   text-rendering: optimizeLegibility;
 }
 
@@ -110,23 +116,45 @@ kbd {
   color: inherit;
 }
 
-/* Subtle native scrollbars */
+/* Always-visible, calm native scrollbars: 10px comfortable hit area rendered as a crisp 6px pill */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 10px;
+  height: 10px;
 }
 
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 
-::-webkit-scrollbar-thumb {
+::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--emde-scrollbar-thumb, var(--emde-border-strong));
+  border: 2px solid transparent;
+  background-clip: padding-box;
   border-radius: 99px;
+  min-height: 36px;
+  min-width: 36px;
 }
 
 *:hover::-webkit-scrollbar-thumb {
-  background: var(--emde-border-strong);
+  background: var(--emde-scrollbar-thumb-hover, var(--emde-border-strong));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--emde-scrollbar-thumb-hover, var(--emde-border-strong));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--emde-scrollbar-thumb-active, var(--emde-fg-muted));
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
 
 .emde-app {

@@ -254,7 +254,7 @@ pub fn collect_project_defines_shared(
     let loaded_files = &scanned.files;
 
     let cli_hash = hash_cli_defines(cli_defines);
-    let fingerprint = scanned.files_fingerprint;
+    let fingerprint = scanned.defines_fingerprint;
 
     let base_map = if let Some(hit) =
         get_cached_project_defines(workspace_root, search_root, cli_hash, fingerprint)
@@ -318,39 +318,135 @@ pub fn collect_project_defines_shared(
     base_map
 }
 
-/// Scope-aware macro collection supporting BOTH full workspaces (cached project scan + CLI `-D`)
+/// Zero-copy layered macro lookup table sharing a cached workspace `Arc<HashMap>` underneath
+/// an optional excluded file path (`file_predefines` in O(1), zero clone!) and a tiny overlay
+/// holding same-document peer defines and active-block defines.
+#[derive(Debug, Clone)]
+pub struct MacroScope {
+    base: Arc<HashMap<String, MacroDef>>,
+    excluded_file: Option<String>,
+    overlay: HashMap<String, MacroDef>,
+}
+
+fn empty_macro_map() -> Arc<HashMap<String, MacroDef>> {
+    static EMPTY: OnceLock<Arc<HashMap<String, MacroDef>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
+}
+
+fn macro_matches_normalized_file(def: &MacroDef, normalized_target: &str) -> bool {
+    if let SymbolOrigin::WorkspaceFile { ref rel_path } = def.origin {
+        if normalize_macro_rel_path(rel_path) == normalized_target {
+            return true;
+        }
+    }
+    def.source_file
+        .as_deref()
+        .is_some_and(|sf| normalize_macro_rel_path(sf) == normalized_target)
+}
+
+impl MacroScope {
+    pub fn empty() -> Self {
+        Self {
+            base: empty_macro_map(),
+            excluded_file: None,
+            overlay: HashMap::new(),
+        }
+    }
+
+    pub fn from_base(base: Arc<HashMap<String, MacroDef>>) -> Self {
+        Self {
+            base,
+            excluded_file: None,
+            overlay: HashMap::new(),
+        }
+    }
+
+    /// Exclude macros originating from `path` in `base` in O(1) without cloning `base`.
+    pub fn with_excluded_file(mut self, path: &str) -> Self {
+        self.excluded_file = Some(normalize_macro_rel_path(path));
+        self
+    }
+
+    pub fn insert_from_source(&mut self, source: &str, origin: SymbolOrigin) {
+        parse_defines_with_origin(source, origin, &mut self.overlay);
+    }
+
+    pub fn insert_from_rel_path(&mut self, source: &str, rel_path: Option<&str>) {
+        parse_defines_from_source(source, rel_path, &mut self.overlay);
+    }
+
+    /// Overlay cached `#define` definitions from a real workspace file (e.g. an anchored file
+    /// or its local `#include "..."` companion header) without cloning `base`.
+    pub fn insert_cached_file_defines(&mut self, cf: &CachedFile, rel_path: &str) {
+        if !cf.has_define {
+            return;
+        }
+        let rel = rel_path.to_string();
+        for item in cached_defines_for_file(cf).iter() {
+            self.overlay.insert(
+                item.name.clone(),
+                MacroDef {
+                    name: item.name.clone(),
+                    params: item.params.clone(),
+                    body: item.body.clone(),
+                    origin: SymbolOrigin::WorkspaceFile {
+                        rel_path: rel.clone(),
+                    },
+                    source_file: Some(rel.clone()),
+                    source_line: Some(item.source_line),
+                },
+            );
+        }
+    }
+
+    #[inline]
+    pub fn overlay_get(&self, name: &str) -> Option<&MacroDef> {
+        self.overlay.get(name)
+    }
+
+    #[inline]
+    pub fn base_arc(&self) -> &Arc<HashMap<String, MacroDef>> {
+        &self.base
+    }
+
+    #[inline]
+    pub fn overlay_len(&self) -> usize {
+        self.overlay.len()
+    }
+}
+
+/// Scope-aware zero-copy macro collection supporting BOTH full workspaces (cached project scan + CLI `-D`)
 /// and standalone documents (`workspace_root: None` — zero disk scan, zero cache pollution),
-/// while merging same-document peer C/C++ blocks (`CurrentDocument`) below the active block (`CurrentSnippet`).
+/// while layering same-document peer C/C++ blocks (`CurrentDocument`) below the active block (`CurrentSnippet`)
+/// WITHOUT cloning the workspace macro table.
 pub fn collect_defines_for_scope(
     workspace_root: Option<&Path>,
     project_root: Option<&Path>,
     cli_defines: &[(String, String)],
     peer_code: Option<&str>,
     current_code: Option<&str>,
-) -> Arc<HashMap<String, MacroDef>> {
-    let base_map = match workspace_root {
-        Some(ws) => collect_project_defines_shared(ws, project_root, cli_defines, None),
-        None => Arc::new(HashMap::new()),
+) -> MacroScope {
+    let mut scope = match workspace_root {
+        Some(ws) => MacroScope::from_base(collect_project_defines_shared(
+            ws,
+            project_root,
+            cli_defines,
+            None,
+        )),
+        None => MacroScope::empty(),
     };
 
-    let has_peer = peer_code.is_some_and(has_define_directive);
-    let has_cur = current_code.is_some_and(has_define_directive);
-    if !has_peer && !has_cur {
-        return base_map;
-    }
-
-    let mut merged = (*base_map).clone();
     if let Some(peer) = peer_code {
-        if has_peer {
-            parse_defines_with_origin(peer, SymbolOrigin::CurrentDocument, &mut merged);
+        if has_define_directive(peer) {
+            scope.insert_from_source(peer, SymbolOrigin::CurrentDocument);
         }
     }
     if let Some(code) = current_code {
-        if has_cur {
-            parse_defines_with_origin(code, SymbolOrigin::CurrentSnippet, &mut merged);
+        if has_define_directive(code) {
+            scope.insert_from_source(code, SymbolOrigin::CurrentSnippet);
         }
     }
-    Arc::new(merged)
+    scope
 }
 
 /// Collect macros from project defines (`-D`), project `.h`/`.c` files, and the active code block.
@@ -397,7 +493,7 @@ fn substitute_macro_params(body: &str, params: &[String], args: &[String]) -> St
     out
 }
 
-trait MacroLookup {
+pub trait MacroLookup {
     fn get_macro(&self, name: &str) -> Option<&MacroDef>;
     fn has_macro(&self, name: &str) -> bool {
         self.get_macro(name).is_some()
@@ -411,34 +507,68 @@ impl MacroLookup for HashMap<String, MacroDef> {
     }
 }
 
-struct CombinedLookup<'a> {
-    primary: &'a HashMap<String, MacroDef>,
-    fallback: &'a HashMap<String, MacroDef>,
-}
-
-impl<'a> MacroLookup for CombinedLookup<'a> {
+impl MacroLookup for MacroScope {
     #[inline]
     fn get_macro(&self, name: &str) -> Option<&MacroDef> {
-        self.primary.get(name).or_else(|| self.fallback.get(name))
+        if let Some(def) = self.overlay.get(name) {
+            return Some(def);
+        }
+        let def = self.base.get(name)?;
+        if let Some(ref target) = self.excluded_file {
+            if macro_matches_normalized_file(def, target) {
+                return None;
+            }
+        }
+        Some(def)
     }
 }
 
-struct OverlayLookup<'a> {
-    base: &'a HashMap<String, MacroDef>,
+impl<T: MacroLookup + ?Sized> MacroLookup for &T {
+    #[inline]
+    fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+        (**self).get_macro(name)
+    }
+}
+
+impl<T: MacroLookup + ?Sized> MacroLookup for Arc<T> {
+    #[inline]
+    fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+        (**self).get_macro(name)
+    }
+}
+
+struct CombinedLookup<'a, P: MacroLookup + ?Sized, F: MacroLookup + ?Sized> {
+    primary: &'a P,
+    fallback: &'a F,
+}
+
+impl<'a, P: MacroLookup + ?Sized, F: MacroLookup + ?Sized> MacroLookup
+    for CombinedLookup<'a, P, F>
+{
+    #[inline]
+    fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+        self.primary
+            .get_macro(name)
+            .or_else(|| self.fallback.get_macro(name))
+    }
+}
+
+struct OverlayLookup<'a, B: MacroLookup + ?Sized> {
+    base: &'a B,
     overrides: &'a HashMap<String, Option<MacroDef>>,
 }
 
-impl<'a> MacroLookup for OverlayLookup<'a> {
+impl<'a, B: MacroLookup + ?Sized> MacroLookup for OverlayLookup<'a, B> {
     #[inline]
     fn get_macro(&self, name: &str) -> Option<&MacroDef> {
         match self.overrides.get(name) {
             Some(opt) => opt.as_ref(),
-            None => self.base.get(name),
+            None => self.base.get_macro(name),
         }
     }
 }
 
-fn expand_macro_expr_lookup<L: MacroLookup>(
+fn expand_macro_expr_lookup<L: MacroLookup + ?Sized>(
     expr: &str,
     defines: &L,
     depth: usize,
@@ -520,9 +650,9 @@ fn expand_macro_expr_lookup<L: MacroLookup>(
 }
 
 /// Expand object-like and simple function-like macros recursively with cycle guard.
-pub fn expand_macro_expr(
+pub fn expand_macro_expr<L: MacroLookup + ?Sized>(
     expr: &str,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     depth: usize,
     visiting: &mut HashSet<String>,
 ) -> String {
@@ -563,51 +693,11 @@ fn parse_macro_call_args(src: &str, open_paren: usize) -> Option<(Vec<String>, u
 }
 
 /// Evaluate a macro name (or short expression) into expanded text + optional constant integer value.
-pub fn evaluate_macro(
+pub fn evaluate_macro<L: MacroLookup + ?Sized>(
     name: &str,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
 ) -> Option<MacroEvalResult> {
-    let def = defines.get(name)?;
-    let mut visiting = HashSet::new();
-    visiting.insert(name.to_string());
-    let expanded = if def.params.is_some() {
-        def.body.clone()
-    } else if def.body.is_empty() {
-        "1 (flag)".to_string()
-    } else {
-        expand_macro_expr(&def.body, defines, 0, &mut visiting)
-    };
-
-    let numeric_value = if def.params.is_some() {
-        None
-    } else if def.body.is_empty() {
-        Some(1)
-    } else {
-        eval_c_const_expr(&expanded).and_then(|v| i64::try_from(v).ok())
-    };
-
-    let hex_value = numeric_value.map(|v| {
-        if v >= 0 {
-            format!("0x{:X}", v as u64)
-        } else {
-            format!("-0x{:X}", v.unsigned_abs())
-        }
-    });
-
-    Some(MacroEvalResult {
-        name: def.name.clone(),
-        raw_body: if let Some(ref p) = def.params {
-            format!("({}) {}", p.join(", "), def.body)
-        } else {
-            def.body.clone()
-        },
-        expanded,
-        numeric_value,
-        hex_value,
-        origin: def.origin.clone(),
-        source_file: def.source_file.clone(),
-        source_line: def.source_line,
-    })
+    evaluate_macro_lookup(name, defines)
 }
 
 fn extract_raw_enums_from_source(source: &str) -> CachedEnumFileIndex {
@@ -674,10 +764,10 @@ fn extract_raw_enums_from_source(source: &str) -> CachedEnumFileIndex {
     CachedEnumFileIndex { groups, names }
 }
 
-fn materialize_enum_groups(
+fn materialize_enum_groups<L: MacroLookup + ?Sized>(
     groups: &[Vec<CachedEnumerator>],
     origin: &SymbolOrigin,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     out: &mut HashMap<String, MacroDef>,
 ) {
     let source_file = match origin {
@@ -731,10 +821,10 @@ fn materialize_enum_groups(
 /// Extract C/C++ `enum` enumerators (including explicit expressions & implicit auto-incrementing
 /// values) using Tree-sitter AST so selecting enum constants (e.g. `FOC_MODE_OPEN_LOOP`) surfaces
 /// the unified HEX / DEC / BIN + Bit Inspector dashboard without polluting `#ifdef` macros.
-pub fn parse_enum_constants_from_source(
+pub fn parse_enum_constants_from_source<L: MacroLookup + ?Sized>(
     source: &str,
     rel_path: Option<&str>,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     out: &mut HashMap<String, MacroDef>,
 ) {
     if !source.contains("enum") {
@@ -748,7 +838,7 @@ pub fn parse_enum_constants_from_source(
     materialize_enum_groups(&idx.groups, &origin, defines, out);
 }
 
-fn evaluate_macro_lookup<L: MacroLookup>(name: &str, defines: &L) -> Option<MacroEvalResult> {
+fn evaluate_macro_lookup<L: MacroLookup + ?Sized>(name: &str, defines: &L) -> Option<MacroEvalResult> {
     let def = defines.get_macro(name)?;
     let mut visiting = HashSet::new();
     visiting.insert(name.to_string());
@@ -792,12 +882,58 @@ fn evaluate_macro_lookup<L: MacroLookup>(name: &str, defines: &L) -> Option<Macr
     })
 }
 
+/// Fast whole-word pre-filter checking whether `source` likely defines `name` as an `enum`
+/// enumerator rather than merely returning or comparing it (`return HAL_OK;`, `status != HAL_OK`).
+/// Only used to prioritize which files enter Tree-sitter AST indexing first (never replaces AST).
+fn file_likely_defines_enum_member(source: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let nlen = name.len();
+    for (idx, _) in source.match_indices(name) {
+        if idx > 0 && is_ident_continue(bytes[idx - 1]) {
+            continue;
+        }
+        let end = idx + nlen;
+        if end < bytes.len() && is_ident_continue(bytes[end]) {
+            continue;
+        }
+        let line_start = source[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let line_end = source[end..].find('\n').map(|p| end + p).unwrap_or(source.len());
+        let line = &source[line_start..line_end];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+        let before = source[line_start..idx].trim_end();
+        let after = source[end..line_end].trim_start();
+        let prev_ok = before.is_empty()
+            || before.ends_with('{')
+            || before.ends_with(',')
+            || before.ends_with("*/");
+        if !prev_ok {
+            continue;
+        }
+        let next_ok = after.is_empty()
+            || after.starts_with(',')
+            || after.starts_with('=')
+            || after.starts_with('}')
+            || after.starts_with('/')
+            || after.starts_with('\\');
+        if next_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Evaluate a C `enum` constant across project headers/sources and active code block.
-pub fn evaluate_enum_constant(
+pub fn evaluate_enum_constant<L: MacroLookup + ?Sized>(
     workspace_root: &Path,
     project_root: Option<&Path>,
     name: &str,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
     current_code: Option<&str>,
 ) -> Option<MacroEvalResult> {
     evaluate_enum_constant_in_scope(
@@ -812,54 +948,146 @@ pub fn evaluate_enum_constant(
 
 /// Scope-aware C `enum` constant evaluation across optional workspace files, same-document peer
 /// code blocks, and the active code block (zero disk scan when `workspace_root` is `None`).
-pub fn evaluate_enum_constant_in_scope(
+pub fn evaluate_enum_constant_in_scope<L: MacroLookup + ?Sized>(
     workspace_root: Option<&Path>,
     project_root: Option<&Path>,
     name: &str,
-    defines: &HashMap<String, MacroDef>,
+    defines: &L,
+    peer_code: Option<&str>,
+    current_code: Option<&str>,
+) -> Option<MacroEvalResult> {
+    evaluate_enum_constant_with_extra_files(
+        workspace_root,
+        project_root,
+        &[],
+        name,
+        defines,
+        peer_code,
+        current_code,
+    )
+}
+
+/// Like `evaluate_enum_constant_in_scope`, prioritizing `extra_files` (anchor-local TU files such
+/// as `key.c` + sibling `../Inc/key.h`) ahead of `project_root` so out-of-projectRoot anchored
+/// code blocks evaluate their own `enum` constants cleanly.
+pub fn evaluate_enum_constant_with_extra_files<L: MacroLookup + ?Sized>(
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    extra_files: &[Arc<CachedFile>],
+    name: &str,
+    defines: &L,
     peer_code: Option<&str>,
     current_code: Option<&str>,
 ) -> Option<MacroEvalResult> {
     let mut found_anywhere = false;
+    let mut extra_matched: Vec<Arc<CachedFile>> = Vec::new();
+    for cf in extra_files {
+        if !cf.has_enum || !cf.content.contains(name) {
+            continue;
+        }
+        if cached_enums_index(cf).names.contains(name) {
+            found_anywhere = true;
+            extra_matched.push(Arc::clone(cf));
+            break;
+        }
+    }
+
     let mut snippet_idx: Option<CachedEnumFileIndex> = None;
-    if let Some(code) = current_code {
-        if code.contains("enum") && code.contains(name) {
-            let idx = extract_raw_enums_from_source(code);
-            if idx.names.contains(name) {
-                found_anywhere = true;
+    if !found_anywhere {
+        if let Some(code) = current_code {
+            if code.contains("enum") && code.contains(name) {
+                let idx = extract_raw_enums_from_source(code);
+                if idx.names.contains(name) {
+                    found_anywhere = true;
+                }
+                snippet_idx = Some(idx);
             }
-            snippet_idx = Some(idx);
         }
     }
     let mut peer_idx: Option<CachedEnumFileIndex> = None;
-    if let Some(peer) = peer_code {
-        if peer.contains("enum") && peer.contains(name) {
-            let idx = extract_raw_enums_from_source(peer);
-            if idx.names.contains(name) {
-                found_anywhere = true;
+    if !found_anywhere {
+        if let Some(peer) = peer_code {
+            if peer.contains("enum") && peer.contains(name) {
+                let idx = extract_raw_enums_from_source(peer);
+                if idx.names.contains(name) {
+                    found_anywhere = true;
+                }
+                peer_idx = Some(idx);
             }
-            peer_idx = Some(idx);
         }
     }
 
-    let scanned = workspace_root.map(|ws| {
-        let search_root = project_root.unwrap_or(ws);
-        (ws, search_root, scan_project_files(search_root))
-    });
+    let scanned = if !found_anywhere {
+        workspace_root.map(|ws| {
+            let search_root = project_root.unwrap_or(ws);
+            (ws, search_root, scan_project_files(search_root))
+        })
+    } else {
+        None
+    };
 
-    // Scan cached single-pass AST enum indices only when a real workspace is active
+    // Scan cached single-pass AST enum indices only when a real workspace is active.
+    // Prioritize already-indexed files and likely header/enum-definition files before falling
+    // back so symbols like `HAL_OK` never trigger Tree-sitter parses on 40 `.c` call-site files.
     let mut matched_files: Vec<Arc<CachedFile>> = Vec::new();
-    if let Some((_, _, ref sc)) = scanned {
-        for cf in sc.files.iter() {
-            if !cf.has_enum {
-                continue;
+    if !found_anywhere {
+        if let Some((_, _, ref sc)) = scanned {
+            let is_header = |cf: &CachedFile| {
+                cf.path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("h")
+                            || ext.eq_ignore_ascii_case("hpp")
+                            || ext.eq_ignore_ascii_case("hh")
+                            || ext.eq_ignore_ascii_case("hxx")
+                    })
+            };
+            let mut primary_headers: Vec<&Arc<CachedFile>> = Vec::new();
+            let mut primary_sources: Vec<&Arc<CachedFile>> = Vec::new();
+            let mut fallback: Vec<&Arc<CachedFile>> = Vec::new();
+            for cf in sc.files.iter() {
+                if !cf.has_enum {
+                    continue;
+                }
+                if let Some(ast) = cf.ast_index.get() {
+                    if ast.enums.names.contains(name) {
+                        found_anywhere = true;
+                        matched_files.push(Arc::clone(cf));
+                        break;
+                    }
+                    continue;
+                }
+                if !cf.content.contains(name) {
+                    continue;
+                }
+                if file_likely_defines_enum_member(&cf.content, name) {
+                    if is_header(cf) {
+                        primary_headers.push(cf);
+                    } else {
+                        primary_sources.push(cf);
+                    }
+                } else {
+                    fallback.push(cf);
+                }
             }
-            if cf.ast_index.get().is_none() && !cf.content.contains(name) {
-                continue;
+            if !found_anywhere {
+                for cf in primary_headers.into_iter().chain(primary_sources) {
+                    if cached_enums_index(cf).names.contains(name) {
+                        found_anywhere = true;
+                        matched_files.push(Arc::clone(cf));
+                        break;
+                    }
+                }
             }
-            if cached_enums_index(cf).names.contains(name) {
-                found_anywhere = true;
-                matched_files.push(Arc::clone(cf));
+            if !found_anywhere {
+                for cf in fallback {
+                    if cached_enums_index(cf).names.contains(name) {
+                        found_anywhere = true;
+                        matched_files.push(Arc::clone(cf));
+                        break;
+                    }
+                }
             }
         }
     }
@@ -869,6 +1097,19 @@ pub fn evaluate_enum_constant_in_scope(
     }
 
     let mut enums: HashMap<String, MacroDef> = HashMap::new();
+    for cf in &extra_matched {
+        let idx = cached_enums_index(cf);
+        let mut roots: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ws) = workspace_root {
+            roots.push(ws);
+        }
+        if let Some(pr) = project_root {
+            roots.push(pr);
+        }
+        let rel = relative_slash_path(&cf.path, &roots);
+        let origin = SymbolOrigin::WorkspaceFile { rel_path: rel };
+        materialize_enum_groups(&idx.groups, &origin, defines, &mut enums);
+    }
     if let Some((ws, search_root, _)) = scanned.as_ref() {
         for cf in &matched_files {
             let idx = cached_enums_index(cf);
@@ -898,6 +1139,22 @@ pub fn evaluate_enum_constant_in_scope(
 
     // Cross-file / cross-block enum dependency fallback
     let mut all_enums = HashMap::new();
+    for cf in extra_files {
+        if !cf.has_enum {
+            continue;
+        }
+        let idx = cached_enums_index(cf);
+        let mut roots: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ws) = workspace_root {
+            roots.push(ws);
+        }
+        if let Some(pr) = project_root {
+            roots.push(pr);
+        }
+        let rel = relative_slash_path(&cf.path, &roots);
+        let origin = SymbolOrigin::WorkspaceFile { rel_path: rel };
+        materialize_enum_groups(&idx.groups, &origin, defines, &mut all_enums);
+    }
     if let Some((ws, search_root, ref sc)) = scanned {
         for cf in sc.files.iter() {
             if !cf.has_enum {
@@ -975,9 +1232,9 @@ pub fn file_predefines(
 
 /// Analyze `#if` / `#ifdef` / `#ifndef` / `#elif` / `#else` / `#endif` directives in `code`
 /// and return 1-based inactive line ranges for CodeMirror dimming.
-pub fn find_inactive_regions(
+pub fn find_inactive_regions<L: MacroLookup + ?Sized>(
     code: &str,
-    project_defines: &HashMap<String, MacroDef>,
+    project_defines: &L,
 ) -> Vec<InactiveRegion> {
     if !code.contains('#') {
         return Vec::new();
@@ -1168,7 +1425,7 @@ fn replace_undef_idents_for_if(expanded: &str) -> String {
     }
 }
 
-fn eval_preproc_condition<L: MacroLookup>(expr: &str, defines: &L) -> bool {
+fn eval_preproc_condition<L: MacroLookup + ?Sized>(expr: &str, defines: &L) -> bool {
     let resolved_defined: std::borrow::Cow<'_, str> = if expr.contains("defined") {
         let step1 = defined_paren_re().replace_all(expr, |caps: &regex::Captures| {
             if defines.has_macro(&caps[1]) {

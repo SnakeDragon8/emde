@@ -8,7 +8,21 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use emde_app_lib::hw_service::{
+    analyze_hex_block_service, analyze_hex_diff_service, analyze_reg_block_service,
+    analyze_reg_diff_service, ensure_svd_loaded_service, export_interactive_html_service,
+    inspect_hex_selection_service, lookup_svd_register_service, mount_svd_file_service,
+    scan_hex_proofread_issues, scan_reg_proofread_issues, set_active_svd_chip_service,
+    ExportHtmlRequest, HwScope,
+};
+use emde_app_lib::state::BinaryBufferStore;
 use emde_code::cache::{get_or_load_file, invalidate_workspace, with_validation_scope};
+use emde_core::fs::{canonical_normalized, relative_posix_path, resolve_within_roots};
+use emde_core::workspace::{merge_frontmatter_overrides, Endianness};
+use emde_hw::hex::HexAnalysisOverrides;
+use emde_hw::svd::SvdRegistry;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use emde_code::clangd::ClangdStatus;
 use emde_code::fold::get_code_folds;
 use emde_code::highlight::{
@@ -21,13 +35,18 @@ use emde_code::references::{
     find_references_in_scope, ReferenceOriginInput, ReferenceSearchOptions,
 };
 use emde_code::resolver::{
-    analyze_semantics, inspect_source_anchor_in_scope, resolve_symbol, AnalysisScope,
+    analyze_semantics_with_anchor, inspect_source_anchor_in_scope, resolve_symbol, AnalysisScope,
     ResolveSymbolInput,
 };
 use emde_code::symbols::{
     extract_symbol_source, list_project_symbols, resolve_code_anchor_path_in_scope,
 };
+use emde_core::agent_rules::{generate_agent_rules_file, AgentRuleTarget};
 use emde_core::anchor::check_document_anchors;
+use emde_core::annotation::{
+    create_annotation_for_image, load_annotation_sidecar, save_annotation_sidecar,
+    AnnotationDocument,
+};
 use emde_core::diagram::{extract_html_diagram, read_diagram_source};
 use emde_core::diff::{apply_selected_hunks, compute_hunk_diff};
 use emde_core::fs::{
@@ -59,9 +78,23 @@ struct BridgeState {
     ws_config: WorkspaceConfig,
     compile_info: Option<ProjectCompileInfo>,
     shared_sysinc: Option<Vec<String>>,
+    binary_buffers: BinaryBufferStore,
+    svd_registry: SvdRegistry,
+    epoch: u64,
 }
 
 impl BridgeState {
+    fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(ref ws) = self.ws_root {
+            out.push(canonical_normalized(ws));
+            if let Some(proj) = self.project_root(ws) {
+                out.push(canonical_normalized(&proj));
+            }
+        }
+        out
+    }
+
     fn root(&self) -> Result<PathBuf, String> {
         self.ws_root
             .clone()
@@ -117,6 +150,8 @@ impl BridgeState {
         let discovery = discover_workspace(&input).map_err(|e| e.to_string())?;
         let ws_root = PathBuf::from(&discovery.workspace_root);
         invalidate_workspace(&ws_root);
+        self.epoch += 1;
+        self.svd_registry.clear();
         self.ws_root = Some(ws_root.clone());
         self.ws_config = discovery.config.clone();
         self.compile_info = None;
@@ -425,16 +460,35 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
         }
         "run_proofread_scan" => {
             let root = state.root()?;
+            let proj = state.project_root(&root);
+            let allowed = state.allowed_roots();
             let cur = opt_str_arg(args, "currentDocPath");
             let md = str_arg(args, "markdown")?;
             let issues = with_validation_scope(|| {
-                scan_markdown_proofread_with_anchors(
+                let mut list = scan_markdown_proofread_with_anchors(
                     &root,
                     &state.ws_config,
                     cur.as_deref(),
                     &md,
                     extract_symbol_source,
-                )
+                )?;
+                let scope = HwScope {
+                    ws_root: Some(&root),
+                    project_root: proj.as_deref(),
+                    config: &state.ws_config,
+                    allowed_roots: &allowed,
+                    doc_path: cur.as_deref(),
+                    peer_code: None,
+                };
+                list.extend(scan_hex_proofread_issues(&scope, &md));
+                list.extend(scan_reg_proofread_issues(
+                    &scope,
+                    &md,
+                    &mut state.svd_registry,
+                    state.epoch,
+                ));
+                list.sort_by_key(|i| i.line);
+                Ok::<_, emde_core::EmdeError>(list)
             })
             .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(issues).unwrap())
@@ -525,6 +579,7 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
             let peer = opt_str_arg(args, "peerCode");
             let lang = str_arg(args, "language")?;
             let rel = opt_str_arg(args, "relPath");
+            let anchor_src = opt_str_arg(args, "anchorSrc");
             let abi = build_abi(args, &state.ws_config);
             let out = with_validation_scope(|| {
                 if let Ok(root) = state.root() {
@@ -536,12 +591,13 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                         compile_info: &info,
                         clangd: None,
                     };
-                    analyze_semantics(
+                    analyze_semantics_with_anchor(
                         scope,
                         &code,
                         peer.as_deref(),
                         &lang,
                         rel.as_deref(),
+                        anchor_src.as_deref(),
                         &abi,
                         false,
                     )
@@ -551,12 +607,13 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                         doc_dir: None,
                         system_include_dirs: &sysinc,
                     };
-                    analyze_semantics(
+                    analyze_semantics_with_anchor(
                         scope,
                         &code,
                         peer.as_deref(),
                         &lang,
                         rel.as_deref(),
+                        anchor_src.as_deref(),
                         &abi,
                         false,
                     )
@@ -574,6 +631,10 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
             let col = opt_usize_arg(args, "col");
             let anchor_src = opt_str_arg(args, "anchorSrc");
             let anchor_start_line = opt_usize_arg(args, "anchorStartLine");
+            let include_context_lines = args
+                .get("includeContextLines")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let abi = build_abi(args, &state.ws_config);
             let out = with_validation_scope(|| {
                 if let Ok(root) = state.root() {
@@ -597,6 +658,7 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                         anchor_src: anchor_src.as_deref(),
                         anchor_start_line,
                         abi: &abi,
+                        include_context_lines,
                     })
                 } else {
                     let sysinc = state.shared_sysinc();
@@ -616,6 +678,7 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                         anchor_src: anchor_src.as_deref(),
                         anchor_start_line,
                         abi: &abi,
+                        include_context_lines,
                     })
                 }
             });
@@ -672,6 +735,335 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
             let proj = state.project_root(&root);
             let list = with_validation_scope(|| list_project_symbols(&root, proj.as_deref(), 200));
             Ok(serde_json::to_value(list).unwrap())
+        }
+        "get_hw_status" => Ok(serde_json::to_value(emde_hw::engine_status()).unwrap()),
+        "open_binary_source" => {
+            let path_s = str_arg(args, "path")?;
+            let allowed = state.allowed_roots();
+            let root_refs: Vec<&Path> = allowed.iter().map(PathBuf::as_path).collect();
+            let cand = if Path::new(&path_s).is_absolute() {
+                PathBuf::from(&path_s)
+            } else {
+                state.root()?.join(&path_s)
+            };
+            let resolved = resolve_within_roots(&root_refs, &cand)
+                .ok_or_else(|| format!("拒绝访问授权范围外的路径：{path_s}"))?;
+            let size = std::fs::metadata(&resolved)
+                .map_err(|e| e.to_string())?
+                .len();
+            let rel_path = match state.root() {
+                Ok(ws) => relative_posix_path(&ws, &resolved),
+                Err(_) => normalize_slashes(&resolved),
+            };
+            let handle = state.binary_buffers.open(resolved, size);
+            Ok(json!({ "handle": handle, "size": size, "relPath": rel_path }))
+        }
+        "read_binary_slice" => {
+            let handle = str_arg(args, "handle")?;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let length = args.get("length").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let (path, size) = state
+                .binary_buffers
+                .get(&handle)
+                .ok_or_else(|| format!("无效或已关闭的二进制句柄：{handle}"))?;
+            if offset >= size || length == 0 {
+                return Ok(json!([]));
+            }
+            let capped = length.min(4 * 1024 * 1024).min((size - offset) as usize);
+            let mut file = File::open(&path).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(capped);
+            file.take(capped as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(buf).unwrap())
+        }
+        "close_binary_source" => {
+            let handle = str_arg(args, "handle")?;
+            Ok(Value::Bool(state.binary_buffers.close(&handle)))
+        }
+        "analyze_hex_block" => {
+            let code = str_arg(args, "code")?;
+            let doc_path = opt_str_arg(args, "docPath");
+            let peer_code = opt_str_arg(args, "peerCode");
+            let overrides: Option<HexAnalysisOverrides> = args
+                .get("overrides")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let ws_root = state.ws_root.clone();
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: doc_path.as_deref(),
+                peer_code: peer_code.as_deref(),
+            };
+            let res = analyze_hex_block_service(
+                &scope,
+                &code,
+                overrides.as_ref(),
+                &mut state.binary_buffers,
+            )?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "analyze_hex_diff" => {
+            let code = str_arg(args, "code")?;
+            let doc_path = opt_str_arg(args, "docPath");
+            let ws_root = state.ws_root.clone();
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: doc_path.as_deref(),
+                peer_code: None,
+            };
+            let res = analyze_hex_diff_service(&scope, &code)?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "inspect_hex_selection" => {
+            let bytes: Option<Vec<u8>> = args
+                .get("bytes")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let handle = opt_str_arg(args, "binaryHandle");
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let length = args.get("length").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let endian = opt_str_arg(args, "endian")
+                .map(|s| Endianness::from_lossy(&s))
+                .unwrap_or(Endianness::Little);
+            let res = inspect_hex_selection_service(
+                bytes.as_deref(),
+                handle.as_deref(),
+                offset,
+                length,
+                endian,
+                &mut state.binary_buffers,
+            )?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "ensure_svd_index" => {
+            let fm = opt_str_arg(args, "frontmatterYaml");
+            let extra: Vec<String> = args
+                .get("extraPaths")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let ws_root = state.ws_root.clone();
+            let cfg = match fm.as_deref() {
+                Some(y) if !y.trim().is_empty() => merge_frontmatter_overrides(&state.ws_config, y),
+                _ => state.ws_config.clone(),
+            };
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let res = ensure_svd_loaded_service(&scope, &extra, &mut state.svd_registry, state.epoch)?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "mount_svd_file" => {
+            let path = str_arg(args, "path")?;
+            let ws_root = state.ws_root.clone();
+            let res = mount_svd_file_service(
+                Path::new(&path),
+                ws_root.as_deref(),
+                &mut state.svd_registry,
+                state.epoch,
+            )?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "set_active_svd_chip" => {
+            let chip_id = str_arg(args, "chipId")?;
+            let ws_root = state.ws_root.clone();
+            let res = set_active_svd_chip_service(
+                &chip_id,
+                ws_root.as_deref(),
+                &mut state.svd_registry,
+            )?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "list_svd_chips" => Ok(serde_json::to_value(state.svd_registry.summaries()).unwrap()),
+        "list_svd_peripherals" => {
+            let hint = opt_str_arg(args, "chipHint");
+            Ok(serde_json::to_value(state.svd_registry.list_peripherals(hint.as_deref())).unwrap())
+        }
+        "lookup_svd_register" => {
+            let query = str_arg(args, "query")?;
+            let hint = opt_str_arg(args, "chipHint");
+            let ws_root = state.ws_root.clone();
+            let cfg = state.ws_config.clone();
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let hit = lookup_svd_register_service(
+                &scope,
+                &query,
+                hint.as_deref(),
+                &mut state.svd_registry,
+                state.epoch,
+            );
+            Ok(serde_json::to_value(hit).unwrap())
+        }
+        "analyze_reg_block" => {
+            let code = str_arg(args, "code")?;
+            let fm = opt_str_arg(args, "frontmatterYaml");
+            let ws_root = state.ws_root.clone();
+            let cfg = match fm.as_deref() {
+                Some(y) if !y.trim().is_empty() => merge_frontmatter_overrides(&state.ws_config, y),
+                _ => state.ws_config.clone(),
+            };
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let res = analyze_reg_block_service(&scope, &code, &mut state.svd_registry, state.epoch)?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "analyze_reg_diff" => {
+            let code = str_arg(args, "code")?;
+            let fm = opt_str_arg(args, "frontmatterYaml");
+            let ws_root = state.ws_root.clone();
+            let cfg = match fm.as_deref() {
+                Some(y) if !y.trim().is_empty() => merge_frontmatter_overrides(&state.ws_config, y),
+                _ => state.ws_config.clone(),
+            };
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let res = analyze_reg_diff_service(&scope, &code, &mut state.svd_registry, state.epoch)?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "load_annotation_sidecar" => {
+            let root = state.root()?;
+            let cur = opt_str_arg(args, "currentDocPath");
+            let img = str_arg(args, "imgSrc")?;
+            let ann = str_arg(args, "annParam")?;
+            let loaded = load_annotation_sidecar(&root, cur.as_deref(), &img, &ann)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(loaded).unwrap())
+        }
+        "create_annotation_for_image" => {
+            let root = state.root()?;
+            let cur = opt_str_arg(args, "currentDocPath");
+            let raw_img = str_arg(args, "rawImageSrc")?;
+            let alt = opt_str_arg(args, "altText").unwrap_or_default();
+            let created = create_annotation_for_image(&root, cur.as_deref(), &raw_img, &alt)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(created).unwrap())
+        }
+        "save_annotation_sidecar" => {
+            let root = state.root()?;
+            let cur = opt_str_arg(args, "currentDocPath");
+            let img = str_arg(args, "imgSrc")?;
+            let ann = str_arg(args, "annParam")?;
+            let doc: AnnotationDocument = serde_json::from_value(
+                args.get("doc").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|e| e.to_string())?;
+            let png = opt_str_arg(args, "pngBase64");
+            let saved = save_annotation_sidecar(
+                &root,
+                cur.as_deref(),
+                &img,
+                &ann,
+                doc,
+                png.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(saved).unwrap())
+        }
+        "generate_agent_rules" => {
+            let root = state.root()?;
+            let target: AgentRuleTarget = serde_json::from_value(
+                args.get("target")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String("agentsMd".to_string())),
+            )
+            .map_err(|e| e.to_string())?;
+            let res = generate_agent_rules_file(&root, target).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "export_interactive_html" => {
+            let markdown = str_arg(args, "markdown")?;
+            let title = opt_str_arg(args, "title").unwrap_or_else(|| "EMDE 文档".to_string());
+            let theme = opt_str_arg(args, "theme").unwrap_or_else(|| "light".to_string());
+            let doc_path = opt_str_arg(args, "docPath");
+            let output_raw = str_arg(args, "outputPath")?;
+            let mermaid_svgs: std::collections::BTreeMap<String, String> = args
+                .get("mermaidSvgs")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+
+            let ws_root = state.ws_root.clone();
+            let proj = ws_root.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let out_path = if Path::new(&output_raw).is_absolute() {
+                PathBuf::from(&output_raw)
+            } else {
+                state.root()?.join(&output_raw)
+            };
+            let mut write_roots = allowed.clone();
+            write_roots.push(std::env::temp_dir());
+            let root_refs: Vec<&Path> = write_roots.iter().map(PathBuf::as_path).collect();
+            let safe_out = resolve_within_roots(&root_refs, &out_path)
+                .ok_or_else(|| format!("拒绝写入授权目录外的导出路径：{output_raw}"))?;
+
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws_root.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: doc_path.as_deref(),
+                peer_code: None,
+            };
+            let res = export_interactive_html_service(
+                &scope,
+                ExportHtmlRequest {
+                    markdown: &markdown,
+                    title: &title,
+                    theme: &theme,
+                    mermaid_svgs,
+                    output_path: &safe_out,
+                },
+                &mut state.binary_buffers,
+                &mut state.svd_registry,
+                state.epoch,
+            )?;
+            Ok(serde_json::to_value(res).unwrap())
         }
         "take_pending_launch_targets" => Ok(json!([])),
         "get_input_method_state" => Ok(Value::Null),

@@ -1,21 +1,20 @@
-use crate::cache::get_or_load_file;
+use crate::cache::{get_or_load_file, with_exclude_dirs};
 use crate::clangd::ClangdClient;
 use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
 use crate::macros::{
-    collect_defines_for_scope, evaluate_enum_constant_in_scope, evaluate_macro, file_predefines,
-    find_inactive_regions, parse_defines_from_source, InactiveRegion, MacroEvalResult,
+    collect_defines_for_scope, evaluate_enum_constant_with_extra_files, evaluate_macro,
+    find_inactive_regions, InactiveRegion, MacroDef, MacroEvalResult, MacroLookup, MacroScope,
 };
-use crate::project::{virtual_snippet_path, ProjectCompileInfo};
+use crate::project::{virtual_snippet_path_for_slot, ProjectCompileInfo, VIRTUAL_TU_SLOTS};
 use crate::symbols::{
-    build_context_lines, build_header_lookup_result_in_scope, build_symbol_peek_info_in_scope,
-    classify_symbol_path_in_scope, enrich_definition_span, find_include_in_scope,
-    find_symbol_in_scope, is_asm_lang, is_linker_lang, parse_include_symbol_name,
-    resolve_code_anchor_path_in_scope, SymbolLocation, SymbolOrigin, SymbolPeekInfo,
+    build_context_lines, build_header_lookup_result_in_scope, classify_symbol_path_in_scope,
+    collect_anchor_tu_files, enrich_definition_span, find_include_in_scope,
+    find_symbol_in_anchor_tu, find_symbol_in_scope, inspect_cursor_ast_context, is_asm_lang,
+    is_linker_lang, parse_include_symbol_name, resolve_code_anchor_path_in_scope,
+    with_context_lines_enabled, SymbolLocation, SymbolOrigin, SymbolPeekInfo,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Explicit code-analysis scope separating a full project workspace from a standalone external
 /// or untitled document (zero fake sentinel paths, zero unintended disk scans).
@@ -88,6 +87,13 @@ impl<'a> AnalysisScope<'a> {
             Self::StandaloneDocument { .. } => &[],
         }
     }
+
+    pub fn exclude_dirs(&self) -> &'a [String] {
+        match self {
+            Self::Workspace { compile_info, .. } => &compile_info.exclude_dirs,
+            Self::StandaloneDocument { .. } => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +126,9 @@ pub struct ResolveSymbolInput<'a> {
     pub anchor_src: Option<&'a str>,
     pub anchor_start_line: Option<usize>,
     pub abi: &'a AbiSpec,
+    /// When `false` (Ctrl+Hover peek path), skips building 1,001–2,000 `ContextLine` strings
+    /// while still returning full `definition` coordinates and `peek` metadata.
+    pub include_context_lines: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,43 +258,27 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Resolve inactive `#if`/`#ifdef`/`#if 0` regions through the unified Route B pipeline:
-/// real file OR virtual C/C++ snippet via `clangd`, falling back cleanly to static preprocessor.
+/// real source files use `clangd` when available; unanchored Markdown snippets go straight to
+/// the millisecond static preprocessor with zero-copy `MacroScope` so opening 40 `#if` blocks
+/// never queues 80–900 ms per block inside a shared virtual TU lock.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_inactive_regions(
-    workspace_root: &Path,
-    project_root: Option<&Path>,
-    compile_info: &ProjectCompileInfo,
+pub fn resolve_inactive_regions<L: MacroLookup + ?Sized>(
+    _workspace_root: &Path,
+    _project_root: Option<&Path>,
+    _compile_info: &ProjectCompileInfo,
     clangd: Option<&ClangdClient>,
     file_path: Option<&Path>,
     language: &str,
     code: &str,
-    defines: &HashMap<String, crate::macros::MacroDef>,
+    defines: &L,
 ) -> Vec<InactiveRegion> {
+    if !(code.contains('#') && code.contains("if")) {
+        return Vec::new();
+    }
     let lang_l = if is_cpp_lang(language) { "cpp" } else { "c" };
-    if let Some(client) = clangd {
-        if let Some(path) = file_path {
-            if let Some(regions) = client.inactive_regions(path, lang_l, code) {
-                return regions;
-            }
-        } else if !code.trim().is_empty() {
-            let vpath = virtual_snippet_path(
-                workspace_root,
-                project_root,
-                compile_info,
-                is_cpp_lang(language),
-            );
-            let wrapped = wrap_virtual_c_snippet_with_headers(code, &compile_info.default_headers);
-            let raw_regions = client.with_virtual_tu_lock(|| {
-                client.inactive_regions(&vpath, lang_l, &wrapped.code)
-            });
-            if let Some(raw_regions) = raw_regions {
-                let line_count = code.lines().count();
-                return remap_virtual_inactive_regions(
-                    raw_regions,
-                    wrapped.preamble_lines,
-                    line_count,
-                );
-            }
+    if let (Some(client), Some(path)) = (clangd, file_path) {
+        if let Some(regions) = client.inactive_regions(path, lang_l, code) {
+            return regions;
         }
     }
     find_inactive_regions(code, defines)
@@ -303,6 +296,70 @@ pub fn analyze_semantics(
     abi: &AbiSpec,
     clangd_running: bool,
 ) -> SemanticsOutput {
+    analyze_semantics_with_anchor(
+        scope,
+        code,
+        peer_code,
+        language,
+        rel_path,
+        None,
+        abi,
+        clangd_running,
+    )
+}
+
+/// Like `analyze_semantics`, also accepting an optional `anchor_src` (for Markdown code blocks
+/// anchored to a real `.c`/`.h` file) so `#if` dimming evaluates against the anchored file's own
+/// local `#include "..."` companion headers even when outside `projectRoot`.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_semantics_with_anchor(
+    scope: AnalysisScope<'_>,
+    code: &str,
+    peer_code: Option<&str>,
+    language: &str,
+    rel_path: Option<&str>,
+    anchor_src: Option<&str>,
+    abi: &AbiSpec,
+    clangd_running: bool,
+) -> SemanticsOutput {
+    with_exclude_dirs(scope.exclude_dirs(), || {
+        analyze_semantics_inner(
+            scope,
+            code,
+            peer_code,
+            language,
+            rel_path,
+            anchor_src,
+            abi,
+            clangd_running,
+        )
+    })
+}
+
+fn is_path_outside_project_root(path: &Path, project_root: Option<&Path>) -> bool {
+    let Some(pr) = project_root else {
+        return false;
+    };
+    let Ok(canon_p) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(canon_pr) = std::fs::canonicalize(pr) else {
+        return false;
+    };
+    !canon_p.starts_with(&canon_pr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_semantics_inner(
+    scope: AnalysisScope<'_>,
+    code: &str,
+    peer_code: Option<&str>,
+    language: &str,
+    rel_path: Option<&str>,
+    anchor_src: Option<&str>,
+    abi: &AbiSpec,
+    clangd_running: bool,
+) -> SemanticsOutput {
     let lang_l = language.trim().to_ascii_lowercase();
     let engine_mode = if clangd_running {
         "clangd".to_string()
@@ -317,53 +374,110 @@ pub fn analyze_semantics(
         };
     }
 
+    let needs_preproc = code.contains('#') && code.contains("if");
+    let needs_layout = code.contains("struct") || code.contains("union");
+    if !needs_preproc && !needs_layout {
+        return SemanticsOutput {
+            inactive_regions: Vec::new(),
+            struct_layouts: Vec::new(),
+            engine_mode,
+        };
+    }
+
+    let ws_root = scope.workspace_root();
+    let proj_root = scope.project_root();
+    let doc_dir = scope.doc_dir();
+    let inc_dirs = scope.include_dirs();
+    let sysinc_dirs = scope.system_include_dirs();
+
     let mut defines = collect_defines_for_scope(
-        scope.workspace_root(),
-        scope.project_root(),
+        ws_root,
+        proj_root,
         scope.cli_defines(),
         peer_code,
         rel_path.is_none().then_some(code),
     );
     if let Some(path) = rel_path {
-        defines = file_predefines(defines, path);
+        defines = defines.with_excluded_file(path);
     }
 
-    let inactive_regions = match scope {
-        AnalysisScope::Workspace {
-            workspace_root,
-            project_root,
-            compile_info,
-            clangd,
-        } => {
-            let file = rel_path.and_then(|path| {
-                resolve_code_anchor_path_in_scope(
-                    Some(workspace_root),
-                    project_root,
-                    None,
-                    &compile_info.system_include_dirs,
-                    path,
-                )
-            });
-            resolve_inactive_regions(
+    // Overlay macros from anchor-local TU companion headers (e.g. `01_Provincial_MultiFile/Core/Inc/key.h`
+    // for an anchored excerpt from `key.c`) so `#if KEY_MODE_DOUBLE_CLICK == 1` evaluates against the
+    // anchored sub-project's true headers rather than an unrelated `projectRoot`.
+    let effective_anchor = anchor_src.or(rel_path);
+    let anchor_abs = effective_anchor.and_then(|src| {
+        resolve_code_anchor_path_in_scope(ws_root, proj_root, doc_dir, sysinc_dirs, src)
+    });
+    if let Some(ref abs) = anchor_abs {
+        let tu_files =
+            collect_anchor_tu_files(abs, ws_root, proj_root, doc_dir, inc_dirs, sysinc_dirs);
+        let mut roots: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ws) = ws_root {
+            roots.push(ws);
+        }
+        if let Some(pr) = proj_root {
+            roots.push(pr);
+        }
+        for cf in &tu_files {
+            if rel_path.is_some() && same_path(&cf.path, abs) {
+                continue;
+            }
+            let rel = crate::cache::relative_slash_path(&cf.path, &roots);
+            defines.insert_cached_file_defines(cf, &rel);
+        }
+    }
+
+    let inactive_regions = if !needs_preproc {
+        Vec::new()
+    } else {
+        match scope {
+            AnalysisScope::Workspace {
                 workspace_root,
                 project_root,
                 compile_info,
                 clangd,
-                file.as_deref(),
-                &lang_l,
-                code,
-                &defines,
-            )
+            } => {
+                let file = rel_path.and_then(|path| {
+                    resolve_code_anchor_path_in_scope(
+                        Some(workspace_root),
+                        project_root,
+                        None,
+                        &compile_info.system_include_dirs,
+                        path,
+                    )
+                });
+                let file_outside_proj = file
+                    .as_deref()
+                    .is_some_and(|f| is_path_outside_project_root(f, project_root));
+                if file_outside_proj {
+                    find_inactive_regions(code, &defines)
+                } else {
+                    resolve_inactive_regions(
+                        workspace_root,
+                        project_root,
+                        compile_info,
+                        clangd,
+                        file.as_deref(),
+                        &lang_l,
+                        code,
+                        &defines,
+                    )
+                }
+            }
+            AnalysisScope::StandaloneDocument { .. } => find_inactive_regions(code, &defines),
         }
-        AnalysisScope::StandaloneDocument { .. } => find_inactive_regions(code, &defines),
     };
 
-    if let Some(path) = rel_path {
-        if code.contains("define") {
-            parse_defines_from_source(code, Some(path), Arc::make_mut(&mut defines));
+    let struct_layouts = if needs_layout {
+        if let Some(path) = rel_path {
+            if code.contains("define") {
+                defines.insert_from_rel_path(code, Some(path));
+            }
         }
-    }
-    let struct_layouts = compute_struct_layouts(code, abi, &defines);
+        compute_struct_layouts(code, abi, &defines)
+    } else {
+        Vec::new()
+    };
 
     SemanticsOutput {
         inactive_regions,
@@ -468,8 +582,18 @@ struct ClangdTargetDoc {
     abs_line0: usize,
     col0: usize,
     is_virtual: bool,
+    virtual_slot: usize,
     preamble_lines: usize,
     whole_real_file: bool,
+}
+
+fn fnv1a_slot(bytes: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) % VIRTUAL_TU_SLOTS
 }
 
 fn prepare_clangd_target(
@@ -514,22 +638,30 @@ fn prepare_clangd_target(
             abs_line0,
             col0,
             is_virtual: false,
+            virtual_slot: 0,
             preamble_lines: 0,
             whole_real_file: whole_file,
         });
     }
 
-    // 1B: Unanchored Markdown C/C++ snippet -> in-memory Virtual Translation Unit
+    // 1B: Unanchored Markdown C/C++ snippet -> hashed slot inside bounded Virtual TU pool
     if input.code.trim().is_empty() {
         return None;
     }
-    let vpath = virtual_snippet_path(
+    let virtual_slot = fnv1a_slot(input.code.as_bytes());
+    let vpath = virtual_snippet_path_for_slot(
         workspace_root,
         project_root,
         compile_info,
         is_cpp_lang(input.language),
+        virtual_slot,
     );
-    let wrapped = wrap_virtual_c_snippet_with_headers(input.code, &compile_info.default_headers);
+    let default_hdrs = if compile_info.virtual_default_headers == Some(false) {
+        &[][..]
+    } else {
+        compile_info.default_headers.as_slice()
+    };
+    let wrapped = wrap_virtual_c_snippet_with_headers(input.code, default_hdrs);
     let abs_line0 = wrapped.preamble_lines + line.saturating_sub(1);
     Some(ClangdTargetDoc {
         path: vpath,
@@ -538,20 +670,161 @@ fn prepare_clangd_target(
         abs_line0,
         col0,
         is_virtual: true,
+        virtual_slot,
         preamble_lines: wrapped.preamble_lines,
         whole_real_file: false,
     })
 }
 
-/// Two-layer Route B symbol resolver unified across Workspace & StandaloneDocument scopes:
-/// - **Layer 1 (Language Frontend)**:
-///   - `#include` headers resolved via `clangd` (in Workspace) + `doc_dir` O(1) probes + `include_dirs`/`system_include_dirs` (including shared app `sysinc/`).
-///   - C/C++ resolved via `clangd` for BOTH real/anchored files AND unanchored Markdown C/C++ blocks (VTU) when in a workspace.
-///   - ASM / Linker Script files skip `clangd` (architectural boundary: handled by ASM/LD frontend).
-/// - **Layer 2 (Unified Symbol Graph & Document-Coherent Static Engine)**:
-///   - Upgrades `clangd` forward prototypes (`declaration`) and pure `extern` declarations to true `.c`/`.S`/`.ld` definitions.
-///   - Unifies current-block locals, project symbols (Workspace), current snippet, same-document peer C/C++ blocks, and shared `sysinc/`.
+/// O(1) direct definition lookup for known `#define` macros using the cached macro table
+/// (skips scanning/Tree-sitter-parsing 50+ HAL headers such as 13k-line `stm32g431xx.h`).
+fn build_macro_direct_location(
+    def: &MacroDef,
+    input: &ResolveSymbolInput<'_>,
+) -> Option<SymbolLocation> {
+    if !is_c_family_lang(input.language) {
+        return None;
+    }
+    let start_line = def.source_line?;
+    // Never shadow a lexical local variable / parameter or struct member access at the cursor
+    if let Some(ctx) = inspect_cursor_ast_context(
+        input.code,
+        input.language,
+        input.symbol_name,
+        input.line,
+        input.col,
+    ) {
+        if ctx.is_field_access || ctx.local_decl.is_some() {
+            return None;
+        }
+    }
+
+    let cached_file;
+    let (source_text, file_path, rel_path, language): (&str, String, String, Option<String>) =
+        match &def.origin {
+            SymbolOrigin::WorkspaceFile { rel_path } => {
+                let ws_root = input.scope.workspace_root();
+                let proj_root = input.scope.project_root();
+                let doc_dir = input.scope.doc_dir();
+                let sysinc_dirs = input.scope.system_include_dirs();
+                let abs = resolve_code_anchor_path_in_scope(
+                    ws_root,
+                    proj_root,
+                    doc_dir,
+                    sysinc_dirs,
+                    rel_path,
+                )?;
+                cached_file = get_or_load_file(&abs)?;
+                (
+                    cached_file.content.as_str(),
+                    abs.to_string_lossy().replace('\\', "/"),
+                    rel_path.clone(),
+                    None,
+                )
+            }
+            SymbolOrigin::CurrentSnippet => (
+                input.code,
+                def.origin.virtual_file_tag().to_string(),
+                def.origin.display_rel_path(),
+                Some(input.language.to_string()),
+            ),
+            SymbolOrigin::CurrentDocument => (
+                input.peer_code?,
+                def.origin.virtual_file_tag().to_string(),
+                def.origin.display_rel_path(),
+                Some(input.language.to_string()),
+            ),
+            _ => return None,
+        };
+
+    if start_line == 0 {
+        return None;
+    }
+    let mut iter = source_text.lines().skip(start_line - 1);
+    let first_raw = iter.next()?;
+    let first = first_raw.trim();
+    if !first.starts_with('#') || !first.contains(input.symbol_name) {
+        return None;
+    }
+    let mut end_line = start_line;
+    let mut cur_raw = first_raw;
+    while cur_raw.trim_end().ends_with('\\') {
+        let Some(next_line) = iter.next() else {
+            break;
+        };
+        end_line += 1;
+        cur_raw = next_line;
+    }
+    Some(SymbolLocation {
+        name: input.symbol_name.to_string(),
+        kind: "macro".to_string(),
+        origin: def.origin.clone(),
+        file_path,
+        rel_path,
+        start_line,
+        end_line,
+        signature: first.to_string(),
+        context_lines: build_context_lines(source_text, start_line, end_line, 500),
+        source_engine: "tree-sitter".to_string(),
+        language,
+    })
+}
+
 pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
+    with_exclude_dirs(input.scope.exclude_dirs(), || {
+        with_context_lines_enabled(input.include_context_lines, || resolve_symbol_inner(input))
+    })
+}
+
+fn is_plain_c_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Extract the C identifier token at 1-based `(line_1based, utf16_col_1based)` in `source`.
+/// Used to detect `clangd` error-recovery mismatches (e.g. unknown `Key_t` in `volatile Key_t Key[4];`
+/// causing Clang to recover `Key` as `volatile int[4]` and return `Key`'s location for `Key_t`).
+fn ident_at_line_col(source: &str, line_1based: usize, utf16_col_1based: usize) -> Option<&str> {
+    let line = source.lines().nth(line_1based.saturating_sub(1))?;
+    let target_u16 = utf16_col_1based.saturating_sub(1);
+    let mut u16_acc = 0usize;
+    let mut byte_idx = line.len();
+    for (idx, ch) in line.char_indices() {
+        if u16_acc >= target_u16 {
+            byte_idx = idx;
+            break;
+        }
+        u16_acc += ch.len_utf16();
+    }
+    let bytes = line.as_bytes();
+    if byte_idx >= bytes.len() {
+        return None;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if !is_id(bytes[byte_idx]) {
+        return None;
+    }
+    let mut start = byte_idx;
+    while start > 0 && is_id(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = byte_idx + 1;
+    while end < bytes.len() && is_id(bytes[end]) {
+        end += 1;
+    }
+    let tok = &line[start..end];
+    if is_plain_c_ident(tok) {
+        Some(tok)
+    } else {
+        None
+    }
+}
+
+fn resolve_symbol_inner(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
     let mut lsp_hover: Option<String> = None;
     let mut lsp_def: Option<SymbolLocation> = None;
 
@@ -562,11 +835,20 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
     let sysinc_dirs = input.scope.system_include_dirs();
     let clangd = input.scope.clangd();
 
-    let anchor_file_entry = input.anchor_src.and_then(|src_rel| {
-        let resolved =
-            resolve_code_anchor_path_in_scope(ws_root, proj_root, doc_dir, sysinc_dirs, src_rel)?;
-        get_or_load_file(&resolved)
+    let effective_anchor_rel = input.anchor_src.or(input.rel_path);
+    let anchor_abs_path = effective_anchor_rel.and_then(|src_rel| {
+        resolve_code_anchor_path_in_scope(ws_root, proj_root, doc_dir, sysinc_dirs, src_rel)
     });
+    let anchor_file_entry = anchor_abs_path.as_deref().and_then(get_or_load_file);
+    let anchor_tu_files = anchor_abs_path
+        .as_deref()
+        .map(|abs| {
+            collect_anchor_tu_files(abs, ws_root, proj_root, doc_dir, inc_dirs, sysinc_dirs)
+        })
+        .unwrap_or_default();
+    let anchor_outside_project_root = anchor_abs_path
+        .as_deref()
+        .is_some_and(|abs| is_path_outside_project_root(abs, proj_root));
 
     let resolved_anchor_start_line: Option<usize> = input.anchor_start_line.or_else(|| {
         let full_src = anchor_file_entry.as_ref()?.content.as_str();
@@ -593,7 +875,7 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
                     resolved_anchor_start_line,
                 ) {
                     let raw_def = if target.is_virtual {
-                        client.with_virtual_tu_lock(|| {
+                        client.with_virtual_tu_slot_lock(target.virtual_slot, || {
                             client
                                 .sync_document(&target.path, target.lang_id, &target.full_src)
                                 .ok()
@@ -660,7 +942,7 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
                 resolved_anchor_start_line,
             ) {
                 let query_result = if target.is_virtual {
-                    client.with_virtual_tu_lock(|| {
+                    client.with_virtual_tu_slot_lock(target.virtual_slot, || {
                         client
                             .sync_document(&target.path, target.lang_id, &target.full_src)
                             .ok()
@@ -725,49 +1007,59 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
                                 } else {
                                     def_cached.content.as_str()
                                 };
-                            let (origin, rel) = classify_symbol_path_in_scope(
-                                ws_root,
-                                proj_root,
-                                doc_dir,
-                                sysinc_dirs,
-                                &def_path,
-                            );
-                            let def_lang = def_path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("c");
-                            let (resolved_name, resolved_kind, span_start, span_end) =
-                                enrich_definition_span(
-                                    def_lang,
-                                    def_text,
-                                    input.symbol_name,
-                                    def.line,
-                                    Some(def.col),
+                            // Guard against `clangd` error-recovery mismatches (e.g. when a missing
+                            // local header causes `volatile Key_t Key[4];` to recover `Key` as `int[4]`
+                            // and return `Key`'s token range when querying `Key_t`).
+                            let clangd_ident_mismatch = is_plain_c_ident(input.symbol_name)
+                                && ident_at_line_col(def_text, def.line, def.col)
+                                    .is_some_and(|tok| tok != input.symbol_name);
+                            if clangd_ident_mismatch {
+                                lsp_hover = None;
+                            } else {
+                                let (origin, rel) = classify_symbol_path_in_scope(
+                                    ws_root,
+                                    proj_root,
+                                    doc_dir,
+                                    sysinc_dirs,
+                                    &def_path,
                                 );
-                            let sig = def_text
-                                .lines()
-                                .nth(span_start.saturating_sub(1))
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            lsp_def = Some(SymbolLocation {
-                                name: resolved_name,
-                                kind: resolved_kind,
-                                origin,
-                                file_path: def.file_path.replace('\\', "/"),
-                                rel_path: rel,
-                                start_line: span_start,
-                                end_line: span_end,
-                                signature: sig,
-                                context_lines: build_context_lines(
-                                    def_text,
-                                    span_start,
-                                    span_end,
-                                    500,
-                                ),
-                                source_engine: "clangd".to_string(),
-                                language: None,
-                            });
+                                let def_lang = def_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("c");
+                                let (resolved_name, resolved_kind, span_start, span_end) =
+                                    enrich_definition_span(
+                                        def_lang,
+                                        def_text,
+                                        input.symbol_name,
+                                        def.line,
+                                        Some(def.col),
+                                    );
+                                let sig = def_text
+                                    .lines()
+                                    .nth(span_start.saturating_sub(1))
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                lsp_def = Some(SymbolLocation {
+                                    name: resolved_name,
+                                    kind: resolved_kind,
+                                    origin,
+                                    file_path: def.file_path.replace('\\', "/"),
+                                    rel_path: rel,
+                                    start_line: span_start,
+                                    end_line: span_end,
+                                    signature: sig,
+                                    context_lines: build_context_lines(
+                                        def_text,
+                                        span_start,
+                                        span_end,
+                                        500,
+                                    ),
+                                    source_engine: "clangd".to_string(),
+                                    language: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -776,43 +1068,6 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
     }
 
     // === Layer 2: Unified Symbol Graph & Document-Coherent Static Engine ===
-    let defines: Arc<HashMap<String, crate::macros::MacroDef>> = collect_defines_for_scope(
-        ws_root,
-        proj_root,
-        input.scope.cli_defines(),
-        input.peer_code,
-        Some(input.code),
-    );
-    let skip_enum_scan = lsp_def.as_ref().is_some_and(|d| {
-        matches!(
-            d.kind.as_str(),
-            "function"
-                | "struct"
-                | "union"
-                | "typedef"
-                | "declaration"
-                | "field"
-                | "label"
-                | "linker_symbol"
-                | "param"
-                | "local"
-        )
-    });
-    let macro_eval = evaluate_macro(input.symbol_name, &defines).or_else(|| {
-        if skip_enum_scan {
-            None
-        } else {
-            evaluate_enum_constant_in_scope(
-                ws_root,
-                proj_root,
-                input.symbol_name,
-                &defines,
-                input.peer_code,
-                Some(input.code),
-            )
-        }
-    });
-
     let is_upgradeable_forward_decl = |d: &SymbolLocation| -> bool {
         if d.kind == "declaration" {
             return true;
@@ -822,7 +1077,99 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
             && !d.signature.contains('=')
     };
 
-    let definition = match lsp_def {
+    // When the anchored/real file sits OUTSIDE `projectRoot` (multi-subproject workspace such as
+    // `01_Provincial_MultiFile/Core/Src/key.c` while `projectRoot` is `03_National_ThreeFile_Minimal`),
+    // `clangd`'s `compile_commands.json` lacks that sub-project's local `-I` dirs and error-recovers
+    // local types as `int` (`volatile int Key[4]`). Authoritatively resolve symbols defined inside
+    // `anchor_tu_files` from the local TU first, while still letting `clangd` / `projectRoot` resolve
+    // shared HAL/CMSIS symbols (`HAL_GetTick`, `GPIOB`, `uint32_t`).
+    let mut anchor_tu_priority_def: Option<SymbolLocation> = None;
+    if anchor_outside_project_root && !anchor_tu_files.is_empty() {
+        if let Some(hit) = find_symbol_in_anchor_tu(
+            ws_root,
+            proj_root,
+            &anchor_tu_files,
+            input.symbol_name,
+            Some(input.code),
+            input.language,
+            input.line,
+            input.col,
+        ) {
+            // Drop potentially corrupted clangd `int`-recovery hover/def for local sub-project symbols
+            lsp_def = None;
+            lsp_hover = None;
+            anchor_tu_priority_def = Some(hit);
+        }
+    }
+
+    // When `clangd` already resolved a non-forward definition AND its hover confirms a plain
+    // function/param/local/global (never a macro, enum, struct, union, field, or typedef), skip
+    // scanning/loading the workspace macro table completely.
+    let clangd_confirmed_non_macro = anchor_tu_priority_def.is_none()
+        && lsp_def
+            .as_ref()
+            .is_some_and(|d| !is_upgradeable_forward_decl(d))
+        && lsp_hover
+            .as_deref()
+            .and_then(crate::symbols::parse_clangd_hover_kind)
+            .is_some_and(|k| matches!(k.as_str(), "fn" | "param" | "local" | "global"));
+
+    let mut defines: MacroScope = if clangd_confirmed_non_macro {
+        MacroScope::empty()
+    } else {
+        collect_defines_for_scope(
+            ws_root,
+            proj_root,
+            input.scope.cli_defines(),
+            input.peer_code,
+            input.rel_path.is_none().then_some(input.code),
+        )
+    };
+    if !clangd_confirmed_non_macro {
+        if !anchor_tu_files.is_empty() {
+            let mut roots: Vec<&Path> = Vec::with_capacity(2);
+            if let Some(ws) = ws_root {
+                roots.push(ws);
+            }
+            if let Some(pr) = proj_root {
+                roots.push(pr);
+            }
+            for cf in &anchor_tu_files {
+                if let (Some(_), Some(ref abs)) = (input.rel_path, &anchor_abs_path) {
+                    if same_path(&cf.path, abs) {
+                        continue;
+                    }
+                }
+                let rel = crate::cache::relative_slash_path(&cf.path, &roots);
+                defines.insert_cached_file_defines(cf, &rel);
+            }
+        }
+        if let Some(rel) = input.rel_path {
+            if input.code.contains('#') && input.code.contains("define") {
+                defines.insert_from_rel_path(input.code, Some(rel));
+            }
+        }
+    }
+    // Match `find_symbol_in_scope` priority: anchor-TU / dirty WorkspaceFile macros win first,
+    // followed by project-wide WorkspaceFile macros (Priority 3), ahead of Markdown snippet/document
+    // overlays (Priority 4).
+    let direct_macro_def = if clangd_confirmed_non_macro {
+        None
+    } else if let Some(ov) = defines
+        .overlay_get(input.symbol_name)
+        .filter(|d| matches!(d.origin, SymbolOrigin::WorkspaceFile { .. }))
+    {
+        Some(ov)
+    } else if input.rel_path.is_some() {
+        defines.get_macro(input.symbol_name)
+    } else {
+        defines
+            .base_arc()
+            .get(input.symbol_name)
+            .or_else(|| defines.get_macro(input.symbol_name))
+    };
+
+    let definition = match anchor_tu_priority_def.or(lsp_def) {
         Some(ref d) if is_upgradeable_forward_decl(d) => {
             let upgraded = find_symbol_in_scope(
                 ws_root,
@@ -834,7 +1181,7 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
                 input.language,
                 None,
                 None,
-                None,
+                effective_anchor_rel,
                 None,
                 inc_dirs,
                 sysinc_dirs,
@@ -845,30 +1192,80 @@ pub fn resolve_symbol(input: ResolveSymbolInput<'_>) -> ResolveSymbolOutput {
                         && (!cand.signature.trim_start().starts_with("extern ")
                             || cand.signature.contains('=')))
             });
-            upgraded.or(lsp_def)
+            upgraded.or_else(|| Some(d.clone()))
         }
-        other => other.or_else(|| {
-            find_symbol_in_scope(
-                ws_root,
-                proj_root,
-                doc_dir,
-                input.symbol_name,
-                Some(input.code),
-                input.peer_code,
-                input.language,
-                input.line,
-                input.col,
-                input.anchor_src,
-                resolved_anchor_start_line,
-                inc_dirs,
-                sysinc_dirs,
-            )
-        }),
+        other => other
+            .or_else(|| direct_macro_def.and_then(|d| build_macro_direct_location(d, &input)))
+            .or_else(|| {
+                find_symbol_in_scope(
+                    ws_root,
+                    proj_root,
+                    doc_dir,
+                    input.symbol_name,
+                    Some(input.code),
+                    input.peer_code,
+                    input.language,
+                    input.line,
+                    input.col,
+                    effective_anchor_rel,
+                    resolved_anchor_start_line,
+                    inc_dirs,
+                    sysinc_dirs,
+                )
+            }),
     };
 
-    let peek = build_symbol_peek_info_in_scope(
+    // Only run project-wide enum evaluation after `definition` is resolved:
+    // if `definition` is already known to be a function/struct/typedef/variable/local/etc.,
+    // skip scanning `.c`/`.h` enum indices completely (prevents parsing 40 HAL `.c` call-site files!).
+    let skip_enum_scan = direct_macro_def.is_some()
+        || definition.as_ref().is_some_and(|d| {
+            matches!(
+                d.kind.as_str(),
+                "function"
+                    | "struct"
+                    | "union"
+                    | "typedef"
+                    | "declaration"
+                    | "field"
+                    | "label"
+                    | "linker_symbol"
+                    | "param"
+                    | "parameter"
+                    | "local"
+                    | "variable"
+                    | "macro"
+            )
+        });
+    let macro_eval = evaluate_macro(input.symbol_name, &defines).or_else(|| {
+        if skip_enum_scan {
+            None
+        } else {
+            evaluate_enum_constant_with_extra_files(
+                ws_root,
+                proj_root,
+                &anchor_tu_files,
+                input.symbol_name,
+                &defines,
+                input.peer_code,
+                Some(input.code),
+            )
+        }
+    });
+
+    let def_source_override = definition.as_ref().and_then(|def| {
+        let rel = input.rel_path?;
+        if emde_core::fs::paths_equal_norm(Path::new(rel), Path::new(&def.rel_path)) {
+            Some(input.code)
+        } else {
+            None
+        }
+    });
+
+    let peek = crate::symbols::build_symbol_peek_info_with_source(
         input.symbol_name,
         definition.as_ref(),
+        def_source_override,
         macro_eval.as_ref(),
         lsp_hover.as_deref(),
         input.abi,
@@ -987,6 +1384,7 @@ void read_spd(SpdFrame_t *f) {
             anchor_src: None,
             anchor_start_line: None,
             abi: &abi,
+            include_context_lines: true,
         });
         assert_eq!(
             base_res.macro_eval.as_ref().and_then(|m| m.numeric_value),
@@ -1010,6 +1408,7 @@ void read_spd(SpdFrame_t *f) {
             anchor_src: None,
             anchor_start_line: None,
             abi: &abi,
+            include_context_lines: true,
         });
         assert_eq!(
             stdint_res.definition.as_ref().map(|d| d.rel_path.as_str()),
@@ -1028,6 +1427,7 @@ void read_spd(SpdFrame_t *f) {
             anchor_src: None,
             anchor_start_line: None,
             abi: &abi,
+            include_context_lines: true,
         });
         assert_eq!(
             u32_res.definition.as_ref().map(|d| d.rel_path.as_str()),
@@ -1047,6 +1447,7 @@ void read_spd(SpdFrame_t *f) {
             anchor_src: None,
             anchor_start_line: None,
             abi: &abi,
+            include_context_lines: true,
         });
         assert_eq!(
             sib_res.definition.as_ref().map(|d| d.rel_path.as_str()),
@@ -1066,6 +1467,7 @@ void read_spd(SpdFrame_t *f) {
             anchor_src: None,
             anchor_start_line: None,
             abi: &abi,
+            include_context_lines: true,
         });
         assert_eq!(
             field_res.peek.as_ref().and_then(|p| p.meta_right.as_deref()),
@@ -1077,5 +1479,389 @@ void read_spd(SpdFrame_t *f) {
         assert_eq!(sem.inactive_regions[0].start_line, 10);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_anchored_file_outside_project_root_via_anchor_local_tu() {
+        let base = std::env::temp_dir().join(format!(
+            "emde_anchor_tu_scope_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Multi-subproject workspace: projectRoot points to `03_National` (lowercase `key_t` / `KEY_TIME_LONG 2000`),
+        // while Markdown anchors a code block to sibling `01_Provincial/Core/Src/key.c` (with `../Inc/key.h`).
+        let nat_inc = base.join("firmware/03_National/Core/Inc");
+        let nat_src = base.join("firmware/03_National/Core/Src");
+        let prov_inc = base.join("firmware/01_Provincial/Core/Inc");
+        let prov_src = base.join("firmware/01_Provincial/Core/Src");
+        std::fs::create_dir_all(&nat_inc).unwrap();
+        std::fs::create_dir_all(&nat_src).unwrap();
+        std::fs::create_dir_all(&prov_inc).unwrap();
+        std::fs::create_dir_all(&prov_src).unwrap();
+
+        std::fs::write(
+            nat_src.join("bsp.c"),
+            "#define KEY_TIME_LONG 2000\ntypedef struct { uint32_t timer; uint8_t state; } key_t;\nvolatile key_t key[4];\nuint32_t HAL_GetTick(void) { return 0; }\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            prov_inc.join("key.h"),
+            r#"#ifndef __KEY_H
+#define __KEY_H
+#define KEY_MODE_DOUBLE_CLICK 0
+#define KEY_TIME_LONG 1000
+typedef enum {
+    S0_IDLE = 0,
+    S1_HELD,
+    S4_LONG_HELD,
+} KeyState_t;
+typedef struct {
+    uint8_t LastHold:1, Hold:1, Down:1, Up:1, Single:1, Double:1, Long:1, Repeat:1;
+    KeyState_t State;
+    uint32_t Timer;
+} Key_t;
+extern volatile Key_t Key[4];
+#endif
+"#,
+        )
+        .unwrap();
+
+        let key_c = r#"#include "key.h"
+
+volatile Key_t Key[4];
+
+void Key_Scan() {
+    Key[0].Hold = 1;
+    for(int i=0;i<4;i++) {
+        Key[i].LastHold = Key[i].Hold;
+    }
+}
+
+void Key_Driver() {
+    for(int i=0;i<4;i++) {
+        switch(Key[i].State) {
+            case S0_IDLE:
+                if(Key[i].Hold) {
+                    Key[i].Timer = HAL_GetTick();
+                    Key[i].State = S1_HELD;
+                }
+                break;
+            case S1_HELD:
+#if KEY_MODE_DOUBLE_CLICK == 1
+                Key[i].Timer = HAL_GetTick();
+#else
+                Key[i].Single = 1;
+#endif
+                if(HAL_GetTick() - Key[i].Timer > KEY_TIME_LONG) {
+                    Key[i].Long = 1;
+                    Key[i].Timer = HAL_GetTick();
+                    Key[i].State = S4_LONG_HELD;
+                }
+                break;
+        }
+    }
+}
+"#;
+        std::fs::write(prov_src.join("key.c"), key_c).unwrap();
+
+        let proj_root = base.join("firmware/03_National");
+        let compile_info = ProjectCompileInfo::default();
+        let abi = AbiSpec {
+            pointer_bits: 32,
+            endian: "little".to_string(),
+            pack: None,
+        };
+        let scope = AnalysisScope::Workspace {
+            workspace_root: &base,
+            project_root: Some(&proj_root),
+            compile_info: &compile_info,
+            clangd: None,
+        };
+        let anchor_rel = "firmware/01_Provincial/Core/Src/key.c";
+        let key_scan_snippet = "void Key_Scan() {\n    Key[0].Hold = 1;\n    for(int i=0;i<4;i++) {\n        Key[i].LastHold = Key[i].Hold;\n    }\n}";
+        let key_driver_snippet = key_c.split("void Key_Driver()").nth(1).map(|rest| format!("void Key_Driver(){rest}")).unwrap();
+
+        // 1. Key[0] AND Key[i] BOTH resolve to `key.c:3` (`volatile Key_t Key[4];`)
+        let key0 = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "Key",
+            code: key_scan_snippet,
+            peer_code: None,
+            language: "c",
+            rel_path: None,
+            line: Some(2),
+            col: Some(5),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(5),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(key0.definition.as_ref().map(|d| d.rel_path.as_str()), Some(anchor_rel));
+        assert_eq!(key0.definition.as_ref().map(|d| d.start_line), Some(3));
+
+        // 2. Key[0].Hold resolves to `Key_t.Hold` in sibling `../Inc/key.h`
+        let hold = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "Hold",
+            code: key_scan_snippet,
+            peer_code: None,
+            language: "c",
+            rel_path: None,
+            line: Some(2),
+            col: Some(12),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(5),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(hold.definition.as_ref().map(|d| d.name.as_str()), Some("Key_t.Hold"));
+        assert_eq!(
+            hold.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/01_Provincial/Core/Inc/key.h")
+        );
+
+        // 3. `Key_t` on line 3 of `key.c` resolves to `typedef struct ... Key_t` in `key.h`
+        let key_t = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "Key_t",
+            code: key_c,
+            peer_code: None,
+            language: "c",
+            rel_path: Some(anchor_rel),
+            line: Some(3),
+            col: Some(10),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(1),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(key_t.definition.as_ref().map(|d| d.kind.as_str()), Some("struct"));
+        assert_eq!(
+            key_t.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/01_Provincial/Core/Inc/key.h")
+        );
+
+        // 4. `S1_HELD` enum resolves & evaluates to `1` from `key.h`
+        let s1 = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "S1_HELD",
+            code: &key_driver_snippet,
+            peer_code: None,
+            language: "c",
+            rel_path: None,
+            line: Some(7),
+            col: Some(36),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(12),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            s1.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/01_Provincial/Core/Inc/key.h")
+        );
+        assert_eq!(s1.macro_eval.as_ref().and_then(|m| m.numeric_value), Some(1));
+
+        // 5. `KEY_MODE_DOUBLE_CLICK` resolves to `key.h` (`0`), and `KEY_TIME_LONG` resolves to
+        //    `key.h` (`1000`) instead of `03_National/bsp.c` (`2000`).
+        let mode_macro = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "KEY_MODE_DOUBLE_CLICK",
+            code: &key_driver_snippet,
+            peer_code: None,
+            language: "c",
+            rel_path: None,
+            line: Some(11),
+            col: Some(5),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(12),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            mode_macro.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/01_Provincial/Core/Inc/key.h")
+        );
+        assert_eq!(mode_macro.macro_eval.as_ref().and_then(|m| m.numeric_value), Some(0));
+
+        let long_macro = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "KEY_TIME_LONG",
+            code: &key_driver_snippet,
+            peer_code: None,
+            language: "c",
+            rel_path: None,
+            line: Some(16),
+            col: Some(51),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(12),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            long_macro.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/01_Provincial/Core/Inc/key.h")
+        );
+        assert_eq!(long_macro.macro_eval.as_ref().and_then(|m| m.numeric_value), Some(1000));
+
+        // 6. `Key[i].Long`, `Key[i].Timer`, `Key[i].State` resolve to `Key_t` fields in `key.h`
+        for (field, line_no) in [("Long", 17usize), ("Timer", 18usize), ("State", 19usize)] {
+            let line_str = key_driver_snippet.lines().nth(line_no - 1).unwrap();
+            let col = line_str.find(field).unwrap() + 1;
+            let res = resolve_symbol(ResolveSymbolInput {
+                scope,
+                symbol_name: field,
+                code: &key_driver_snippet,
+                peer_code: None,
+                language: "c",
+                rel_path: None,
+                line: Some(line_no),
+                col: Some(col),
+                anchor_src: Some(anchor_rel),
+                anchor_start_line: Some(12),
+                abi: &abi,
+                include_context_lines: false,
+            });
+            assert_eq!(
+                res.definition.as_ref().map(|d| d.name.as_str()),
+                Some(format!("Key_t.{field}").as_str()),
+                "field {field} should resolve to Key_t.{field}"
+            );
+        }
+
+        // 7. Shared HAL symbol `HAL_GetTick` STILL resolves from `projectRoot`!
+        let hal = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "HAL_GetTick",
+            code: &key_driver_snippet,
+            peer_code: None,
+            language: "c",
+            rel_path: None,
+            line: Some(6),
+            col: Some(36),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(12),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            hal.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/03_National/Core/Src/bsp.c")
+        );
+
+        // 8. `#include "key.h"` inside `key.c` resolves to sibling `../Inc/key.h`
+        let inc = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "\"key.h\"",
+            code: key_c,
+            peer_code: None,
+            language: "c",
+            rel_path: Some(anchor_rel),
+            line: Some(1),
+            col: Some(10),
+            anchor_src: Some(anchor_rel),
+            anchor_start_line: Some(1),
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            inc.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("firmware/01_Provincial/Core/Inc/key.h")
+        );
+
+        // 9. `#if KEY_MODE_DOUBLE_CLICK == 1` dims the inactive `#if` branch using `key.h`
+        let sem = analyze_semantics_with_anchor(
+            scope,
+            &key_driver_snippet,
+            None,
+            "c",
+            None,
+            Some(anchor_rel),
+            &abi,
+            false,
+        );
+        assert_eq!(sem.inactive_regions.len(), 1);
+        assert_eq!(sem.inactive_regions[0].start_line, 12);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_all_declarators_in_comma_separated_declarations_and_typedefs() {
+        let abi = AbiSpec {
+            pointer_bits: 32,
+            endian: "little".to_string(),
+            pack: None,
+        };
+        let scope = AnalysisScope::StandaloneDocument {
+            doc_dir: None,
+            system_include_dirs: &[],
+        };
+        let snippet = "int oldPwd[3], newPwd[3];\n/* note */\nif (sscanf((char *)rxBuf, \"%s-%s\", oldPwd, newPwd) == 2) { }\n";
+
+        // Both the 1st declarator (`oldPwd`) and 2nd declarator (`newPwd`) must resolve in snippet
+        for sym in ["oldPwd", "newPwd"] {
+            let line3 = snippet.lines().nth(2).unwrap();
+            let col = line3.find(sym).unwrap() + 1;
+            let res = resolve_symbol(ResolveSymbolInput {
+                scope,
+                symbol_name: sym,
+                code: snippet,
+                peer_code: None,
+                language: "c",
+                rel_path: None,
+                line: Some(3),
+                col: Some(col),
+                anchor_src: None,
+                anchor_start_line: None,
+                abi: &abi,
+                include_context_lines: false,
+            });
+            assert_eq!(res.definition.as_ref().map(|d| d.name.as_str()), Some(sym));
+            assert_eq!(res.definition.as_ref().map(|d| d.start_line), Some(1));
+            assert!(res.peek.is_some(), "peek should exist for {sym}");
+        }
+
+        // Peer block referencing `&newPwd[0]` + multi-declarator typedef in peer block
+        let peer = "typedef uint8_t ByteAlias_t, *BytePtr_t;\nint oldPwd[3], newPwd[3];\n";
+        let next_block = "BytePtr_t p;\nif (sscanf((char *)rxBuf, \"%1d\", &newPwd[0]) == 1) {}\n";
+        let peer_new_pwd = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "newPwd",
+            code: next_block,
+            peer_code: Some(peer),
+            language: "c",
+            rel_path: None,
+            line: Some(2),
+            col: Some(35),
+            anchor_src: None,
+            anchor_start_line: None,
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            peer_new_pwd.definition.as_ref().map(|d| d.rel_path.as_str()),
+            Some("当前文档")
+        );
+        let peer_typedef = resolve_symbol(ResolveSymbolInput {
+            scope,
+            symbol_name: "BytePtr_t",
+            code: next_block,
+            peer_code: Some(peer),
+            language: "c",
+            rel_path: None,
+            line: Some(1),
+            col: Some(1),
+            anchor_src: None,
+            anchor_start_line: None,
+            abi: &abi,
+            include_context_lines: false,
+        });
+        assert_eq!(
+            peer_typedef.definition.as_ref().map(|d| d.kind.as_str()),
+            Some("typedef")
+        );
     }
 }

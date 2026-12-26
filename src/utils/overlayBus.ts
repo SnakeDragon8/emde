@@ -19,12 +19,19 @@ type Listener = () => void;
 export interface BlockingOverlayOptions {
   /** Invoked when Escape is pressed while this overlay is top-most on the LIFO stack. */
   onEscape?: () => void;
+  /**
+   * Whether this overlay suppresses passive `Ctrl+Hover` peeks while active.
+   * Defaults to `true` for modals/popovers/iframes; set `false` for inline native viewers
+   * (e.g. Hex / HexDiff) that participate in LIFO Escape without blocking numeric hover peeks.
+   */
+  blocksPeek?: boolean;
 }
 
 interface BlockingOverlayEntry {
   token: number;
   id: string;
   onEscape?: () => void;
+  blocksPeek: boolean;
 }
 
 // Dashboards outrank passive previews, including requests still waiting for IPC.
@@ -43,7 +50,7 @@ export function registerDashboard(el: HTMLElement): () => void {
 }
 
 export function canShowPeek(): boolean {
-  if (hasBlockingOverlay()) return false;
+  if (blockingOverlayStack.some((e) => e.blocksPeek)) return false;
   for (const el of dashboards) {
     // tabPopoverStore parks pinned cards from other documents with display:none.
     if (el.isConnected && el.style.display !== "none") return false;
@@ -107,8 +114,11 @@ export function getPopoverSettleDelayMs(): number {
 export function registerBlockingOverlay(id: string, opts?: BlockingOverlayOptions): () => void {
   ensureGlobalEscapeListener();
   const token = nextOverlayToken++;
-  blockingOverlayStack.push({ token, id, onEscape: opts?.onEscape });
-  dismissAllPassivePopovers();
+  const blocksPeek = opts?.blocksPeek !== false;
+  blockingOverlayStack.push({ token, id, onEscape: opts?.onEscape, blocksPeek });
+  if (blocksPeek) {
+    dismissAllPassivePopovers();
+  }
   let released = false;
   return () => {
     if (released) return;

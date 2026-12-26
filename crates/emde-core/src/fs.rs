@@ -28,6 +28,11 @@ const IGNORED_DIRS: &[&str] = &[
     "dist",
     "build",
     "__pycache__",
+    "Objects",
+    "Listings",
+    "Debug",
+    "Release",
+    "CMakeFiles",
 ];
 
 /// Strip Windows verbatim prefixes (`\\?\UNC\` and `\\?\`), normalize drive-letter casing on
@@ -310,10 +315,17 @@ pub fn relative_posix_path(from_dir: &Path, to_path: &Path) -> String {
 
 pub fn list_workspace_tree(workspace_root: &Path, max_depth: usize) -> Result<Vec<TreeNode>> {
     let root_norm = normalize_lexical(workspace_root);
-    walk_dir(&root_norm, &root_norm, 0, max_depth)
+    let root_slash = normalize_slashes(&root_norm).trim_end_matches('/').to_string();
+    walk_dir(&root_norm, &root_slash, "", 0, max_depth)
 }
 
-fn walk_dir(root: &Path, dir: &Path, depth: usize, max_depth: usize) -> Result<Vec<TreeNode>> {
+fn walk_dir(
+    dir: &Path,
+    dir_slash: &str,
+    rel_prefix: &str,
+    depth: usize,
+    max_depth: usize,
+) -> Result<Vec<TreeNode>> {
     if depth > max_depth {
         return Ok(Vec::new());
     }
@@ -333,28 +345,38 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, max_depth: usize) -> Result<V
             continue;
         };
 
+        let rel_path = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let abs_slash = if dir_slash.is_empty() {
+            name.clone()
+        } else {
+            format!("{dir_slash}/{name}")
+        };
+
         if file_type.is_dir() {
-            if IGNORED_DIRS.contains(&name.as_str()) {
+            if IGNORED_DIRS.contains(&name.as_str()) || name.starts_with("cmake-build-") {
                 continue;
             }
             // Hide .emde/cache from tree, keep .emde visible if user wants workspace.json
-            let rel_path = relative_posix_path(root, &path);
             if rel_path == ".emde/cache" {
                 continue;
             }
-            let children = walk_dir(root, &path, depth + 1, max_depth).unwrap_or_default();
+            let children =
+                walk_dir(&path, &abs_slash, &rel_path, depth + 1, max_depth).unwrap_or_default();
             dirs.push(TreeNode {
                 name,
-                path: normalize_slashes(&path),
+                path: abs_slash,
                 rel_path,
                 is_dir: true,
                 children,
             });
         } else if file_type.is_file() {
-            let rel_path = relative_posix_path(root, &path);
             files.push(TreeNode {
                 name,
-                path: normalize_slashes(&path),
+                path: abs_slash,
                 rel_path,
                 is_dir: false,
                 children: Vec::new(),

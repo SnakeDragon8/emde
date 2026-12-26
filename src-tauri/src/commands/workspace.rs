@@ -3,7 +3,9 @@ use crate::state::{
     bump_epoch, current_config, current_epoch, current_root, resolve_extra_watch_dirs,
     resolve_project_root, AppState,
 };
-use emde_code::cache::invalidate_workspace;
+use emde_code::cache::{
+    invalidate_paths, invalidate_workspace, register_watched_root, unregister_watched_root,
+};
 use emde_core::diagram::{
     extract_html_diagram as core_extract_diagram, read_diagram_source as core_read_diagram,
     ExtractedDiagram,
@@ -17,7 +19,7 @@ use emde_core::fs::{
     save_workspace_asset_bytes as core_save_ws_asset_bytes, stat_workspace_file as core_stat_file,
     write_text_file, FileStatInfo, SavedAsset, TreeNode,
 };
-use emde_core::history::record_snapshot;
+use emde_core::history::record_save_transition;
 use emde_core::watcher::WorkspaceWatcher;
 use emde_core::workspace::{discover_workspace, init_workspace_config, WorkspaceDiscovery};
 use serde::Serialize;
@@ -53,6 +55,14 @@ fn is_markdown_rel_path(rel: &str) -> bool {
         || lower.ends_with(".mdwn")
 }
 
+fn clear_watched_code_roots(state: &AppState) {
+    if let Ok(mut guard) = state.watched_code_roots.lock() {
+        for prev in guard.drain(..) {
+            unregister_watched_root(&prev);
+        }
+    }
+}
+
 fn spawn_workspace_watcher(
     app: AppHandle,
     ws_root: PathBuf,
@@ -63,25 +73,53 @@ fn spawn_workspace_watcher(
         let app_emit = app.clone();
         let ws_root_cb = ws_root.clone();
         let watched_extra_cb = extra_watch_dirs.clone();
+        let watched_extra_reg = extra_watch_dirs.clone();
         let started = WorkspaceWatcher::start(ws_root.clone(), extra_watch_dirs, move |ev| {
             let st = app_emit.state::<AppState>();
             if current_epoch(&st) != epoch {
                 return;
             }
-            // Only invalidate C/C++ file & macro caches when source, IDE project, or config actually changed;
-            // saving a `.md` document must never evict thousands of cached firmware ASTs.
-            if !ev.source_paths.is_empty() || ev.config_changed || ev.ide_project_changed {
+            // Surgical per-file invalidation when only source files changed; reserve full
+            // workspace eviction for config / IDE project structure changes.
+            if ev.config_changed || ev.ide_project_changed {
                 invalidate_workspace(&ws_root_cb);
                 for dir in &watched_extra_cb {
                     invalidate_workspace(dir);
                 }
+            } else if !ev.source_paths.is_empty() {
+                let abs_paths: Vec<PathBuf> = ev
+                    .source_paths
+                    .iter()
+                    .map(|rel| {
+                        let p = PathBuf::from(rel);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            ws_root_cb.join(p)
+                        }
+                    })
+                    .collect();
+                invalidate_paths(&abs_paths);
             }
-            if ev.ide_project_changed {
+            if ev.ide_project_changed || ev.compile_commands_changed {
                 if let Ok(mut ci_g) = st.compile_info.lock() {
                     *ci_g = None;
                 }
                 if let Ok(mut cl_g) = st.clangd.lock() {
                     *cl_g = None;
+                }
+            }
+            if ev.config_changed
+                || ev
+                    .hardware_paths
+                    .iter()
+                    .any(|p| p.to_ascii_lowercase().ends_with(".svd"))
+            {
+                if let Ok(mut s_g) = st.svd_index.lock() {
+                    s_g.clear();
+                }
+                if let Ok(mut r_g) = st.svd_registry.write() {
+                    r_g.clear();
                 }
             }
             if ev.config_changed {
@@ -118,6 +156,19 @@ fn spawn_workspace_watcher(
         if let Some(watcher) = started {
             let st = app.state::<AppState>();
             if current_epoch(&st) == epoch {
+                clear_watched_code_roots(&st);
+                let mut roots = Vec::with_capacity(1 + watched_extra_reg.len());
+                register_watched_root(&ws_root);
+                roots.push(ws_root);
+                for dir in &watched_extra_reg {
+                    if dir.is_dir() {
+                        register_watched_root(dir);
+                        roots.push(dir.clone());
+                    }
+                }
+                if let Ok(mut guard) = st.watched_code_roots.lock() {
+                    *guard = roots;
+                }
                 if let Ok(mut w_guard) = st.watcher.lock() {
                     *w_guard = Some(watcher);
                 }
@@ -169,6 +220,7 @@ fn activate_workspace_inner(
     if let Ok(mut g) = state.clangd.lock() {
         *g = None;
     }
+    clear_watched_code_roots(state);
     if let Ok(mut w_guard) = state.watcher.lock() {
         *w_guard = None;
     }
@@ -177,6 +229,9 @@ fn activate_workspace_inner(
     }
     if let Ok(mut s_guard) = state.svd_index.lock() {
         s_guard.clear();
+    }
+    if let Ok(mut r_guard) = state.svd_registry.write() {
+        r_guard.clear();
     }
     if let Ok(mut h_guard) = state.hw_status.lock() {
         *h_guard = None;
@@ -326,14 +381,9 @@ pub async fn write_markdown_file(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let root = current_root(&state)?;
-        // Capture previous disk content into local history before overwriting when content changed
-        if let Ok(prev) = read_text_file(&root, &path) {
-            if prev != content {
-                let _ = record_snapshot(&root, &path, &prev, "save");
-            }
-        }
+        let prev = read_text_file(&root, &path).ok();
         write_text_file(&root, &path, &content).map_err(|e| e.to_string())?;
-        let _ = record_snapshot(&root, &path, &content, "save");
+        let _ = record_save_transition(&root, &path, prev.as_deref(), &content);
         Ok(())
     })
     .await
@@ -380,8 +430,23 @@ pub async fn rename_workspace_entry(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let root = current_root(&state)?;
+        let old_full = resolve_within_workspace(&root, &old_rel_path).ok();
+        let was_file = old_full.as_ref().is_some_and(|p| p.is_file());
         core_rename_entry(&root, &old_rel_path, &new_rel_path).map_err(|e| e.to_string())?;
-        invalidate_workspace(&root);
+        if was_file {
+            if !(is_markdown_rel_path(&old_rel_path) && is_markdown_rel_path(&new_rel_path)) {
+                let mut changed = Vec::with_capacity(2);
+                if let Some(p) = old_full {
+                    changed.push(p);
+                }
+                if let Ok(new_full) = resolve_within_workspace(&root, &new_rel_path) {
+                    changed.push(new_full);
+                }
+                invalidate_paths(&changed);
+            }
+        } else {
+            invalidate_workspace(&root);
+        }
         Ok(())
     })
     .await
@@ -393,8 +458,18 @@ pub async fn delete_workspace_entry(app: AppHandle, rel_path: String) -> Result<
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let root = current_root(&state)?;
+        let full = resolve_within_workspace(&root, &rel_path).ok();
+        let was_file = full.as_ref().is_some_and(|p| p.is_file());
         core_delete_entry(&root, &rel_path).map_err(|e| e.to_string())?;
-        invalidate_workspace(&root);
+        if was_file {
+            if !is_markdown_rel_path(&rel_path) {
+                if let Some(p) = full {
+                    invalidate_paths(&[p]);
+                }
+            }
+        } else {
+            invalidate_workspace(&root);
+        }
         Ok(())
     })
     .await

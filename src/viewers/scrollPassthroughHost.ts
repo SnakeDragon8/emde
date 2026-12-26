@@ -7,12 +7,21 @@ export interface ScrollPassthroughOptions {
   content: HTMLElement;
   /** Unique overlay bus ID used for LIFO Escape deactivation. */
   overlayId: string;
+  /**
+   * Activation strategy:
+   * - `"shield"` (default): overlays a click-to-activate transparent shield (required for sandboxed iframes).
+   * - `"native"`: no blocking shield — hover and first-click go directly to native DOM/Canvas controls while
+   *   still locking/unlocking internal overflow scrolling and LIFO Escape deactivation cleanly.
+   */
+  mode?: "shield" | "native";
   /** Optional toolbar `Esc` button whose visibility mirrors active state. */
   escBtn?: HTMLButtonElement | null;
   /** Called whenever active state transitions (`true` = interactive, `false` = scroll passthrough). */
   onActiveChange?: (active: boolean) => void;
   /** Called right after clicking the passthrough shield activates the surface. */
   onActivate?: () => void;
+  /** Called when Escape (via overlayBus) or `deactivate()` dismisses an active host. */
+  onEscape?: () => void;
   /** Optional double-click handler on the shield (e.g. switch preview back to source code). */
   onDoubleClick?: () => void;
   /** When true, prevents `Ctrl+Wheel` inside an active non-iframe host from hijacking document zoom. */
@@ -40,12 +49,16 @@ export interface ScrollPassthroughHandle {
 export function mountScrollPassthroughHost(
   opts: ScrollPassthroughOptions
 ): ScrollPassthroughHandle {
+  const mode = opts.mode ?? "shield";
   const wrap = document.createElement("div");
   wrap.className = "emde-scroll-passthrough";
+  wrap.setAttribute("data-passthrough-mode", mode);
   wrap.setAttribute("data-sandbox-active", "false");
 
-  const shield = document.createElement("div");
-  shield.className = "emde-passthrough-shield";
+  const shield = mode === "shield" ? document.createElement("div") : null;
+  if (shield) {
+    shield.className = "emde-passthrough-shield";
+  }
 
   let active = false;
   let destroyed = false;
@@ -56,14 +69,20 @@ export function mountScrollPassthroughHost(
     if (active === next) return;
     active = next;
     wrap.setAttribute("data-sandbox-active", active ? "true" : "false");
-    shield.style.display = active ? "none" : "block";
-    if (opts.escBtn) {
+    if (shield) {
+      shield.style.display = active ? "none" : "block";
+    }
+    if (opts.escBtn && mode === "shield") {
       opts.escBtn.style.display = active ? "inline-flex" : "none";
     }
     if (active) {
       if (!releaseOverlay) {
         releaseOverlay = registerBlockingOverlay(opts.overlayId, {
-          onEscape: () => setActive(false),
+          blocksPeek: mode !== "native",
+          onEscape: () => {
+            opts.onEscape?.();
+            setActive(false);
+          },
         });
       }
     } else if (releaseOverlay) {
@@ -78,16 +97,32 @@ export function mountScrollPassthroughHost(
     setActive(true);
     opts.onActivate?.();
   };
-  shield.addEventListener("click", onShieldClick);
+  if (shield) {
+    shield.addEventListener("click", onShieldClick);
+  }
 
-  const onShieldDblClick = opts.onDoubleClick
-    ? (e: MouseEvent) => {
-        e.preventDefault();
-        e.stopPropagation();
-        opts.onDoubleClick?.();
-      }
-    : null;
-  if (onShieldDblClick) {
+  const onNativeMouseDown =
+    mode === "native"
+      ? () => {
+          if (!active) {
+            setActive(true);
+            opts.onActivate?.();
+          }
+        }
+      : null;
+  if (onNativeMouseDown) {
+    wrap.addEventListener("mousedown", onNativeMouseDown, { capture: true });
+  }
+
+  const onShieldDblClick =
+    shield && opts.onDoubleClick
+      ? (e: MouseEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          opts.onDoubleClick?.();
+        }
+      : null;
+  if (shield && onShieldDblClick) {
     shield.addEventListener("dblclick", onShieldDblClick);
   }
 
@@ -112,20 +147,32 @@ export function mountScrollPassthroughHost(
   document.addEventListener("mousedown", outsideClickHandler);
 
   wrap.appendChild(opts.content);
-  wrap.appendChild(shield);
+  if (shield) {
+    wrap.appendChild(shield);
+  }
   opts.container.appendChild(wrap);
 
   return {
     wrap,
     isActive: () => active,
     activate: () => setActive(true),
-    deactivate: () => setActive(false),
+    deactivate: () => {
+      if (active) {
+        opts.onEscape?.();
+      }
+      setActive(false);
+    },
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
       setActive(false);
-      shield.removeEventListener("click", onShieldClick);
-      if (onShieldDblClick) {
+      if (shield) {
+        shield.removeEventListener("click", onShieldClick);
+      }
+      if (onNativeMouseDown) {
+        wrap.removeEventListener("mousedown", onNativeMouseDown, { capture: true });
+      }
+      if (shield && onShieldDblClick) {
         shield.removeEventListener("dblclick", onShieldDblClick);
       }
       if (onWrapWheel) {

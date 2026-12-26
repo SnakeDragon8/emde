@@ -19,12 +19,15 @@ pub struct WorkspaceFsEvent {
     pub sidecar_paths: Vec<String>,
     pub config_changed: bool,
     #[serde(default)]
+    pub compile_commands_changed: bool,
+    #[serde(default)]
     pub ide_project_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchedDomain {
     Config,
+    CompileCommands,
     IdeProject,
     Sidecar,
     Hardware,
@@ -57,8 +60,18 @@ fn should_ignore_path(path: &Path) -> bool {
         }
         if matches!(
             name.as_ref(),
-            ".git" | "node_modules" | "target" | "dist" | "Debug" | "Release" | "Objects"
-        ) {
+            ".git"
+                | "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "Debug"
+                | "Release"
+                | "Objects"
+                | "Listings"
+                | "CMakeFiles"
+        ) || name.starts_with("cmake-build-")
+        {
             return true;
         }
         prev_is_emde = name.as_ref() == ".emde";
@@ -91,11 +104,11 @@ fn is_hardware_ext(ext: &str) -> bool {
 
 fn classify_watched_path(rel_slash: &str, path: &Path) -> WatchedDomain {
     let lower_rel = rel_slash.to_ascii_lowercase();
-    if lower_rel.ends_with(".emde/workspace.json")
-        || lower_rel.ends_with("/compile_commands.json")
-        || lower_rel == "compile_commands.json"
-    {
+    if lower_rel.ends_with(".emde/workspace.json") {
         return WatchedDomain::Config;
+    }
+    if lower_rel.ends_with("/compile_commands.json") || lower_rel == "compile_commands.json" {
+        return WatchedDomain::CompileCommands;
     }
 
     let ext = path
@@ -201,6 +214,7 @@ impl WorkspaceWatcher {
             let mut pending_hw = BTreeSet::<String>::new();
             let mut pending_sidecar = BTreeSet::<String>::new();
             let mut config_changed = false;
+            let mut compile_commands_changed = false;
             let mut ide_project_changed = false;
             let mut last_evt: Option<Instant> = None;
 
@@ -225,6 +239,10 @@ impl WorkspaceWatcher {
                             match classify_watched_path(&rel, &path) {
                                 WatchedDomain::Config => {
                                     config_changed = true;
+                                    last_evt = Some(Instant::now());
+                                }
+                                WatchedDomain::CompileCommands => {
+                                    compile_commands_changed = true;
                                     last_evt = Some(Instant::now());
                                 }
                                 WatchedDomain::IdeProject => {
@@ -264,6 +282,7 @@ impl WorkspaceWatcher {
                             || !pending_hw.is_empty()
                             || !pending_sidecar.is_empty()
                             || config_changed
+                            || compile_commands_changed
                             || ide_project_changed)
                     {
                         let evt = WorkspaceFsEvent {
@@ -272,6 +291,7 @@ impl WorkspaceWatcher {
                             hardware_paths: pending_hw.iter().cloned().collect(),
                             sidecar_paths: pending_sidecar.iter().cloned().collect(),
                             config_changed,
+                            compile_commands_changed,
                             ide_project_changed,
                         };
                         pending_docs.clear();
@@ -279,6 +299,7 @@ impl WorkspaceWatcher {
                         pending_hw.clear();
                         pending_sidecar.clear();
                         config_changed = false;
+                        compile_commands_changed = false;
                         ide_project_changed = false;
                         last_evt = None;
                         on_event(evt);
@@ -303,6 +324,9 @@ mod tests {
         assert!(should_ignore_path(Path::new("/ws/.emde/cache/compile_commands.json")));
         assert!(should_ignore_path(Path::new("/ws/.emde/history/snap.json")));
         assert!(should_ignore_path(Path::new("/ws/.git/HEAD")));
+        assert!(should_ignore_path(Path::new("/ws/build/app.o")));
+        assert!(should_ignore_path(Path::new("/ws/cmake-build-debug/CMakeFiles/a.o")));
+        assert!(should_ignore_path(Path::new("/ws/MDK-ARM/Listings/app.lst")));
         assert!(should_ignore_path(Path::new("/ws/docs/.notes.md.123.1.tmp")));
         assert!(!should_ignore_path(Path::new("/ws/src/cache/lru.c")));
         assert!(!should_ignore_path(Path::new("/ws/.emde/workspace.json")));
@@ -333,6 +357,10 @@ mod tests {
         assert_eq!(
             classify_watched_path(".emde/workspace.json", Path::new(".emde/workspace.json")),
             WatchedDomain::Config
+        );
+        assert_eq!(
+            classify_watched_path("compile_commands.json", Path::new("compile_commands.json")),
+            WatchedDomain::CompileCommands
         );
     }
 }

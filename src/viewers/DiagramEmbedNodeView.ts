@@ -59,6 +59,7 @@ export class DiagramEmbedNodeView implements NodeView {
   private htmlSource: string | null = null;
   private lastDarkAdapt: SandboxDarkMode = "native";
   private lastAutoDarkCandidate = false;
+  private lastRenderedHeight = 0;
   private unsubDarkAdapt: (() => void) | null = null;
   private inViewport = typeof IntersectionObserver === "undefined";
   private activated = false;
@@ -254,14 +255,16 @@ export class DiagramEmbedNodeView implements NodeView {
       const attach = () => {
         if (!this.dom.isConnected || this.observer) return;
         const scrollRoot = this.dom.closest(".emde-document-scroll, .emde-ctx-md-rendered") as HTMLElement | null;
-        const margin = this.view.editable ? "900px 0px 900px 0px" : "320px 0px 320px 0px";
+        const margin = this.view.editable ? "1600px 0px 1600px 0px" : "320px 0px 320px 0px";
         this.observer = new IntersectionObserver(
           (entries) => {
             if (scrollRoot && scrollRoot.clientHeight === 0) return;
             const latest = entries[entries.length - 1];
             const visible = latest?.isIntersecting ?? true;
-            if (visible !== this.inViewport) {
-              this.inViewport = visible;
+            if (visible && !this.inViewport) {
+              this.inViewport = true;
+              this.observer?.disconnect();
+              this.observer = null;
               this.render();
             }
           },
@@ -370,7 +373,15 @@ export class DiagramEmbedNodeView implements NodeView {
       this.refreshDarkAdaptBtn();
       const fallback = document.createElement("div");
       fallback.className = "emde-diagram-fallback";
+      if (!this.inViewport && this.lastRenderedHeight > 0) {
+        // Lock off-screen fallback height strictly to last live iframe height (Δ = 0px) so scrolling
+        // past rootMargin can never shift content above the viewport or trigger IO oscillation.
+        fallback.style.height = `${this.lastRenderedHeight}px`;
+        fallback.style.overflow = "hidden";
+      }
       const img = document.createElement("img");
+      img.loading = "lazy";
+      img.decoding = "async";
       const rawSrc = String(this.node.attrs.src || "");
       const resolvedSrc = bridge.resolveAssetUrl(this.ctx.getCurrentDocPath(), rawSrc);
       img.src = resolvedSrc;

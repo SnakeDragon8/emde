@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy, Moon, RotateCcw, Sun, X, ZoomIn, ZoomOut } from "lucide-react";
 import type { ThemeMode } from "@/types/emde";
+import { parseSvgElementSafe } from "@/codeblock/mermaidPreview";
 import { asciiDiagramSpanClass, scanAsciiDiagramLineSpans } from "@/utils/asciiDiagram";
 import { writeClipboardSafe } from "@/utils/copyFeedback";
 import { registerBlockingOverlay } from "@/utils/overlayBus";
@@ -13,6 +14,14 @@ import {
   type MediaDarkOverride,
 } from "@/utils/darkMediaAdapt";
 
+export interface LightboxSvgDiagram {
+  svg: string;
+  width: number;
+  height: number;
+  title?: string;
+  sourceCode?: string;
+}
+
 export interface LightboxImage {
   src: string;
   alt?: string;
@@ -22,7 +31,17 @@ export interface LightboxImage {
     code: string;
     title?: string;
   };
+  svgDiagram?: LightboxSvgDiagram;
 }
+
+export type OpenLightboxFn = (
+  src: string,
+  alt: string,
+  rawSrc?: string,
+  adaptKey?: string,
+  asciiDiagram?: { code: string; title?: string },
+  svgDiagram?: LightboxSvgDiagram
+) => void;
 
 interface ImageLightboxProps {
   image: LightboxImage | null;
@@ -76,6 +95,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLElement | null>(null);
+  const svgHostRef = useRef<HTMLDivElement | null>(null);
   const initialScaleRef = useRef(1);
   const scaleRef = useRef(1);
   const offsetRef = useRef({ x: 0, y: 0 });
@@ -175,15 +195,37 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   }, [image, onClose, resetView, zoomAtPoint]);
 
   useLayoutEffect(() => {
-    if (!image?.asciiDiagram) return;
-    const el = contentRef.current;
-    if (!el) return;
-    const natW = el.scrollWidth;
-    const natH = el.scrollHeight;
-    if (natW > 0 && natH > 0) {
-      const maxW = window.innerWidth * 0.88;
-      const maxH = window.innerHeight * 0.8;
-      const fit = clampScale(Math.min(1.15, maxW / natW, maxH / natH));
+    if (image?.asciiDiagram) {
+      const el = contentRef.current;
+      if (!el) return;
+      const natW = el.scrollWidth;
+      const natH = el.scrollHeight;
+      if (natW > 0 && natH > 0) {
+        const maxW = window.innerWidth * 0.88;
+        const maxH = window.innerHeight * 0.8;
+        const fit = clampScale(Math.min(1.15, maxW / natW, maxH / natH));
+        initialScaleRef.current = fit;
+        setScale(fit);
+        setOffset({ x: 0, y: 0 });
+      }
+      return;
+    }
+
+    if (image?.svgDiagram) {
+      const host = svgHostRef.current;
+      if (!host) return;
+      host.textContent = "";
+      const svgEl = parseSvgElementSafe(image.svgDiagram.svg);
+      const natW = Math.max(1, image.svgDiagram.width);
+      const natH = Math.max(1, image.svgDiagram.height);
+      if (svgEl) {
+        svgEl.setAttribute("width", String(Math.round(natW)));
+        svgEl.setAttribute("height", String(Math.round(natH)));
+        host.appendChild(svgEl);
+      }
+      const maxW = Math.max(240, window.innerWidth * 0.88 - 56);
+      const maxH = Math.max(200, window.innerHeight * 0.8 - 56);
+      const fit = clampScale(Math.min(1.6, maxW / natW, maxH / natH));
       initialScaleRef.current = fit;
       setScale(fit);
       setOffset({ x: 0, y: 0 });
@@ -193,11 +235,12 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   if (!image) return null;
 
   const isAscii = Boolean(image.asciiDiagram);
+  const isSvgDiagram = Boolean(image.svgDiagram);
   const rawOrSrc = image.rawSrc || image.src;
-  const isSvg = !isAscii && isSvgAssetUrl(rawOrSrc, image.src);
+  const isSvg = !isAscii && !isSvgDiagram && isSvgAssetUrl(rawOrSrc, image.src);
   const currentOverride = image.adaptKey ? getMediaDarkOverride(image.adaptKey) : localOverride;
   const effectiveMode = resolveImageDarkMode(rawOrSrc, image.src, currentOverride);
-  const isInverted = !isAscii && theme === "dark" && effectiveMode === "invert";
+  const isInverted = !isAscii && !isSvgDiagram && theme === "dark" && effectiveMode === "invert";
 
   const toggleDarkAdapt = () => {
     const next: MediaDarkOverride = effectiveMode === "invert" ? "original" : "invert";
@@ -208,9 +251,11 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
     }
   };
 
+  const copyableDiagramSource = image.asciiDiagram?.code ?? image.svgDiagram?.sourceCode;
+
   const handleCopyAscii = () => {
-    if (!image.asciiDiagram) return;
-    writeClipboardSafe(image.asciiDiagram.code);
+    if (!copyableDiagramSource) return;
+    writeClipboardSafe(copyableDiagramSource);
     setCopiedAscii(true);
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => {
@@ -298,7 +343,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
     }
   };
 
-  const caption = image.asciiDiagram?.title || image.alt;
+  const caption = image.asciiDiagram?.title || image.svgDiagram?.title || image.alt;
 
   return (
     <div
@@ -347,19 +392,19 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
         >
           <RotateCcw size={13} />
         </button>
-        {isAscii && (
+        {copyableDiagramSource && (
           <button
             type="button"
             className="emde-lightbox-btn"
             data-testid="lightbox-copy-ascii-btn"
             onClick={handleCopyAscii}
-            title="复制字符图源码"
-            aria-label="复制字符图"
+            title={isSvgDiagram ? "复制图表源码" : "复制字符图源码"}
+            aria-label={isSvgDiagram ? "复制图表源码" : "复制字符图"}
           >
             {copiedAscii ? <Check size={14} /> : <Copy size={14} />}
           </button>
         )}
-        {!isAscii && theme === "dark" && (
+        {!isAscii && !isSvgDiagram && theme === "dark" && (
           <button
             type="button"
             className="emde-lightbox-btn"
@@ -409,6 +454,21 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
           >
             {renderAsciiDiagramContent(image.asciiDiagram.code)}
           </pre>
+        ) : image.svgDiagram ? (
+          <div
+            ref={(el) => {
+              contentRef.current = el;
+              svgHostRef.current = el;
+            }}
+            className="emde-lightbox-svg"
+            data-testid="lightbox-svg-diagram"
+            data-scale={String(scale)}
+            data-offset-x={String(Math.round(offset.x))}
+            data-offset-y={String(Math.round(offset.y))}
+            style={{
+              transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+            }}
+          />
         ) : (
           <img
             ref={(el) => {

@@ -297,7 +297,8 @@ pub fn find_include_in_scope(
         ))
     };
 
-    // 1. Sibling / relative to current source file directory or standalone `doc_dir` (O(1) probes)
+    // 1. Sibling / relative to current source file directory (including standard embedded
+    //    `../Inc`, `../inc`, `../include` companion header directories) or standalone `doc_dir` (O(1) probes)
     if let Some(cur_rel) = current_rel_path {
         let cur_path = resolve_code_anchor_path_in_scope(
             workspace_root,
@@ -309,6 +310,25 @@ pub fn find_include_in_scope(
         if let Some(parent) = cur_path.as_deref().and_then(Path::parent) {
             if let Some(hit) = try_load(&parent.join(&norm)) {
                 return Some(hit);
+            }
+            for sub in ["Inc", "inc", "include", "Include"] {
+                if let Some(hit) = try_load(&parent.join(sub).join(&norm)) {
+                    return Some(hit);
+                }
+            }
+            if let Some(grandparent) = parent.parent() {
+                for sub in ["Inc", "inc", "include", "Include"] {
+                    if let Some(hit) = try_load(&grandparent.join(sub).join(&norm)) {
+                        return Some(hit);
+                    }
+                }
+                if let Some(great_gp) = grandparent.parent() {
+                    for sub in ["Inc", "inc", "include", "Include"] {
+                        if let Some(hit) = try_load(&great_gp.join(sub).join(&norm)) {
+                            return Some(hit);
+                        }
+                    }
+                }
             }
         }
     }
@@ -408,4 +428,205 @@ pub fn find_include_in_scope(
             "tree-sitter",
         )
     })
+}
+
+/// Extract quoted local `#include "..."` header paths from C/C++ source text.
+fn extract_quoted_includes(source: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let Some(after_hash) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+        let after_ws = after_hash.trim_start();
+        let Some(after_inc) = after_ws.strip_prefix("include") else {
+            continue;
+        };
+        let rest = after_inc.trim_start();
+        if let Some(inner) = rest.strip_prefix('"') {
+            if let Some(end) = inner.find('"') {
+                let hdr = inner[..end].trim();
+                if !hdr.is_empty() {
+                    out.push(hdr);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collect the bounded local translation-unit files rooted at `anchor_abs`:
+/// - `anchor_abs` itself,
+/// - companion `.c`/`.cpp` source file when `anchor_abs` is a header (e.g. `Core/Inc/key.h` -> `Core/Src/key.c`),
+/// - local quoted `#include "..."` headers resolved via same-dir and standard embedded sibling
+///   include layouts (`../Inc`, `../inc`, `../include`, `Inc`, `../../Inc`) up to depth 2 (max 16 files).
+///
+/// Every probed path is strictly canonicalized and bounded inside authorized workspace / project /
+/// doc / include roots and loaded through `FILE_CACHE` with zero recursive directory scanning.
+pub(crate) fn collect_anchor_tu_files(
+    anchor_abs: &Path,
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    doc_dir: Option<&Path>,
+    include_dirs: &[String],
+    system_include_dirs: &[String],
+) -> Vec<Arc<CachedFile>> {
+    const MAX_TU_FILES: usize = 16;
+    const MAX_DEPTH: usize = 2;
+
+    let ws_canon = workspace_root.and_then(|w| fs::canonicalize(w).ok());
+    let proj_canon = project_root.and_then(|p| fs::canonicalize(p).ok());
+    let doc_dir_canon = doc_dir.and_then(|d| fs::canonicalize(d).ok());
+    let base_for_rel = project_root.or(workspace_root);
+    let allowed_extra_roots: Vec<PathBuf> = include_dirs
+        .iter()
+        .chain(system_include_dirs.iter())
+        .filter_map(|d| {
+            let p = Path::new(d);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_for_rel?.join(p)
+            };
+            fs::canonicalize(full).ok()
+        })
+        .collect();
+
+    let is_authorized = |canon: &Path| -> bool {
+        ws_canon.as_ref().is_some_and(|w| canon.starts_with(w))
+            || proj_canon.as_ref().is_some_and(|p| canon.starts_with(p))
+            || doc_dir_canon.as_ref().is_some_and(|d| canon.starts_with(d))
+            || allowed_extra_roots.iter().any(|r| canon.starts_with(r))
+    };
+
+    let mut seen = std::collections::HashSet::<PathBuf>::new();
+    let mut result: Vec<Arc<CachedFile>> = Vec::new();
+    let mut queue = std::collections::VecDeque::<(Arc<CachedFile>, usize)>::new();
+
+    let try_push = |cand: &Path,
+                    depth: usize,
+                    seen: &mut std::collections::HashSet<PathBuf>,
+                    result: &mut Vec<Arc<CachedFile>>,
+                    queue: &mut std::collections::VecDeque<(Arc<CachedFile>, usize)>|
+     -> bool {
+        if result.len() >= MAX_TU_FILES || !cand.is_file() {
+            return false;
+        }
+        let Ok(canon) = fs::canonicalize(cand) else {
+            return false;
+        };
+        if !is_authorized(&canon) || !seen.insert(canon.clone()) {
+            return false;
+        }
+        let clean = strip_verbatim_prefix(&canon);
+        let Some(cf) = get_or_load_file(&clean) else {
+            return false;
+        };
+        result.push(Arc::clone(&cf));
+        if depth < MAX_DEPTH {
+            queue.push_back((cf, depth));
+        }
+        true
+    };
+
+    if !try_push(anchor_abs, 0, &mut seen, &mut result, &mut queue) {
+        return result;
+    }
+
+    // If the anchor itself is a header (`Core/Inc/key.h`), also probe its companion `.c`/`.cpp`
+    // implementation (`Core/Src/key.c`, same dir `key.c`) so `extern` globals & prototypes upgrade.
+    let anchor_ext = anchor_abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(anchor_ext.as_deref(), Some("h" | "hpp" | "hh" | "hxx")) {
+        if let (Some(stem), Some(parent)) = (
+            anchor_abs.file_stem().and_then(|s| s.to_str()),
+            anchor_abs.parent(),
+        ) {
+            let mut dirs = vec![parent.to_path_buf()];
+            if let Some(gp) = parent.parent() {
+                for sub in ["Src", "src", "Source", "source"] {
+                    dirs.push(gp.join(sub));
+                }
+            }
+            'companion: for dir in dirs {
+                for ext in ["c", "cpp", "cc", "cxx"] {
+                    let cand = dir.join(format!("{stem}.{ext}"));
+                    if try_push(&cand, 1, &mut seen, &mut result, &mut queue) {
+                        break 'companion;
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some((cf, depth)) = queue.pop_front() {
+        if result.len() >= MAX_TU_FILES {
+            break;
+        }
+        let Some(parent) = cf.path.parent() else {
+            continue;
+        };
+        for raw_hdr in extract_quoted_includes(&cf.content) {
+            if result.len() >= MAX_TU_FILES {
+                break;
+            }
+            let norm = raw_hdr.replace('\\', "/");
+            let norm = norm.trim_start_matches("./");
+            if norm.is_empty() {
+                continue;
+            }
+            if try_push(&parent.join(norm), depth + 1, &mut seen, &mut result, &mut queue) {
+                continue;
+            }
+            let mut found = false;
+            for sub in ["Inc", "inc", "include", "Include"] {
+                if try_push(
+                    &parent.join(sub).join(norm),
+                    depth + 1,
+                    &mut seen,
+                    &mut result,
+                    &mut queue,
+                ) {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                continue;
+            }
+            if let Some(gp) = parent.parent() {
+                for sub in ["Inc", "inc", "include", "Include"] {
+                    if try_push(
+                        &gp.join(sub).join(norm),
+                        depth + 1,
+                        &mut seen,
+                        &mut result,
+                        &mut queue,
+                    ) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    if let Some(ggp) = gp.parent() {
+                        for sub in ["Inc", "inc", "include", "Include"] {
+                            if try_push(
+                                &ggp.join(sub).join(norm),
+                                depth + 1,
+                                &mut seen,
+                                &mut result,
+                                &mut queue,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result
 }

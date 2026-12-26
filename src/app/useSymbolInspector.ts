@@ -34,6 +34,7 @@ import type {
 
 interface UseSymbolInspectorOptions {
   viewMode: ViewMode;
+  rightSidebarOpen: boolean;
   selection: InspectorSelection;
   sourceFile: OpenTab | null;
   setSelection: React.Dispatch<React.SetStateAction<InspectorSelection>>;
@@ -54,6 +55,7 @@ interface UseSymbolInspectorOptions {
 export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
   const {
     viewMode,
+    rightSidebarOpen,
     selection,
     sourceFile,
     setSelection,
@@ -79,6 +81,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
   }, [references, rightPanelTab, selection]);
   const referenceRequest = useRef(0);
   const openReferenceRequest = useRef(0);
+  const contextRefSyncTimerRef = useRef<number | null>(null);
 
   const [contextHistory, setContextHistory] = useState<ContextHistoryState>({
     entries: [],
@@ -119,9 +122,9 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
   }, [sourceFile?.relPath]);
 
   // Compute C struct memory layouts from BOTH the selected Markdown C/C++ code block
-  // AND the active Right Context Window file
+  // AND the active Right Context Window file (skipped when right sidebar is collapsed)
   useEffect(() => {
-    if (viewMode === "write") {
+    if (viewMode === "write" || !rightSidebarOpen) {
       setStructLayouts([]);
       setStructSourceLabel("");
       return;
@@ -169,6 +172,12 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
         code: chosen.code,
         language: chosen.language,
         relPath: sourceFile && chosen === selCode ? sourceFile.relPath : undefined,
+        anchorSrc:
+          chosen === selCode && selAnchorFile
+            ? selAnchorFile
+            : chosen === ctxSource && currentCtxEntry && isRealFileOrigin(currentCtxEntry.location.origin)
+              ? currentCtxEntry.location.relPath
+              : undefined,
         abi: activeAbi,
         allowClangd: false,
       }, () => !cancelled)
@@ -197,6 +206,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     structSourcePref,
     activeAbi,
     viewMode,
+    rightSidebarOpen,
   ]);
 
   const handleOpenSymbolContext = useCallback(
@@ -213,18 +223,26 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       setContextHistory((prev) => {
         const nextSeq = (prev.focusSeq ?? 0) + 1;
         const cur = prev.index >= 0 ? prev.entries[prev.index] : null;
-        if (
-          cur &&
-          location.kind !== "reference" &&
-          cur.location.name === location.name &&
-          cur.location.relPath === location.relPath &&
-          cur.location.startLine === location.startLine
-        ) {
-          return { ...prev, focusSeq: nextSeq };
+        // 1. Deduplicate exact match across all open context tabs -> activate & refresh in-place
+        if (location.kind !== "reference") {
+          const exactIdx = prev.entries.findIndex(
+            (e) =>
+              e.location.kind !== "reference" &&
+              e.location.name === location.name &&
+              e.location.relPath === location.relPath &&
+              e.location.startLine === location.startLine
+          );
+          if (exactIdx >= 0) {
+            const nextEntries = prev.entries.slice();
+            nextEntries[exactIdx] = { location, macroEval };
+            return { entries: nextEntries, index: exactIdx, focusSeq: nextSeq };
+          }
         }
         const SAME_SCREEN_LINE_THRESHOLD = 25;
         if (
           cur &&
+          location.kind !== "reference" &&
+          cur.location.kind !== "reference" &&
           cur.location.relPath === location.relPath &&
           Math.abs(cur.location.startLine - location.startLine) < SAME_SCREEN_LINE_THRESHOLD
         ) {
@@ -234,6 +252,8 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
         }
         if (
           prev.index > 0 &&
+          location.kind !== "reference" &&
+          prev.entries[prev.index - 1].location.kind !== "reference" &&
           prev.entries[prev.index - 1].location.relPath === location.relPath &&
           Math.abs(prev.entries[prev.index - 1].location.startLine - location.startLine) <
             SAME_SCREEN_LINE_THRESHOLD
@@ -242,8 +262,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
           nextEntries[prev.index - 1] = { location, macroEval };
           return { entries: nextEntries, index: prev.index - 1, focusSeq: nextSeq };
         }
-        const base = prev.index >= 0 ? prev.entries.slice(0, prev.index + 1) : [];
-        const nextEntries = [...base, { location, macroEval }].slice(-16);
+        const nextEntries = [...prev.entries, { location, macroEval }].slice(-16);
         return { entries: nextEntries, index: nextEntries.length - 1, focusSeq: nextSeq };
       });
     },
@@ -346,6 +365,10 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
   const findReferences: FindReferences = useCallback(
     (query) => {
+      if (contextRefSyncTimerRef.current !== null) {
+        window.clearTimeout(contextRefSyncTimerRef.current);
+        contextRefSyncTimerRef.current = null;
+      }
       void runReferenceQuery(query, { activateTab: true });
     },
     [runReferenceQuery]
@@ -368,11 +391,20 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     ) {
       return;
     }
+    const scheduledAtRequest = referenceRequest.current;
     const timer = window.setTimeout(() => {
+      contextRefSyncTimerRef.current = null;
+      if (referenceRequest.current !== scheduledAtRequest) {
+        return;
+      }
       void runReferenceQuery(query, { activateTab: false });
     }, 120);
+    contextRefSyncTimerRef.current = timer;
     return () => {
       window.clearTimeout(timer);
+      if (contextRefSyncTimerRef.current === timer) {
+        contextRefSyncTimerRef.current = null;
+      }
     };
   }, [currentCtxEntry, viewMode, extractContextReferenceQuery, runReferenceQuery]);
 
@@ -470,14 +502,18 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
 
   const handleContextBack = useCallback(() => {
     setStructSourcePref("context");
-    setContextHistory((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev));
+    setContextHistory((prev) =>
+      prev.index > 0
+        ? { ...prev, index: prev.index - 1, focusSeq: (prev.focusSeq ?? 0) + 1 }
+        : prev
+    );
   }, []);
 
   const handleContextForward = useCallback(() => {
     setStructSourcePref("context");
     setContextHistory((prev) =>
       prev.index >= 0 && prev.index < prev.entries.length - 1
-        ? { ...prev, index: prev.index + 1 }
+        ? { ...prev, index: prev.index + 1, focusSeq: (prev.focusSeq ?? 0) + 1 }
         : prev
     );
   }, []);
@@ -485,8 +521,28 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
   const handleContextJumpIndex = useCallback((targetIdx: number) => {
     setStructSourcePref("context");
     setContextHistory((prev) =>
-      targetIdx >= 0 && targetIdx < prev.entries.length ? { ...prev, index: targetIdx } : prev
+      targetIdx >= 0 && targetIdx < prev.entries.length
+        ? { ...prev, index: targetIdx, focusSeq: (prev.focusSeq ?? 0) + 1 }
+        : prev
     );
+  }, []);
+
+  const handleCloseContextIndex = useCallback((targetIdx: number) => {
+    setContextHistory((prev) => {
+      if (targetIdx < 0 || targetIdx >= prev.entries.length) return prev;
+      const nextEntries = prev.entries.filter((_, i) => i !== targetIdx);
+      if (nextEntries.length === 0) {
+        return { entries: [], index: -1, focusSeq: (prev.focusSeq ?? 0) + 1 };
+      }
+      if (targetIdx < prev.index) {
+        return { entries: nextEntries, index: prev.index - 1, focusSeq: prev.focusSeq };
+      }
+      if (targetIdx === prev.index) {
+        const nextIdx = Math.min(targetIdx, nextEntries.length - 1);
+        return { entries: nextEntries, index: nextIdx, focusSeq: (prev.focusSeq ?? 0) + 1 };
+      }
+      return { entries: nextEntries, index: prev.index, focusSeq: prev.focusSeq };
+    });
   }, []);
 
   const handleClearContext = useCallback(() => {
@@ -521,8 +577,18 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       }
       selectionRef.current = next;
       setSelection(next);
+      if (next.kind === "hex" || next.kind === "svd" || next.kind === "annotation") {
+        setRightPanelTab("inspector");
+        const wantsOpen =
+          (next.kind === "hex" && next.autoOpen) ||
+          (next.kind === "svd" && next.autoOpen) ||
+          (next.kind === "annotation" && next.autoOpen);
+        if (wantsOpen && viewMode !== "write") {
+          setRightSidebarOpen(true);
+        }
+      }
     },
-    [setSelection]
+    [setSelection, setRightPanelTab, setRightSidebarOpen, viewMode]
   );
 
   const handleOpenStructLayout = useCallback(
@@ -534,6 +600,41 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       if (viewMode === "write") setViewMode("read");
     },
     [handleSelectInspector, viewMode, setRightPanelTab, setRightSidebarOpen, setViewMode]
+  );
+
+  const handleInspectSvdRegister = useCallback(
+    (query: string) => {
+      void (async () => {
+        try {
+          const [hit, chips] = await Promise.all([
+            bridge.lookupSvdRegister(query),
+            bridge.listSvdChips(),
+          ]);
+          if (!hit && chips.length === 0) {
+            pushToast(`未加载 SVD 或未找到寄存器：${query}`, { tone: "warning" });
+            return;
+          }
+          handleSelectInspector({
+            kind: "svd",
+            peripheral: hit?.peripheral ?? query.split(/->|\./)[0] ?? query,
+            register: hit?.register.name,
+            address: hit?.addressHex,
+            resetValue: hit?.resetHex,
+            autoOpen: true,
+            hit,
+            chips,
+            onSelectRegister: (nextQ) => handleInspectSvdRegister(nextQ),
+            onSelectChip: (chipId) => {
+              void bridge.setActiveSvdChip(chipId).then(() => handleInspectSvdRegister(query));
+            },
+          });
+          if (viewMode === "write") setViewMode("read");
+        } catch (err) {
+          pushToast(`查询寄存器失败：${String(err)}`, { tone: "warning" });
+        }
+      })();
+    },
+    [handleSelectInspector, pushToast, setViewMode, viewMode]
   );
 
   const resetForWorkspaceSwitch = useCallback(() => {
@@ -560,8 +661,10 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     handleContextBack,
     handleContextForward,
     handleContextJumpIndex,
+    handleCloseContextIndex,
     handleClearContext,
     handleOpenStructLayout,
+    handleInspectSvdRegister,
     resetForWorkspaceSwitch,
   };
 }

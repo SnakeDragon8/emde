@@ -39,46 +39,46 @@ describe("Phase 3 pluggable frontend skeleton", () => {
     expect(getCodeBlockPlugin("mmd")?.id).toBe("mermaid");
     expect(getCodeBlockPlugin("c")).toBeNull();
 
-    // Register a custom Phase 3 hex viewer plugin dynamically and verify zero-hardcode fan-out
+    // Register a custom dynamic viewer plugin and verify zero-hardcode fan-out
     registerCodeBlockPlugin({
-      id: "phase3-test-hex",
-      languages: ["hex", "hexdiff"],
+      id: "phase3-test-custom",
+      languages: ["hwcustom", "hwcustomdiff"],
       defaultPreview: ({ hasContent }) => hasContent,
       usesScrollPassthrough: true,
       mountViewer: () => ({ destroy: () => {} }),
       slashItem: {
-        id: "hex",
-        label: "字节流 Hex 检视",
-        keywords: ["hex", "bytes"],
-        hint: "hex",
+        id: "hwcustom",
+        label: "自定义硬件检视",
+        keywords: ["hwcustom", "bytes"],
+        hint: "hwcustom",
         iconKind: "hex",
       },
       insertItem: {
-        kind: "hex_view",
-        label: "字节流 Hex",
+        kind: "hwcustom_view",
+        label: "自定义硬件块",
       },
-      langPresets: [{ info: "hex", aliases: ["hexdiff"] }],
+      langPresets: [{ info: "hwcustom", aliases: ["hwcustomdiff"] }],
       defaultTemplate: {
-        language: "hex",
-        info: "hex",
+        language: "hwcustom",
+        info: "hwcustom",
         live: true,
         code: "00 01 02 03",
       },
     });
 
     try {
-      expect(getCodeBlockPlugin("hex")?.id).toBe("phase3-test-hex");
-      expect(getCodeBlockPlugin("hexdiff")?.usesScrollPassthrough).toBe(true);
-      expect(getPluginSlashItems().some((i) => i.id === "hex")).toBe(true);
-      expect(filterSlashItems("hex").some((i) => i.id === "hex")).toBe(true);
-      expect(getPluginInsertItems().some((i) => i.kind === "hex_view")).toBe(true);
-      expect(getPluginLangPresets().some((p) => p.info === "hex")).toBe(true);
-      expect(matchLanguagePresets("hexdiff")[0]?.info).toBe("hex");
-      expect(getPluginTemplateBySlashId("hex")?.code).toBe("00 01 02 03");
-      expect(getPluginTemplateByInsertKind("hex_view")?.language).toBe("hex");
+      expect(getCodeBlockPlugin("hwcustom")?.id).toBe("phase3-test-custom");
+      expect(getCodeBlockPlugin("hwcustomdiff")?.usesScrollPassthrough).toBe(true);
+      expect(getPluginSlashItems().some((i) => i.id === "hwcustom")).toBe(true);
+      expect(filterSlashItems("hwcustom").some((i) => i.id === "hwcustom")).toBe(true);
+      expect(getPluginInsertItems().some((i) => i.kind === "hwcustom_view")).toBe(true);
+      expect(getPluginLangPresets().some((p) => p.info === "hwcustom")).toBe(true);
+      expect(matchLanguagePresets("hwcustomdiff")[0]?.info).toBe("hwcustom");
+      expect(getPluginTemplateBySlashId("hwcustom")?.code).toBe("00 01 02 03");
+      expect(getPluginTemplateByInsertKind("hwcustom_view")?.language).toBe("hwcustom");
     } finally {
-      expect(unregisterCodeBlockPlugin("phase3-test-hex")).toBe(true);
-      expect(getCodeBlockPlugin("hex")).toBeNull();
+      expect(unregisterCodeBlockPlugin("phase3-test-custom")).toBe(true);
+      expect(getCodeBlockPlugin("hwcustom")).toBeNull();
     }
   });
 
@@ -183,7 +183,7 @@ describe("Phase 3 pluggable frontend skeleton", () => {
       proofreadCount: 0,
       selection: { kind: "hex", pos: 1, label: "CAN Frame", byteLength: 64 },
     });
-    expect(hexRes).toMatchObject({ mode: "selection", kind: "hex", title: "字节流检视" });
+    expect(hexRes).toMatchObject({ mode: "selection", kind: "hex", title: "字节流解析" });
 
     // Custom selection inspector registration overrides cleanly
     registerSelectionInspector({

@@ -59,6 +59,12 @@ describe("Rainbow Brackets & Dashed Vertical Scope Guides", () => {
     expect(style?.backgroundImage).toContain("var(--emde-guide-muted)");
     expect(style?.backgroundImage).toContain("var(--emde-rb-1)");
     expect(style?.backgroundPosition).toBe("calc(6px + 0ch + 0.35ch) 0, calc(6px + 4ch + 0.35ch) 0");
+
+    // When CodeMirror's actual measured character advance is supplied, guide positions use exact px
+    const measuredStyle = buildDashedGuideStyle(guides, 6, 8.7);
+    expect(measuredStyle?.backgroundPosition).toBe(
+      `${(6 + 0.35 * 8.7).toFixed(2)}px 0, ${(6 + 4.35 * 8.7).toFixed(2)}px 0`
+    );
   });
 
   it("flags unmatched closing brackets and detects comment/string positions accurately", () => {

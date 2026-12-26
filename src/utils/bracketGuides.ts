@@ -679,24 +679,34 @@ export function findActiveScope(
 
 /**
  * Builds crisp CSS background-image/position/size rules for dashed 1px vertical scope lines
- * aligned cleanly to monospace `ch` columns (zero extra DOM nodes, zero cursor interference).
+ * aligned cleanly to monospace columns (zero extra DOM nodes, zero cursor interference).
+ * Uses CodeMirror's actual measured `charWidthPx` (`view.defaultCharacterWidth`) whenever
+ * available so fonts whose CSS `1ch` differs from the rendered monospace advance (e.g. JetBrains
+ * Mono in Chromium: `1ch = 7.25px` vs true advance `8.70px`) never drift left at deeper indents.
  */
 export function buildDashedGuideStyle(
   guides: LineGuideSpec[],
-  leftPadPx: number
+  leftPadPx: number,
+  charWidthPx?: number
 ): { backgroundImage: string; backgroundPosition: string; backgroundSize: string; backgroundRepeat: string } | null {
   if (guides.length === 0) return null;
   const images: string[] = [];
   const positions: string[] = [];
   const sizes: string[] = [];
   const repeats: string[] = [];
+  const hasMeasuredWidth = typeof charWidthPx === "number" && Number.isFinite(charWidthPx) && charWidthPx > 0;
 
   for (const g of guides) {
     const color = g.active
       ? `color-mix(in srgb, var(--emde-rb-${g.depth}) 58%, transparent)`
       : `var(--emde-guide-muted)`;
     images.push(`repeating-linear-gradient(to bottom, ${color} 0 3px, transparent 3px 6px)`);
-    positions.push(`calc(${leftPadPx}px + ${g.col}ch + 0.35ch) 0`);
+    if (hasMeasuredWidth) {
+      const xPx = (leftPadPx + (g.col + 0.35) * charWidthPx).toFixed(2);
+      positions.push(`${xPx}px 0`);
+    } else {
+      positions.push(`calc(${leftPadPx}px + ${g.col}ch + 0.35ch) 0`);
+    }
     sizes.push(`1px 100%`);
     repeats.push(`no-repeat`);
   }

@@ -1,6 +1,7 @@
 import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { refreshCodeSemantics } from "@/codeblock/CodeBlockNodeView";
+import { clearMarkdownFenceCache } from "@/codeblock/markdownFences";
 import { clearCtrlPeekCache } from "@/codeblock/ctrlHoverPeek";
 import { F8_PALETTE_SIZE } from "@/codeblock/f8Highlight";
 import type { ProseMirrorEditorHandle } from "@/editor/ProseMirrorEditor";
@@ -188,23 +189,27 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     }
   }, [activeTabRef]);
 
-  // Proofread scanner
+  // Proofread scanner: read activeTab via ref so callback identity stays stable during typing
+  // (prevents breaking RightInspector / ContextWindowPane React.memo on every keystroke).
   const proofreadSeqRef = useRef(0);
   const runProofread = useCallback(async () => {
     const seq = ++proofreadSeqRef.current;
-    if (!activeTab || isSourceFile) {
-      setProofreadIssues([]);
+    const cur = activeTabRef.current;
+    if (!cur || isSourceFile) {
+      setProofreadIssues((prev) => (prev.length === 0 ? prev : []));
       return;
     }
     try {
-      const issues = await bridge.runProofreadScan(activeTab.relPath, activeTab.content);
+      const issues = await bridge.runProofreadScan(cur.relPath, cur.content);
       if (seq !== proofreadSeqRef.current) return;
       setProofreadIssues(issues);
       pushLog("check", `${issues.length} 项`);
     } catch {
-      if (seq === proofreadSeqRef.current) setProofreadIssues([]);
+      if (seq === proofreadSeqRef.current) {
+        setProofreadIssues((prev) => (prev.length === 0 ? prev : []));
+      }
     }
-  }, [activeTab?.content, activeTab?.relPath, isSourceFile, root, pushLog]);
+  }, [activeTabRef, isSourceFile, root, pushLog]);
 
   useEffect(() => {
     if (viewMode !== "proofread") return;
@@ -423,23 +428,45 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     return () => window.removeEventListener("emde:engine-status-dirty", onDirty);
   }, [engineStatus?.mode, refreshEngineStatus]);
 
-  // Source anchor drift checking (`<!-- emde:src=... -->`)
+  // Source anchor drift checking (`<!-- emde:src=... -->`):
+  // Short-circuit immediately when document has zero `emde:src=` markers (avoids sending 60 KB
+  // markdown over IPC after every edit) and shallow-compare results to preserve referential equality.
   const anchorSeqRef = useRef(0);
   const refreshAnchors = useCallback(async () => {
     const seq = ++anchorSeqRef.current;
-    if (!activeTab || isSourceFile) {
-      setAnchorChecks([]);
+    const cur = activeTabRef.current;
+    if (!cur || isSourceFile || !cur.content.includes("emde:src=")) {
+      setAnchorChecks((prev) => (prev.length === 0 ? prev : []));
       return;
     }
     try {
-      const checks = await bridge.checkDocAnchors(activeTab.relPath, activeTab.content);
+      const checks = await bridge.checkDocAnchors(cur.relPath, cur.content);
       if (seq === anchorSeqRef.current) {
-        setAnchorChecks((prev) => (!prev.length && !checks.length ? prev : checks));
+        setAnchorChecks((prev) => {
+          if (
+            prev.length === checks.length &&
+            prev.every(
+              (p, i) =>
+                p.anchorLine === checks[i].anchorLine &&
+                p.src === checks[i].src &&
+                p.locatorLabel === checks[i].locatorLabel &&
+                p.status === checks[i].status &&
+                p.docHash === checks[i].docHash &&
+                p.liveHash === checks[i].liveHash &&
+                p.liveStartLine === checks[i].liveStartLine
+            )
+          ) {
+            return prev;
+          }
+          return checks;
+        });
       }
     } catch {
-      if (seq === anchorSeqRef.current) setAnchorChecks([]);
+      if (seq === anchorSeqRef.current) {
+        setAnchorChecks((prev) => (prev.length === 0 ? prev : []));
+      }
     }
-  }, [root, activeTab?.relPath, activeTab?.content, isSourceFile]);
+  }, [activeTabRef, root, isSourceFile]);
 
   const refreshAnchorsRef = useRef(refreshAnchors);
   useLayoutEffect(() => {
@@ -447,14 +474,18 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
   }, [refreshAnchors]);
 
   useEffect(() => {
+    if (!activeTab || isSourceFile || !activeTab.content.includes("emde:src=")) {
+      setAnchorChecks((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
     const timer = window.setTimeout(() => {
       void refreshAnchors();
-    }, 180);
+    }, 400);
     return () => {
       ++anchorSeqRef.current;
       window.clearTimeout(timer);
     };
-  }, [refreshAnchors]);
+  }, [activeTab?.relPath, activeTab?.content, isSourceFile, refreshAnchors]);
 
   // Subscribe to Rust `notify` filesystem watcher events (source drift + external doc edits)
   useEffect(() => {
@@ -466,6 +497,7 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
         if (!active) return;
         if (ev.sourcePaths.length > 0) {
           projectRequests.clear();
+          clearMarkdownFenceCache();
           clearCtrlPeekCache();
           refreshCodeSemantics();
           sourceHandleRef.current?.refreshSemantics();
@@ -526,6 +558,7 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
   const handleOpenExternalConflict = useCallback(
     (explicitTab?: OpenTab) => {
       editorHandleRef.current?.flushPendingChanges();
+      sourceHandleRef.current?.flushPendingChanges();
       const target = explicitTab ?? activeTabRef.current;
       if (!target || target.isUntitled) return;
       const latest =
@@ -621,6 +654,7 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
 
   const handleOpenHistory = useCallback(() => {
     editorHandleRef.current?.flushPendingChanges();
+    sourceHandleRef.current?.flushPendingChanges();
     const cur = activeTabRef.current;
     if (!cur) return;
     if (cur.isUntitled || cur.externalPath) {

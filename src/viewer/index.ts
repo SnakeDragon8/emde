@@ -22,6 +22,53 @@ export {
 } from "@/layout/inspector/StructLayoutPane";
 
 export {
+  HexViewer,
+  formatClosedOffset,
+  type HexInspectTarget,
+  type HexViewerProps,
+} from "./hex/HexViewer";
+export { HexDiffViewer, type HexDiffViewerProps } from "./hex/HexDiffViewer";
+export {
+  HexMatrixCanvas,
+  fieldColorCss,
+  type ByteFieldSpan,
+  type HexAnchorRect,
+  type HexCanvasInspectPayload,
+  type HexMatrixCanvasProps,
+} from "./hex/HexMatrixCanvas";
+export { rewriteHexBlockHeader } from "./hex/hexHeaderRewrite";
+export {
+  RegViewer,
+  type RegAnchorRect,
+  type RegNumericTarget,
+  type RegViewerProps,
+} from "./reg/RegViewer";
+export { RegDiffViewer, type RegDiffViewerProps } from "./reg/RegDiffViewer";
+export {
+  formatFieldMaskC,
+  formatRegHexValue,
+  formatRegisterAssignmentC,
+  rewriteRegBlockValue,
+} from "./reg/regRewrite";
+export {
+  LayeredAnnotationCanvas,
+  type LayeredAnnotationCanvasProps,
+} from "./annotation/LayeredAnnotationCanvas";
+export {
+  ANNOTATION_COLOR_PRESETS,
+  clampAnnCoord,
+  compositeAnnotatedPng,
+  nextAnnotationId,
+  nextCalloutNumber,
+} from "./annotation/annotationComposite";
+export { WaveDromViewer, type WaveDromViewerProps } from "./wavedrom/WaveDromViewer";
+export {
+  parseRelaxedWaveJson,
+  renderWaveDromSvg,
+  type WaveDromDoc,
+} from "./wavedrom/renderWaveDrom";
+
+export {
   buildNumericLiteralPeek,
   computeIeee754,
   decodeIeee754F32Bits,

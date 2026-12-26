@@ -71,24 +71,50 @@ export function sanitizePeerCBlock(code: string): string {
   return out;
 }
 
-/**
- * Collects sanitized C/C++ peer code blocks from a ProseMirror document for
- * cross-block macro/typedef/struct context, excluding non-C blocks (mermaid,
- * html, json, yaml, etc.) and optionally the active block itself.
- */
-export function collectCLikePeerCode(doc: PMNode, excludePos?: number): string | undefined {
-  const parts: string[] = [];
+const sanitizedBlockCache = new WeakMap<PMNode, string>();
+const docCBlocksCache = new WeakMap<PMNode, ReadonlyArray<{ pos: number; sanitized: string }>>();
+
+function getSanitizedBlockCode(node: PMNode): string {
+  const hit = sanitizedBlockCache.get(node);
+  if (hit !== undefined) return hit;
+  const sanitized = sanitizePeerCBlock(node.textContent);
+  sanitizedBlockCache.set(node, sanitized);
+  return sanitized;
+}
+
+function getDocCLikeBlocks(doc: PMNode): ReadonlyArray<{ pos: number; sanitized: string }> {
+  const hit = docCBlocksCache.get(doc);
+  if (hit) return hit;
+  const blocks: Array<{ pos: number; sanitized: string }> = [];
   doc.descendants((node, pos) => {
     if (node.type.name === "code_block") {
-      if (pos !== excludePos) {
-        const lang = String(node.attrs.language || "");
-        if (isCLikeLang(lang) && node.textContent.trim().length > 0) {
-          parts.push(sanitizePeerCBlock(node.textContent));
-        }
+      const lang = String(node.attrs.language || "");
+      if (isCLikeLang(lang) && node.textContent.trim().length > 0) {
+        blocks.push({ pos, sanitized: getSanitizedBlockCode(node) });
       }
       return false;
     }
     return !node.isTextblock;
   });
+  docCBlocksCache.set(doc, blocks);
+  return blocks;
+}
+
+/**
+ * Collects sanitized C/C++ peer code blocks from a ProseMirror document for
+ * cross-block macro/typedef/struct context, excluding non-C blocks (mermaid,
+ * html, json, yaml, etc.) and optionally the active block itself.
+ * Backed by WeakMaps keyed on immutable ProseMirror nodes so repeated queries
+ * across 40+ blocks never re-walk the document or re-scan untouched blocks.
+ */
+export function collectCLikePeerCode(doc: PMNode, excludePos?: number): string | undefined {
+  const blocks = getDocCLikeBlocks(doc);
+  if (blocks.length === 0) return undefined;
+  const parts: string[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].pos !== excludePos) {
+      parts.push(blocks[i].sanitized);
+    }
+  }
   return parts.length > 0 ? parts.join("\n\n") : undefined;
 }

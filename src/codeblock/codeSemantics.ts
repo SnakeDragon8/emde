@@ -113,6 +113,7 @@ export async function syncCodeSemantics(
         docPath: docPath ?? undefined,
         language,
         relPath: relPath ?? undefined,
+        anchorSrc: anchorSrc ?? undefined,
         allowClangd,
       },
       isCurrent

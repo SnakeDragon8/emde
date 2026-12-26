@@ -610,10 +610,10 @@ function positionCard(el: HTMLDivElement, rect: CtrlPeekAnchorRect): void {
 function deduplicateEyebrowMeta(rawMeta: string, hasRadices: boolean): string {
   if (!rawMeta || !hasRadices) return rawMeta;
   // When full radices are rendered below, keep non-redundant bitmask range badges (`bit[15]`,
-  // `bits[13:0]`) and IEEE 754 exponent tags (`S=0 · 2³`, `NaN`, `+Inf`), stripping duplicate numeric echoes.
+  // `bits[13:0]`), IEEE 754 exponent tags (`S=0 · 2³`, `NaN`, `+Inf`), and fixed-point Q-format readouts (`Q15 = 0.5`).
   const bitMatch = rawMeta.match(/^bits?\[\d+(?::\d+)?\]/);
   if (bitMatch) return bitMatch[0];
-  if (/^(?:S=[01]\s*·|NaN|[+-]Inf)/.test(rawMeta)) return rawMeta;
+  if (/^(?:S=[01]\s*·|NaN|[+-]Inf|Q\d+\s*=)/.test(rawMeta)) return rawMeta;
   return "";
 }
 
@@ -810,6 +810,51 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
     }
 
     cardEl.appendChild(fieldsHost);
+  }
+
+  // Phase 3.2: SVD register summary strip inside the unified Ctrl+Hover peek card
+  if (info.svdRegister) {
+    const svd = info.svdRegister;
+    const svdHost = document.createElement("div");
+    svdHost.className = "emde-ctrl-peek-svd";
+    svdHost.setAttribute("data-testid", "ctrl-peek-svd");
+
+    const headRow = document.createElement("div");
+    headRow.className = "emde-ctrl-peek-svd-head";
+
+    const badge = document.createElement("span");
+    badge.className = "emde-ctrl-peek-svd-badge";
+    badge.textContent = `SVD · ${svd.chipName}`;
+    headRow.appendChild(badge);
+
+    const addr = document.createElement("code");
+    addr.className = "emde-ctrl-peek-svd-addr";
+    addr.textContent = `${svd.peripheral}->${svd.register.name} @ ${svd.addressHex} · Reset ${svd.resetHex}`;
+    headRow.appendChild(addr);
+    svdHost.appendChild(headRow);
+
+    if (svd.register.description) {
+      const desc = document.createElement("div");
+      desc.className = "emde-ctrl-peek-svd-desc";
+      desc.textContent = svd.register.description;
+      svdHost.appendChild(desc);
+    }
+
+    if (svd.register.fields.length > 0) {
+      const bits = document.createElement("div");
+      bits.className = "emde-ctrl-peek-svd-bits";
+      const previewFields = svd.register.fields.slice(0, 6).map((f) => {
+        const range =
+          f.bitWidth === 1 ? `[${f.bitOffset}]` : `[${f.bitOffset + f.bitWidth - 1}:${f.bitOffset}]`;
+        return `${f.name}${range}`;
+      });
+      const more =
+        svd.register.fields.length > 6 ? ` +${svd.register.fields.length - 6}` : "";
+      bits.textContent = `${previewFields.join(" · ")}${more}`;
+      svdHost.appendChild(bits);
+    }
+
+    cardEl.appendChild(svdHost);
   }
 
   // Unified compact HEX / DEC / BIN radix readout for pure numeric literals, numeric macros & enum constants

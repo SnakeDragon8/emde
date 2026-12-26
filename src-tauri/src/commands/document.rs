@@ -1,11 +1,15 @@
-use crate::state::{current_config, current_root, AppState};
-use emde_code::cache::with_validation_scope;
-use emde_code::symbols::extract_symbol_source;
-use emde_core::anchor::{check_document_anchors, AnchorCheckResult};
+use crate::hw_service::{scan_hex_proofread_issues, scan_reg_proofread_issues_rw, HwScope};
+use crate::state::{
+    collect_allowed_roots, current_config, current_epoch, current_root, resolve_project_root,
+    AppState,
+};
+use emde_code::cache::{get_or_load_file, with_validation_scope};
+use emde_code::symbols::extract_symbol_source_from_file;
+use emde_core::anchor::{check_document_anchors_with_hooks, AnchorCheckResult};
 use emde_core::diff::{apply_selected_hunks, compute_hunk_diff, TextDiffResult};
 use emde_core::highlights::{load_highlights, save_highlights, F8HighlightEntry};
 use emde_core::history::{list_snapshots, read_snapshot, record_snapshot, HistoryEntry};
-use emde_core::proofread::{scan_markdown_proofread_with_anchors, ProofreadIssue};
+use emde_core::proofread::{scan_markdown_proofread_with_cached_anchors, ProofreadIssue};
 use tauri::{AppHandle, Manager};
 
 #[tauri::command]
@@ -18,15 +22,37 @@ pub async fn run_proofread_scan(
         let state = app.state::<AppState>();
         let root = current_root(&state)?;
         let cfg = current_config(&state);
+        let proj = resolve_project_root(&root, &cfg);
+        let allowed_roots = collect_allowed_roots(&state);
         with_validation_scope(|| {
-            scan_markdown_proofread_with_anchors(
+            let mut issues = scan_markdown_proofread_with_cached_anchors(
                 &root,
                 &cfg,
                 current_doc_path.as_deref(),
                 &markdown,
-                extract_symbol_source,
+                |p| get_or_load_file(p).map(|cf| std::sync::Arc::clone(&cf.content)),
+                |p, lang, _src, sym| extract_symbol_source_from_file(p, lang, sym),
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            let scope = HwScope {
+                ws_root: Some(&root),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed_roots,
+                doc_path: current_doc_path.as_deref(),
+                peer_code: None,
+            };
+            issues.extend(scan_hex_proofread_issues(&scope, &markdown));
+            let epoch = current_epoch(&state);
+            issues.extend(scan_reg_proofread_issues_rw(
+                &scope,
+                &markdown,
+                &state.svd_registry,
+                &state.svd_load_lock,
+                epoch,
+            ));
+            issues.sort_by_key(|i| i.line);
+            Ok(issues)
         })
     })
     .await
@@ -73,12 +99,13 @@ pub async fn check_doc_anchors(
         let root = current_root(&state)?;
         let cfg = current_config(&state);
         Ok(with_validation_scope(|| {
-            check_document_anchors(
+            check_document_anchors_with_hooks(
                 &root,
                 &cfg,
                 current_doc_path.as_deref(),
                 &markdown,
-                extract_symbol_source,
+                |p| get_or_load_file(p).map(|cf| std::sync::Arc::clone(&cf.content)),
+                |p, lang, _src, sym| extract_symbol_source_from_file(p, lang, sym),
             )
         }))
     })

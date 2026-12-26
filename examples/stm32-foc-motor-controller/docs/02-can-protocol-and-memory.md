@@ -64,9 +64,36 @@ typedef struct __attribute__((packed)) {
 
 ![STM32F407VG 内存分区](../.emde/diagrams/sram_dma_map.svg#emde=sram_dma_map.emde.html)
 
-## 4. CAN 打包实现与多级跨文件跳转体验
+## 4. CAN 遥测帧与协议解析
 
-按住 `Ctrl` 依次点击 `CAN_PackTelemetry` → 在右侧上下文窗点击 `CAN_CalcCrc8` 或 `CanTelemetryFrame_t` → 跳转至 `foc_types.h` 与 `board_config.h`，体验跨文件面包屑回溯（`← / →`）与同文件内零闪烁原地查宏：
+### 4.1 `CanTelemetryFrame_t` 报文解包
+
+```hex
+# bind: struct CanTelemetryFrame_t (from: Core/Inc/foc_types.h, endian: le, packed: true)
+# verify: crc8-can range=0..7 target=7..8
+01 02 E8 03 00 40 F0 04
+```
+
+### 4.2 扩展协议帧（位域 + Q15 + CRC-16）
+
+```hex
+# fields: u16be head; u8 flags { 0..3 mode; 7 err; }; u8 len;
+#   if mode == 2 { q15le gain; u8 payload[len - 2]; } else { u8 payload[len]; }
+#   u16le crc;
+# verify: crc16-modbus range=0..-2 target=-2.. endian=le
+# endian: le
+AA 55 82 04 00 40 11 22 AD 76
+```
+
+### 4.3 报文差异对比
+
+```hexdiff
+AA 55 01 02 03 04 05 06 07 08
+---
+AA 55 FF 01 02 03 04 05 06 09 08
+```
+
+## 5. CAN 打包实现
 
 <!-- emde:src="firmware/Core/Src/can_proto.c" symbol="CAN_PackTelemetry" -->
 ```c
@@ -80,9 +107,9 @@ void CAN_PackTelemetry(const MotorState_t *motor, CanTelemetryFrame_t *out) {
 }
 ```
 
-## 5. 多语言离线校验与上位机解码（Python / Rust / Bash / JSON）
+## 6. 多语言工具链（Python / Rust / Bash / JSON）
 
-### 5.1 Python 电流环阶跃与 CRC-8 验证
+### 6.1 Python 电流环阶跃与 CRC-8 验证
 
 ```python
 def can_crc8(payload: bytes) -> int:
@@ -97,7 +124,7 @@ def can_crc8(payload: bytes) -> int:
     return crc
 ```
 
-### 5.2 Rust 上位机 `#[repr(C, packed)]` 解码器
+### 6.2 Rust 上位机 `#[repr(C, packed)]` 解码器
 
 ```rust
 #[repr(C, packed)]
@@ -112,7 +139,7 @@ pub struct CanTelemetryFrame {
 }
 ```
 
-### 5.3 OpenOCD 烧录与 SWD 诊断命令
+### 6.3 OpenOCD 烧录与 SWD 诊断命令
 
 ```bash
 openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \

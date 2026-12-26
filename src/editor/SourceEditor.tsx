@@ -46,6 +46,7 @@ import {
 } from "@/editor/interactionBus";
 
 export interface SourceEditorHandle {
+  flushPendingChanges: () => void;
   refreshSemantics: () => void;
   preparePrint: () => Promise<void>;
   setPrint: (printing: boolean) => void;
@@ -234,6 +235,22 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
       }
     };
 
+    let pendingChangeTimer: number | null = null;
+    const LARGE_SOURCE_DEBOUNCE_THRESHOLD = 24_000;
+    const LARGE_SOURCE_DEBOUNCE_MS = 180;
+    const flushPendingChanges = () => {
+      if (pendingChangeTimer !== null) {
+        window.clearTimeout(pendingChangeTimer);
+        pendingChangeTimer = null;
+      }
+      const curView = viewRef.current;
+      if (!curView) return;
+      const text = sourceText(curView.state);
+      if (text === syncedValue.current) return;
+      syncedValue.current = text;
+      onChangeRef.current(text);
+    };
+
     const cached = file && histories?.get(docKey);
     const state = EditorState.create({
       doc: value,
@@ -258,10 +275,19 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
           }
           if (u.docChanged) refreshSemantics();
           if (u.docChanged && !u.transactions.some(tr => tr.annotation(fromTab))) {
-            const text = sourceText(u.state);
-            if (text === syncedValue.current) return;
-            syncedValue.current = text;
-            onChangeRef.current(text);
+            if (u.state.doc.length > LARGE_SOURCE_DEBOUNCE_THRESHOLD) {
+              if (pendingChangeTimer !== null) window.clearTimeout(pendingChangeTimer);
+              pendingChangeTimer = window.setTimeout(flushPendingChanges, LARGE_SOURCE_DEBOUNCE_MS);
+            } else {
+              if (pendingChangeTimer !== null) {
+                window.clearTimeout(pendingChangeTimer);
+                pendingChangeTimer = null;
+              }
+              const text = sourceText(u.state);
+              if (text === syncedValue.current) return;
+              syncedValue.current = text;
+              onChangeRef.current(text);
+            }
           }
         }),
         history(),
@@ -372,6 +398,7 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
 
     if (editorRef) {
       editorRef.current = {
+        flushPendingChanges,
         refreshSemantics,
         setPrint,
         preparePrint: async () => {
@@ -475,6 +502,7 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
     }
 
     return () => {
+      flushPendingChanges();
       ++version;
       window.clearTimeout(timer);
       if (file) host.removeEventListener("contextmenu", menu);

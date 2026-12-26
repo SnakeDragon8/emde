@@ -243,6 +243,25 @@ export function createChipSelectionPlugin(): Plugin<ChipSelectionState | null> {
         return prev;
       },
     },
+    view(editorView) {
+      const syncChipAttr = () => {
+        const hasChip = Boolean(chipSelectionKey.getState(editorView.state));
+        if (hasChip) {
+          editorView.dom.dataset.hasChipSelected = "1";
+        } else if (editorView.dom.dataset.hasChipSelected) {
+          delete editorView.dom.dataset.hasChipSelected;
+        }
+      };
+      syncChipAttr();
+      return {
+        update() {
+          syncChipAttr();
+        },
+        destroy() {
+          delete editorView.dom.dataset.hasChipSelected;
+        },
+      };
+    },
     props: {
       decorations(state) {
         const chip = chipSelectionKey.getState(state);

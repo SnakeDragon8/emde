@@ -1,6 +1,9 @@
+pub mod agent_rules;
 pub mod anchor;
+pub mod annotation;
 pub mod diagram;
 pub mod diff;
+pub mod export_html;
 pub mod fs;
 pub mod highlights;
 pub mod history;

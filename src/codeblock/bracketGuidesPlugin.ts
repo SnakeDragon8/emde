@@ -41,6 +41,7 @@ function buildDecorations(view: EditorView, analysis: BracketGuideAnalysis): Dec
   const items: DecoItem[] = [];
   const decoratedLines = new Set<number>();
 
+  const charWidthPx = view.defaultCharacterWidth;
   for (const { from, to } of view.visibleRanges) {
     // 1. Vertical dashed scope guide lines on visible lines
     const firstLine = doc.lineAt(from).number;
@@ -50,7 +51,7 @@ function buildDecorations(view: EditorView, analysis: BracketGuideAnalysis): Dec
       decoratedLines.add(ln);
       const guides = getGuidesForLine(analysis.scopes, ln - 1, activeScope);
       if (guides.length > 0) {
-        const st = buildDashedGuideStyle(guides, CM_LINE_LEFT_PAD_PX);
+        const st = buildDashedGuideStyle(guides, CM_LINE_LEFT_PAD_PX, charWidthPx);
         if (st) {
           const lineObj = doc.line(ln);
           const styleAttr = `background-image:${st.backgroundImage};background-position:${st.backgroundPosition};background-size:${st.backgroundSize};background-repeat:${st.backgroundRepeat};`;
@@ -110,11 +111,13 @@ export function createBracketGuidesExtension(language?: string): Extension {
     class {
       analysis: BracketGuideAnalysis;
       decorations: DecorationSet;
+      private lastCharWidth = 0;
       private rescanTimer: number | null = null;
       private stale = false;
       private destroyed = false;
 
       constructor(view: EditorView) {
+        this.lastCharWidth = view.defaultCharacterWidth;
         this.analysis = scanBracketGuides(view.state.doc.toString(), language);
         this.decorations = buildDecorations(view, this.analysis);
       }
@@ -148,14 +151,18 @@ export function createBracketGuidesExtension(language?: string): Extension {
             return;
           }
         }
+        const charWidthChanged =
+          Math.abs(update.view.defaultCharacterWidth - this.lastCharWidth) > 0.01;
         if (
           !this.stale &&
           (refreshed ||
             update.docChanged ||
             update.viewportChanged ||
             update.selectionSet ||
-            update.focusChanged)
+            update.focusChanged ||
+            (update.geometryChanged && charWidthChanged))
         ) {
+          this.lastCharWidth = update.view.defaultCharacterWidth;
           this.decorations = buildDecorations(update.view, this.analysis);
         }
       }

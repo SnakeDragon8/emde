@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   ArrowLeft,
   ArrowRight,
+  ListX,
   Maximize2,
   Minimize2,
   WrapText,
+  X,
 } from "lucide-react";
 import { Compartment, EditorState, RangeSet, StateEffect, StateField } from "@codemirror/state";
 import {
@@ -18,6 +20,7 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { selectAll } from "@codemirror/commands";
+import type { OpenLightboxFn } from "@/layout/ImageLightbox";
 import type { FindReferences } from "@/services/references";
 import { fileLanguage, markdownPath } from "@/services/fileLanguage";
 import type {
@@ -153,13 +156,7 @@ interface ContextWindowPaneProps {
   theme: ThemeMode;
   viewMode: ViewMode;
   f8Highlights: F8HighlightEntry[];
-  onOpenLightbox?: (
-    src: string,
-    alt: string,
-    rawSrc?: string,
-    adaptKey?: string,
-    asciiDiagram?: { code: string; title?: string }
-  ) => void;
+  onOpenLightbox?: OpenLightboxFn;
   onOpenLink?: (href: string) => void;
   isExpandedWidth: boolean;
   copiedKey: string | null;
@@ -178,6 +175,7 @@ interface ContextWindowPaneProps {
   onContextBack: () => void;
   onContextForward: () => void;
   onContextJumpIndex: (idx: number) => void;
+  onCloseContextIndex: (idx: number) => void;
   onClearContext: () => void;
   onCopyInline: (key: string, val: string) => void;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
@@ -206,6 +204,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     onContextBack,
     onContextForward,
     onContextJumpIndex,
+    onCloseContextIndex,
     onClearContext,
     onCopyInline,
     onOpenContextMenu,
@@ -222,6 +221,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     const wrapCompartment = useRef(new Compartment());
     const mountedLangKeyRef = useRef<string>("");
     const mountedLineNumKeyRef = useRef<string>("");
+    const prevWrapCodeRef = useRef<boolean>(wrapCode);
     const freshMountRef = useRef<boolean>(false);
     const prevShowRenderedRef = useRef<boolean>(false);
     const semanticsSeqRef = useRef(0);
@@ -460,11 +460,6 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       const onMenu = (ev: MouseEvent) => interactions.openMenu(ev);
       host.addEventListener("contextmenu", onMenu);
 
-      const onScroll = () => {
-        scrollMemoryRef.current.savedScrollTop = view.scrollDOM.scrollTop;
-      };
-      view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
-
       const onWheel = (ev: WheelEvent) => {
         if (!stateRef.current.wrapCode && ev.shiftKey && Math.abs(ev.deltaY) > 0) {
           view.scrollDOM.scrollLeft += ev.deltaY;
@@ -484,7 +479,6 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         unsubSemantics();
         unregisterSurface();
         host.removeEventListener("contextmenu", onMenu);
-        view.scrollDOM.removeEventListener("scroll", onScroll);
         view.scrollDOM.removeEventListener("wheel", onWheel);
         interactions.destroy();
         if (ctxCodeRef.current === view.scrollDOM) {
@@ -493,7 +487,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         view.destroy();
         viewRef.current = null;
       };
-    }, [ctxCodeRef, scrollMemoryRef]);
+    }, [ctxCodeRef]);
 
     // Sync document content, language/line-number compartments, focus line, smart scroll, and semantics
     useLayoutEffect(() => {
@@ -528,7 +522,16 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       prevShowRenderedRef.current = showRenderedMd;
       const justMounted = freshMountRef.current || switchedFromRendered;
       freshMountRef.current = false;
-      const alreadyFlashed = mem.lastFlashedFocusKey === ctxFocusKey && !switchedFromRendered;
+      const restoreTabScroll =
+        !switchedFromRendered &&
+        mem.tabReturnScroll &&
+        mem.tabReturnScroll.focusKey === ctxFocusKey
+          ? mem.tabReturnScroll.scrollTop
+          : null;
+      mem.tabReturnScroll = null;
+      const alreadyFlashed =
+        restoreTabScroll !== null ||
+        (mem.lastFlashedFocusKey === ctxFocusKey && !switchedFromRendered);
       effects.push(
         setCtxFocusEffect.of({
           startDocLine,
@@ -550,120 +553,133 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       ctxCodeRef.current = view.scrollDOM as HTMLDivElement;
 
       let settleObserver: ResizeObserver | null = null;
-      let settleCutoffTimer: number | null = null;
       let userInteracted = false;
-      let expectedScrollTop: number | null = null;
+      let settlePasses = 0;
+      const MAX_SETTLE_PASSES = 12;
       const scroller = view.scrollDOM;
       const stopAutoCenter = () => {
         if (settleObserver) {
           settleObserver.disconnect();
           settleObserver = null;
         }
-        if (settleCutoffTimer !== null) {
-          window.clearTimeout(settleCutoffTimer);
-          settleCutoffTimer = null;
-        }
       };
       const onUserScrollIntent = () => {
-        userInteracted = true;
-        stopAutoCenter();
-      };
-      const onScrollerScroll = () => {
-        if (expectedScrollTop !== null && Math.abs(scroller.scrollTop - expectedScrollTop) <= 4) {
-          expectedScrollTop = null;
-          return;
-        }
-        expectedScrollTop = null;
         userInteracted = true;
         stopAutoCenter();
       };
       scroller.addEventListener("wheel", onUserScrollIntent, { passive: true });
       scroller.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
       scroller.addEventListener("touchstart", onUserScrollIntent, { passive: true });
-      scroller.addEventListener("scroll", onScrollerScroll, { passive: true });
+      scroller.addEventListener("keydown", onUserScrollIntent, { passive: true });
 
       const clampedStart = Math.max(1, Math.min(startDocLine, view.state.doc.lines));
       const clampedEnd = Math.max(clampedStart, Math.min(endDocLine, view.state.doc.lines));
       const firstPos = view.state.doc.line(clampedStart).from;
       const lastPos = view.state.doc.line(clampedEnd).to;
 
-      const computeDesiredTop = () => {
-        const firstBlock = view.lineBlockAt(firstPos);
-        const lastBlock = view.lineBlockAt(lastPos);
-        const blockHeight = lastBlock.bottom - firstBlock.top;
-        const desiredTop = Math.max(
-          0,
-          blockHeight < scroller.clientHeight - 32
-            ? firstBlock.top - Math.max(24, (scroller.clientHeight - blockHeight) / 2)
-            : firstBlock.top - 20
-        );
-        return { firstBlock, lastBlock, desiredTop };
-      };
-
-      const ensureTargetCentered = () => {
-        if (userInteracted || viewRef.current !== view) return;
-        const { desiredTop } = computeDesiredTop();
-        if (Math.abs(scroller.scrollTop - desiredTop) > 4) {
-          scroller.scrollTop = desiredTop;
-          expectedScrollTop = scroller.scrollTop;
-          mem.savedScrollTop = scroller.scrollTop;
+      const scheduleRecenter = () => {
+        if (userInteracted || viewRef.current !== view || settlePasses >= MAX_SETTLE_PASSES) {
+          stopAutoCenter();
+          return;
         }
+        view.requestMeasure({
+          read: (cmView) => {
+            const scRect = scroller.getBoundingClientRect();
+            if (scRect.height <= 0) return null;
+            const c1 = cmView.coordsAtPos(firstPos);
+            if (!c1) {
+              return { needsScrollIntoView: true as const };
+            }
+            const c2 = cmView.coordsAtPos(lastPos);
+            const blockH =
+              c2 && c2.bottom >= c1.top
+                ? c2.bottom - c1.top
+                : Math.max(18, c1.bottom - c1.top);
+            const desiredY =
+              scRect.top +
+              (blockH < scRect.height - 32
+                ? Math.max(24, (scRect.height - blockH) / 2)
+                : 20);
+            return {
+              needsScrollIntoView: false as const,
+              delta: c1.top - desiredY,
+            };
+          },
+          write: (measured, cmView) => {
+            if (!measured || userInteracted || viewRef.current !== cmView) return;
+            settlePasses++;
+            if (measured.needsScrollIntoView) {
+              cmView.dispatch({
+                effects: EditorView.scrollIntoView(firstPos, { y: "center" }),
+              });
+              return;
+            }
+            if (Math.abs(measured.delta) > 3) {
+              const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+              scroller.scrollTop = Math.max(
+                0,
+                Math.min(maxScroll, scroller.scrollTop + measured.delta)
+              );
+            }
+          },
+        });
       };
 
-      if (alreadyFlashed && !justMounted) {
-        scroller.scrollTop = mem.savedScrollTop;
-        expectedScrollTop = scroller.scrollTop;
-      } else {
-        const sameFile = !justMounted && mem.prevRelPath === ctxRelPath && ctxRelPath !== "";
+      if (restoreTabScroll !== null) {
         mem.prevRelPath = ctxRelPath;
+        scroller.scrollTop = restoreTabScroll;
+      } else {
+        const sameFile = !justMounted && !docChanged && mem.prevRelPath === ctxRelPath && ctxRelPath !== "";
+        mem.prevRelPath = ctxRelPath;
+        const isRef = currentCtx.location.kind === "reference";
 
-        if (currentCtx.location.kind === "reference") {
+        if (isRef) {
           view.dispatch({
             selection: { anchor: firstPos },
             effects: EditorView.scrollIntoView(firstPos, { y: "center" }),
           });
           view.contentDOM.focus({ preventScroll: true });
-        } else if (justMounted || !sameFile) {
-          view.dispatch({
-            effects: EditorView.scrollIntoView(firstPos, { y: "center" }),
-          });
         }
 
-        const { firstBlock, lastBlock, desiredTop } = computeDesiredTop();
-        const isRef = currentCtx.location.kind === "reference";
+        // Only skip scrolling on same-file jumps when real rendered DOM coordinates confirm
+        // the target block is already comfortably inside the visible viewport.
+        let alreadyClearlyVisible = false;
         if (sameFile && !isRef) {
-          const margin = 16;
-          const alreadyVisible =
-            firstBlock.top >= scroller.scrollTop + margin &&
-            lastBlock.bottom <= scroller.scrollTop + scroller.clientHeight - margin;
-          if (alreadyVisible) {
-            mem.savedScrollTop = scroller.scrollTop;
-          } else {
-            scroller.scrollTo({
-              top: desiredTop,
-              behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-                ? "auto"
-                : "smooth",
-            });
-            mem.savedScrollTop = desiredTop;
+          const scRect = scroller.getBoundingClientRect();
+          const c1 = view.coordsAtPos(firstPos);
+          const c2 = view.coordsAtPos(lastPos);
+          const margin = 20;
+          if (
+            scRect.height > 0 &&
+            c1 &&
+            c2 &&
+            c1.top >= scRect.top + margin &&
+            c2.bottom <= scRect.bottom - margin
+          ) {
+            alreadyClearlyVisible = true;
           }
-        } else {
-          scroller.scrollTop = desiredTop;
-          expectedScrollTop = scroller.scrollTop;
-          mem.savedScrollTop = desiredTop;
-          // Wrapped Markdown / long files expand height once CM6 finishes measuring wrapped lines
-          // and after deferred language highlighting attaches — observe content height deterministically.
-          view.requestMeasure({ read: () => null, write: () => ensureTargetCentered() });
+        }
+
+        if (!alreadyClearlyVisible) {
+          if (!isRef) {
+            view.dispatch({
+              effects: EditorView.scrollIntoView(firstPos, { y: "center" }),
+            });
+          }
+          // Converge target line to exact viewport center after CM6 measures wrapped line heights
+          // and any deferred syntax/wrapping layout settles — works uniformly across same-file and
+          // cross-file jumps into 1,000-line wrapped C/H files.
+          scheduleRecenter();
           if (typeof ResizeObserver !== "undefined") {
             settleObserver = new ResizeObserver(() => {
               if (userInteracted || viewRef.current !== view) {
                 stopAutoCenter();
                 return;
               }
-              view.requestMeasure({ read: () => null, write: () => ensureTargetCentered() });
+              scheduleRecenter();
             });
             settleObserver.observe(view.contentDOM);
-            settleCutoffTimer = window.setTimeout(stopAutoCenter, 400);
+            settleObserver.observe(scroller);
           }
         }
       }
@@ -673,7 +689,7 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         scroller.removeEventListener("wheel", onUserScrollIntent);
         scroller.removeEventListener("pointerdown", onUserScrollIntent);
         scroller.removeEventListener("touchstart", onUserScrollIntent);
-        scroller.removeEventListener("scroll", onScrollerScroll);
+        scroller.removeEventListener("keydown", onUserScrollIntent);
         stopAutoCenter();
       };
     }, [
@@ -712,19 +728,14 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
 
       const shouldFlash = scrollMemoryRef.current.lastFlashedFocusKey !== ctxFocusKey;
       let userInteracted = false;
-      let expectedScrollTop: number | null = null;
       let positionedOnce = false;
+      let expectedScrollTop = host?.scrollTop ?? 0;
       let ro: ResizeObserver | null = null;
-      let stopTimer = 0;
 
       const stopSettle = () => {
         userInteracted = true;
         ro?.disconnect();
         ro = null;
-        if (stopTimer) {
-          window.clearTimeout(stopTimer);
-          stopTimer = 0;
-        }
       };
 
       const recordProgrammaticScroll = () => {
@@ -733,14 +744,15 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         if (host.clientHeight > 0) positionedOnce = true;
       };
 
-      const onScroll = () => {
-        if (!host) return;
-        if (expectedScrollTop !== null) {
-          const matched = Math.abs(host.scrollTop - expectedScrollTop) <= 6;
-          expectedScrollTop = null;
-          if (matched) return;
-        }
-        if (positionedOnce) {
+      // With `overflow-anchor: none`, async content growth above the target never mutates `scrollTop`
+      // on its own, while every programmatic recenter synchronously updates `expectedScrollTop` before
+      // the browser dispatches its async `scroll` event. Any other `scrollTop` shift (user scrollbar
+      // drag, wheel, or external programmatic scroll) immediately yields control.
+      const onExternalScroll = () => {
+        if (!host || userInteracted) return;
+        const maxScroll = Math.max(0, host.scrollHeight - host.clientHeight);
+        const expectedClamped = Math.min(expectedScrollTop, maxScroll);
+        if (Math.abs(host.scrollTop - expectedClamped) > 2) {
           stopSettle();
         }
       };
@@ -748,7 +760,8 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       host?.addEventListener("wheel", stopSettle, { passive: true });
       host?.addEventListener("pointerdown", stopSettle, { passive: true });
       host?.addEventListener("touchstart", stopSettle, { passive: true });
-      host?.addEventListener("scroll", onScroll, { passive: true });
+      host?.addEventListener("keydown", stopSettle, { passive: true });
+      host?.addEventListener("scroll", onExternalScroll, { passive: true });
 
       const scrollTarget = (flash: boolean) => {
         pmEditorRef.current?.scrollToLine(startDocLine, {
@@ -764,8 +777,9 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
       // Position synchronously before first paint (zero top-of-doc -> target-line jump!)
       scrollTarget(shouldFlash);
 
-      // If async KaTeX / Mermaid / CodeMirror measure / image layout changes dimensions shortly
-      // after mount (or host transitions from 0 -> >0 height), re-center silently without flashing.
+      // Observe host + ProseMirror content root so any async height expansion (Hex / Reg / Diagram /
+      // WaveDrom / KaTeX / CodeMirror wrap / images) keeps the highlighted line dead-center until
+      // the user or an external scroll moves the preview pane.
       let lastScrollHeight = host?.scrollHeight ?? 0;
       let lastClientHeight = host?.clientHeight ?? 0;
       if (host && typeof ResizeObserver !== "undefined") {
@@ -787,16 +801,19 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         if (host.firstElementChild) {
           ro.observe(host.firstElementChild);
         }
-        stopTimer = window.setTimeout(stopSettle, 650);
+        const pmRoot = host.querySelector(".ProseMirror");
+        if (pmRoot) {
+          ro.observe(pmRoot);
+        }
       }
 
       return () => {
         host?.removeEventListener("wheel", stopSettle);
         host?.removeEventListener("pointerdown", stopSettle);
         host?.removeEventListener("touchstart", stopSettle);
-        host?.removeEventListener("scroll", onScroll);
+        host?.removeEventListener("keydown", stopSettle);
+        host?.removeEventListener("scroll", onExternalScroll);
         ro?.disconnect();
-        if (stopTimer) window.clearTimeout(stopTimer);
       };
     }, [
       showRenderedMd,
@@ -812,6 +829,8 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
     ]);
 
     useEffect(() => {
+      if (prevWrapCodeRef.current === wrapCode) return;
+      prevWrapCodeRef.current = wrapCode;
       const view = viewRef.current;
       if (!view) return;
       view.dispatch({
@@ -831,9 +850,52 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
 
     useEffect(() => {
       const container = crumbRef.current;
-      const el = container?.querySelector<HTMLElement>(".emde-ctx-crumb-btn.is-current") ?? null;
+      const el = container?.querySelector<HTMLElement>(".emde-ctx-tab.is-current") ?? null;
       scrollElementHorizontalWithinContainer(el, container);
     }, [contextHistory.index, contextHistory.entries.length]);
+
+    const hasMultipleTabs = contextHistory.entries.length > 1;
+    useEffect(() => {
+      const el = crumbRef.current;
+      if (!el || !hasMultipleTabs) return;
+      const onWheel = (ev: WheelEvent) => {
+        if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+        if (el.scrollWidth > el.clientWidth) {
+          el.scrollLeft += ev.deltaY;
+          ev.preventDefault();
+        }
+      };
+      el.addEventListener("wheel", onWheel, { passive: false });
+      return () => {
+        el.removeEventListener("wheel", onWheel);
+      };
+    }, [hasMultipleTabs]);
+
+    const { pathDir, pathFile } = useMemo(() => {
+      const norm = displayCtxRelPath.replace(/\\/g, "/");
+      const slashIdx = norm.lastIndexOf("/");
+      if (slashIdx <= 0) {
+        return { pathDir: "", pathFile: norm };
+      }
+      return {
+        pathDir: norm.slice(0, slashIdx),
+        pathFile: norm.slice(slashIdx + 1),
+      };
+    }, [displayCtxRelPath]);
+
+    const fullPathTitle =
+      currentCtx.location.filePath && !currentCtx.location.filePath.startsWith("<")
+        ? `${currentCtx.location.filePath}:${currentCtx.location.startLine}`
+        : isVirtualMacroCtx
+          ? displayCtxRelPath
+          : `${displayCtxRelPath}:${currentCtx.location.startLine}`;
+
+    const handleCopyHeaderPath = () => {
+      const payload = isVirtualMacroCtx
+        ? displayCtxRelPath
+        : `${displayCtxRelPath}:${currentCtx.location.startLine}`;
+      onCopyInline("ctx-path", payload);
+    };
 
     // Lightweight 1-line inline syntax renderer solely for MacroBitCard's expanded expression
     const renderMacroExpr = (text: string) => {
@@ -899,23 +961,65 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
           )}
 
           {contextHistory.entries.length > 1 ? (
-            <div ref={crumbRef} className="emde-ctx-crumb" data-testid="ctx-breadcrumb">
-              {contextHistory.entries.map((c, i) => (
-                <React.Fragment
-                  key={`${c.location.relPath}:${c.location.startLine}:${c.location.name}:${i}`}
-                >
-                  {i > 0 && <span className="emde-src-sep">›</span>}
-                  <button
-                    type="button"
-                    className={`emde-ctx-crumb-btn ${i === contextHistory.index ? "is-current" : ""}`}
-                    onClick={() => onContextJumpIndex(i)}
-                    title={`${c.location.relPath} : L${c.location.startLine}`}
-                  >
-                    {c.location.name}
-                  </button>
-                </React.Fragment>
-              ))}
-            </div>
+            <>
+              <div
+                ref={crumbRef}
+                className="emde-ctx-crumb"
+                data-testid="ctx-breadcrumb"
+                role="tablist"
+                aria-label="源码上下文标签页"
+              >
+                {contextHistory.entries.map((c, i) => {
+                  const active = i === contextHistory.index;
+                  return (
+                    <div
+                      key={`${c.location.relPath}:${c.location.startLine}:${c.location.name}:${i}`}
+                      className={`emde-ctx-tab ${active ? "is-current" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={`emde-ctx-crumb-btn ${active ? "is-current" : ""}`}
+                        onClick={() => onContextJumpIndex(i)}
+                        onAuxClick={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            onCloseContextIndex(i);
+                          }
+                        }}
+                        title={`${c.location.relPath} : L${c.location.startLine}`}
+                      >
+                        {c.location.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="emde-ctx-tab-close"
+                        data-testid="ctx-tab-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCloseContextIndex(i);
+                        }}
+                        title="关闭"
+                        aria-label={`关闭 ${c.location.name}`}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="emde-ctx-tool-btn emde-ctx-clear-btn"
+                data-testid="ctx-clear-others-btn"
+                onClick={onClearContext}
+                title="关闭其他标签"
+                aria-label="关闭其他标签"
+              >
+                <ListX size={13} />
+              </button>
+            </>
           ) : (
             <div className="emde-ctx-head-left">
               <span className="emde-ctx-sym-title">{currentCtx.location.name}</span>
@@ -949,16 +1053,34 @@ export const ContextWindowPane: React.FC<ContextWindowPaneProps> = React.memo(
         <div className="emde-ctx-source-card is-full">
           <div className="emde-ctx-source-meta">
             <span
-              className="emde-prop-kv-path"
-              title={
-                currentCtx.location.filePath && !currentCtx.location.filePath.startsWith("<")
-                  ? currentCtx.location.filePath
-                  : displayCtxRelPath
-              }
+              className={`emde-prop-kv-path emde-ctx-path-display ${copiedKey === "ctx-path" ? "is-copied" : ""}`}
+              title={`${fullPathTitle}（点击复制）`}
+              role="button"
+              tabIndex={0}
+              onClick={handleCopyHeaderPath}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleCopyHeaderPath();
+                }
+              }}
             >
-              {isVirtualMacroCtx
-                ? displayCtxRelPath
-                : `${displayCtxRelPath} : L${currentCtx.location.startLine}`}
+              {isVirtualMacroCtx ? (
+                <span className="emde-ctx-path-file">{displayCtxRelPath}</span>
+              ) : (
+                <>
+                  {pathDir && (
+                    <span className="emde-ctx-path-dir">
+                      <bdi>{pathDir}</bdi>
+                    </span>
+                  )}
+                  <span className="emde-ctx-path-tail">
+                    {pathDir && <span className="emde-ctx-path-sep">/</span>}
+                    <span className="emde-ctx-path-file">{pathFile}</span>
+                    <span className="emde-ctx-path-line"> : L{currentCtx.location.startLine}</span>
+                  </span>
+                </>
+              )}
             </span>
             <div className="emde-ctx-source-tools">
               {isMarkdownCtx ? (

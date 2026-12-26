@@ -158,17 +158,25 @@
   margin: 3px 0 9px;
 }
 
-/* C Struct Memory Layout: unified 6-tone palette matching diagram blocks, dots & field text */
-.struct-tone-0 { --st-fg: var(--emde-blue); }
-.struct-tone-1 { --st-fg: var(--emde-green); }
-.struct-tone-2 { --st-fg: var(--emde-violet); }
-.struct-tone-3 { --st-fg: var(--emde-amber); }
-.struct-tone-4 { --st-fg: var(--emde-rose); }
-.struct-tone-5 { --st-fg: var(--emde-cyan); }
+/* C Struct Memory Layout (Scheme A: calm neutral alternating tones by default, accent on hover/focus) */
+.struct-tone-0,
+.struct-tone-2,
+.struct-tone-4 {
+  --st-bg: var(--emde-bg-subtle);
+  --st-bd: var(--emde-border-strong);
+  --st-fg: var(--emde-fg);
+}
+
+.struct-tone-1,
+.struct-tone-3,
+.struct-tone-5 {
+  --st-bg: var(--emde-bg-code);
+  --st-bd: var(--emde-border);
+  --st-fg: var(--emde-fg);
+}
 
 .emde-struct-byte {
-  --st-bg: color-mix(in srgb, var(--st-fg) 10%, transparent);
-  --st-bd: color-mix(in srgb, var(--st-fg) 48%, var(--emde-border));
+  min-width: 0;
 }
 
 .emde-struct-diagram {
@@ -326,31 +334,35 @@
 }
 
 .emde-struct-diagram.has-hover .emde-struct-byte:not(.is-hover) {
-  filter: saturate(0.24);
-  background-color: var(--emde-bg-subtle);
+  opacity: 0.58;
 }
 
 .emde-struct-diagram.has-hover .emde-struct-mem-row:not(.is-row-hover) .emde-struct-row-addr {
   opacity: 1;
 }
 
-.emde-struct-byte.is-hover {
+.emde-struct-byte.is-hover,
+.emde-struct-byte.is-focused-field {
   opacity: 1;
   z-index: 2;
+  background: var(--emde-accent-soft);
+  border-color: var(--emde-accent);
+  color: var(--emde-accent);
+  box-shadow: 0 0 0 1px var(--emde-accent);
+}
+
+.emde-struct-byte.is-hover {
   transform: translateY(-1px);
-  border-color: var(--st-fg, var(--emde-fg-secondary));
   box-shadow:
-    0 0 0 1.5px var(--st-fg, var(--emde-fg-secondary)),
-    var(--emde-shadow-md);
-  filter: saturate(1.18);
+    0 0 0 1px var(--emde-accent),
+    var(--emde-shadow-sm);
 }
 
 .emde-struct-byte.is-pad.is-hover {
   color: var(--emde-fg);
+  background: var(--emde-bg-hover);
   border-color: var(--emde-fg-secondary);
-  box-shadow:
-    0 0 0 1.5px var(--emde-fg-secondary),
-    var(--emde-shadow-md);
+  box-shadow: 0 0 0 1px var(--emde-fg-secondary);
 }
 
 .emde-struct-byte.is-copied .emde-struct-seg-size {
@@ -373,9 +385,9 @@
   text-align: left;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   font-family: var(--emde-font-mono);
-  font-size: 12.5px;
+  font-size: var(--emde-ui-mono-base);
   padding: 4px 6px;
   border-radius: 5px;
   cursor: pointer;
@@ -383,14 +395,20 @@
 }
 
 .emde-struct-fields.has-hover .emde-struct-row:not(.is-hover) {
-  filter: saturate(0.24);
+  opacity: 0.62;
 }
 
 .emde-struct-row.is-hover,
 .emde-struct-row:hover {
   opacity: 1;
-  background: var(--emde-bg-hover);
-  box-shadow: inset 2.5px 0 0 var(--st-fg, var(--emde-fg-secondary));
+  background: var(--emde-accent-soft);
+  box-shadow: inset 2.5px 0 0 var(--emde-accent);
+}
+
+.emde-struct-row.is-hover .emde-struct-fname,
+.emde-struct-row:hover .emde-struct-fname,
+.emde-struct-row.is-focused-field .emde-struct-fname {
+  color: var(--emde-accent);
 }
 
 .emde-struct-row.is-pad {
@@ -404,22 +422,18 @@
 }
 
 .emde-struct-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 2.5px;
-  background: var(--st-fg, var(--emde-border-strong));
-  flex-shrink: 0;
+  display: none;
 }
 
 .emde-struct-off {
-  color: var(--emde-fg-muted);
-  font-size: 12px;
+  color: var(--emde-fg-secondary);
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
 .emde-struct-fname {
-  color: var(--st-fg, var(--emde-fg));
+  color: var(--emde-fg);
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -436,8 +450,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--emde-fg-muted);
-  font-size: 12px;
+  color: var(--emde-fg-secondary);
+  font-size: 12.5px;
   flex-shrink: 0;
 }
 

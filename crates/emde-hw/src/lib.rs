@@ -1,4 +1,7 @@
-//! Hardware engine support crate (Phase 3+: hex/hexdiff, SVD register indexing, EDA netlists).
+//! Hardware engine crate (Phase 3+: hex/hexdiff, SVD register indexing, EDA netlists).
+
+pub mod hex;
+pub mod svd;
 
 pub use emde_core::workspace::Endianness;
 use serde::{Deserialize, Serialize};
@@ -74,6 +77,6 @@ pub fn engine_status() -> HwEngineStatus {
         svd_loaded: false,
         svd_count: 0,
         eda_loaded: false,
-        phase: "phase3-ready",
+        phase: "phase3.2-svd",
     }
 }

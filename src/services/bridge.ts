@@ -6,20 +6,35 @@ import type { DragDropEvent } from "@tauri-apps/api/webview";
 import type { ReferenceHit, ReferenceQuery } from "./references";
 import type {
   AbiSpec,
+  AgentRuleTarget,
+  AgentRuleWriteResult,
   AnchorCheckResult,
+  AnnotationDocument,
   ClangdStatus,
   CodeSemanticsResult,
+  CreatedAnnotationSidecar,
+  ExportHtmlResult,
   ExtractedDiagram,
   F8HighlightEntry,
   FenceHighlightRequest,
   FoldRange,
+  HexAnalysisOverrides,
+  HexAnalysisResult,
+  HexDiffResult,
+  HexSelectionInspection,
   HighlightSpan,
   HistoryEntry,
   InputMethodState,
   LaunchTarget,
+  LoadedAnnotationSidecar,
   ProjectCompileInfo,
   ProofreadIssue,
+  RegBlockResult,
+  RegDiffResult,
   SavedAsset,
+  SvdChipSummary,
+  SvdLookupHit,
+  SvdPeripheralSummary,
   SymbolLocation,
   SymbolLookupResult,
   SymbolSummary,
@@ -128,6 +143,27 @@ export const bridge = {
           extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"],
         },
       ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  async openSvdDialog(): Promise<string | null> {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "选择 CMSIS-SVD 芯片定义文件",
+      filters: [{ name: "CMSIS-SVD", extensions: ["svd", "xml"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  async saveHtmlDialog(defaultName = "document.html"): Promise<string | null> {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const selected = await save({
+      title: "导出单文件交互式 HTML",
+      defaultPath: defaultName,
+      filters: [{ name: "HTML 文档", extensions: ["html", "htm"] }],
     });
     return typeof selected === "string" ? selected : null;
   },
@@ -485,6 +521,7 @@ export const bridge = {
   async analyzeCodeSemantics(
     params: {
       relPath?: string;
+      anchorSrc?: string | null;
       code: string;
       peerCode?: string | null;
       docPath?: string | null;
@@ -500,6 +537,7 @@ export const bridge = {
       docPath: params.docPath || null,
       language: params.language,
       relPath: params.relPath ?? null,
+      anchorSrc: params.anchorSrc ?? null,
       abiPointerBits: params.abi?.pointerBits ?? null,
       abiEndian: params.abi?.endian ?? null,
       abiPack: params.abi?.pack ?? null,
@@ -531,6 +569,7 @@ export const bridge = {
       anchorStartLine?: number | null;
       allowClangd?: boolean;
       abi?: AbiSpec;
+      includeContextLines?: boolean;
     },
     current?: () => boolean
   ): Promise<SymbolLookupResult> {
@@ -549,6 +588,7 @@ export const bridge = {
       abiPointerBits: params.abi?.pointerBits ?? null,
       abiEndian: params.abi?.endian ?? null,
       abiPack: params.abi?.pack ?? null,
+      includeContextLines: params.includeContextLines ?? true,
     };
     const result = await projectRequests.run(
       JSON.stringify(["lookup_code_symbol", args]),
@@ -600,6 +640,166 @@ export const bridge = {
 
   async closeBinarySource(handle: string): Promise<boolean> {
     return invokeTauri<boolean>("close_binary_source", { handle });
+  },
+
+  async analyzeHexBlock(params: {
+    code: string;
+    docPath?: string | null;
+    peerCode?: string | null;
+    overrides?: HexAnalysisOverrides | null;
+  }): Promise<HexAnalysisResult> {
+    return invokeTauri<HexAnalysisResult>("analyze_hex_block", {
+      code: params.code,
+      docPath: params.docPath ?? null,
+      peerCode: params.peerCode ?? null,
+      overrides: params.overrides ?? null,
+    });
+  },
+
+  async analyzeHexDiff(params: {
+    code: string;
+    docPath?: string | null;
+  }): Promise<HexDiffResult> {
+    return invokeTauri<HexDiffResult>("analyze_hex_diff", {
+      code: params.code,
+      docPath: params.docPath ?? null,
+    });
+  },
+
+  async inspectHexSelection(params: {
+    bytes?: number[] | null;
+    binaryHandle?: string | null;
+    offset: number;
+    length: number;
+    endian?: "little" | "big";
+  }): Promise<HexSelectionInspection> {
+    return invokeTauri<HexSelectionInspection>("inspect_hex_selection", {
+      bytes: params.bytes ?? null,
+      binaryHandle: params.binaryHandle ?? null,
+      offset: params.offset,
+      length: params.length,
+      endian: params.endian ?? "little",
+    });
+  },
+
+  async ensureSvdIndex(params?: {
+    frontmatterYaml?: string | null;
+    extraPaths?: string[] | null;
+  }): Promise<SvdChipSummary[]> {
+    return invokeTauri<SvdChipSummary[]>("ensure_svd_index", {
+      frontmatterYaml: params?.frontmatterYaml ?? null,
+      extraPaths: params?.extraPaths ?? null,
+    });
+  },
+
+  async mountSvdFile(path: string): Promise<SvdChipSummary[]> {
+    return invokeTauri<SvdChipSummary[]>("mount_svd_file", { path });
+  },
+
+  async setActiveSvdChip(chipId: string): Promise<SvdChipSummary[]> {
+    return invokeTauri<SvdChipSummary[]>("set_active_svd_chip", { chipId });
+  },
+
+  async listSvdChips(): Promise<SvdChipSummary[]> {
+    return invokeTauri<SvdChipSummary[]>("list_svd_chips");
+  },
+
+  async listSvdPeripherals(chipHint?: string | null): Promise<SvdPeripheralSummary[]> {
+    return invokeTauri<SvdPeripheralSummary[]>("list_svd_peripherals", {
+      chipHint: chipHint ?? null,
+    });
+  },
+
+  async lookupSvdRegister(
+    query: string,
+    chipHint?: string | null
+  ): Promise<SvdLookupHit | null> {
+    return invokeTauri<SvdLookupHit | null>("lookup_svd_register", {
+      query,
+      chipHint: chipHint ?? null,
+    });
+  },
+
+  async analyzeRegBlock(
+    code: string,
+    frontmatterYaml?: string | null
+  ): Promise<RegBlockResult> {
+    return invokeTauri<RegBlockResult>("analyze_reg_block", {
+      code,
+      frontmatterYaml: frontmatterYaml ?? null,
+    });
+  },
+
+  async analyzeRegDiff(
+    code: string,
+    frontmatterYaml?: string | null
+  ): Promise<RegDiffResult> {
+    return invokeTauri<RegDiffResult>("analyze_reg_diff", {
+      code,
+      frontmatterYaml: frontmatterYaml ?? null,
+    });
+  },
+
+  async loadAnnotationSidecar(
+    currentDocPath: string | null,
+    imgSrc: string,
+    annParam: string
+  ): Promise<LoadedAnnotationSidecar> {
+    return invokeTauri<LoadedAnnotationSidecar>("load_annotation_sidecar", {
+      currentDocPath,
+      imgSrc,
+      annParam,
+    });
+  },
+
+  async createAnnotationForImage(
+    currentDocPath: string | null,
+    rawImageSrc: string,
+    altText: string
+  ): Promise<CreatedAnnotationSidecar> {
+    return invokeTauri<CreatedAnnotationSidecar>("create_annotation_for_image", {
+      currentDocPath,
+      rawImageSrc,
+      altText,
+    });
+  },
+
+  async saveAnnotationSidecar(params: {
+    currentDocPath: string | null;
+    imgSrc: string;
+    annParam: string;
+    doc: AnnotationDocument;
+    pngBase64?: string | null;
+  }): Promise<LoadedAnnotationSidecar> {
+    return invokeTauri<LoadedAnnotationSidecar>("save_annotation_sidecar", {
+      currentDocPath: params.currentDocPath,
+      imgSrc: params.imgSrc,
+      annParam: params.annParam,
+      doc: params.doc,
+      pngBase64: params.pngBase64 ?? null,
+    });
+  },
+
+  async generateAgentRules(target: AgentRuleTarget): Promise<AgentRuleWriteResult> {
+    return invokeTauri<AgentRuleWriteResult>("generate_agent_rules", { target });
+  },
+
+  async exportInteractiveHtml(params: {
+    markdown: string;
+    title: string;
+    theme: ThemeMode;
+    docPath?: string | null;
+    outputPath: string;
+    mermaidSvgs?: Record<string, string>;
+  }): Promise<ExportHtmlResult> {
+    return invokeTauri<ExportHtmlResult>("export_interactive_html", {
+      markdown: params.markdown,
+      title: params.title,
+      theme: params.theme,
+      docPath: params.docPath ?? null,
+      outputPath: params.outputPath,
+      mermaidSvgs: params.mermaidSvgs ?? {},
+    });
   },
 
   async listWorkspaceSymbols(): Promise<SymbolSummary[]> {

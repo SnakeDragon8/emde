@@ -5,7 +5,8 @@ export interface DraftRecord {
   relPath: string;
   name: string;
   content: string;
-  savedContent: string;
+  /** Optional legacy field kept only for reading pre-optimization records; omitted on write to halve localStorage footprint. */
+  savedContent?: string;
   workspaceRoot: string | null;
   externalPath?: string;
   isUntitled?: boolean;
@@ -29,8 +30,7 @@ export function readRecoveryDrafts(): DraftRecord[] {
         !item.id ||
         typeof item?.relPath !== "string" ||
         typeof item?.name !== "string" ||
-        typeof item?.content !== "string" ||
-        typeof item?.savedContent !== "string"
+        typeof item?.content !== "string"
       ) {
         continue;
       }
@@ -42,7 +42,7 @@ export function readRecoveryDrafts(): DraftRecord[] {
         relPath: item.relPath,
         name: item.name,
         content: item.content,
-        savedContent: item.savedContent,
+        ...(typeof item.savedContent === "string" ? { savedContent: item.savedContent } : {}),
         workspaceRoot: typeof item.workspaceRoot === "string" ? item.workspaceRoot : null,
         externalPath: typeof item.externalPath === "string" ? item.externalPath : undefined,
         isUntitled: Boolean(item.isUntitled),
@@ -67,10 +67,12 @@ export function writeRecoveryDrafts(drafts: DraftRecord[]): void {
     for (const d of drafts) {
       if (capped.length >= MAX_DRAFTS) break;
       if (d.content.length > MAX_SINGLE_DRAFT_CHARS) continue;
-      const est = d.content.length + d.savedContent.length;
+      const est = d.content.length;
       if (totalChars + est > MAX_TOTAL_DRAFT_CHARS) continue;
       totalChars += est;
-      capped.push(d);
+      // Strip any legacy `savedContent` before writing to avoid doubling localStorage size & JSON stringify cost
+      const { savedContent: _unused, ...compact } = d;
+      capped.push(compact);
     }
     if (capped.length === 0) {
       localStorage.removeItem(DRAFTS_KEY);
@@ -113,7 +115,6 @@ export function syncRecoveryDraftsForScope(
       relPath: t.relPath,
       name: t.name,
       content: t.content,
-      savedContent: t.savedContent,
       workspaceRoot: t.isUntitled || t.externalPath ? null : workspaceRoot,
       externalPath: t.externalPath,
       isUntitled: t.isUntitled,

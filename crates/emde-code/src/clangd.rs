@@ -400,7 +400,7 @@ pub struct ClangdClient {
     pending: Arc<Mutex<HashMap<i64, mpsc::Sender<Value>>>>,
     inactive: Arc<InactiveReports>,
     opened_versions: Mutex<HashMap<String, OpenedDocState>>,
-    virtual_tu_lock: Mutex<()>,
+    virtual_tu_locks: [Mutex<()>; crate::project::VIRTUAL_TU_SLOTS],
     pub binary_path: PathBuf,
 }
 
@@ -559,7 +559,7 @@ impl ClangdClient {
             pending,
             inactive,
             opened_versions: Mutex::new(HashMap::new()),
-            virtual_tu_lock: Mutex::new(()),
+            virtual_tu_locks: std::array::from_fn(|_| Mutex::new(())),
             binary_path: bin,
         };
 
@@ -589,8 +589,12 @@ impl ClangdClient {
     /// Serialize access to shared virtual snippet translation units (`snippet.c` / `snippet.cpp`)
     /// so concurrent hover/definition/inactive-region IPCs never overwrite each other mid-query.
     pub fn with_virtual_tu_lock<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _guard = self
-            .virtual_tu_lock
+        self.with_virtual_tu_slot_lock(0, f)
+    }
+
+    pub fn with_virtual_tu_slot_lock<T>(&self, slot: usize, f: impl FnOnce() -> T) -> T {
+        let idx = slot % self.virtual_tu_locks.len();
+        let _guard = self.virtual_tu_locks[idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f()

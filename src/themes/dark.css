@@ -45,6 +45,9 @@
   --emde-cyan: #67e8f9;
   --emde-border: #38383d;
   --emde-border-strong: #4a4a50;
+  --emde-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --emde-scrollbar-thumb-hover: rgba(255, 255, 255, 0.38);
+  --emde-scrollbar-thumb-active: rgba(255, 255, 255, 0.56);
   --emde-accent: #2997ff;
   --emde-accent-soft: rgba(41, 151, 255, 0.14);
   --emde-selection-bg: rgba(41, 151, 255, 0.24);

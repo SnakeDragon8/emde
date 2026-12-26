@@ -7,6 +7,7 @@ mod peek;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use include::collect_anchor_tu_files;
 pub use include::{
     build_header_lookup_result, build_header_lookup_result_in_scope,
     build_header_lookup_result_with_sysinc, find_include_in_project,
@@ -27,8 +28,9 @@ pub use asm_ld::{
 };
 pub use ast_scope::enrich_definition_span;
 pub use peek::{build_symbol_peek_info, build_symbol_peek_info_in_scope};
+pub(crate) use peek::{build_symbol_peek_info_with_source, parse_clangd_hover_kind};
 
-use ast_scope::inspect_cursor_ast_context;
+pub(crate) use ast_scope::{find_file_scope_var_type, inspect_cursor_ast_context};
 use crate::cache::{
     get_or_load_file, relative_slash_path, scan_header_files_in_dir, scan_project_files,
     CachedFile, CachedStructField,
@@ -248,6 +250,31 @@ pub(super) fn node_line_range(node: Node) -> (usize, usize) {
     (start_line, end_line.max(start_line))
 }
 
+/// Cached fast-path symbol source extractor for anchor drift checks:
+/// loads `path` via `FILE_CACHE` and looks up C/C++ symbol line spans in O(1) via `cached_file_index`,
+/// avoiding repeated disk reads and full Tree-sitter re-parses when a document anchors many symbols
+/// from the same source file.
+pub fn extract_symbol_source_from_file(
+    path: &Path,
+    language: &str,
+    symbol_name: &str,
+) -> Option<(usize, usize, String)> {
+    let cf = get_or_load_file(path)?;
+    if asm_ld::is_asm_lang(language) || asm_ld::is_linker_lang(language) {
+        return extract_symbol_source(language, cf.content.as_str(), symbol_name);
+    }
+    let idx = cached_file_index(&cf);
+    if let Some(sym) = idx.all_def_symbols.get(symbol_name) {
+        let lines: Vec<&str> = cf.content.lines().collect();
+        if sym.start_line > 0 && sym.start_line <= lines.len() {
+            let slice_end = sym.end_line.min(lines.len()).max(sym.start_line);
+            let snippet = lines[sym.start_line - 1..slice_end].join("\n");
+            return Some((sym.start_line, slice_end, snippet));
+        }
+    }
+    extract_symbol_source(language, cf.content.as_str(), symbol_name)
+}
+
 /// Extract exact 1-based `(start_line, end_line, snippet)` for a symbol in `source` using Tree-sitter.
 /// Used by `<!-- emde:src="..." symbol="UART_Init" -->` drift detection & syncing.
 pub fn extract_symbol_source(
@@ -338,17 +365,15 @@ pub(super) fn extract_declarator_ident<'a>(node: Node<'a>, source: &'a [u8]) -> 
     }
 }
 
-pub(super) fn symbol_name_and_kind<'a>(node: Node<'a>, source: &'a [u8]) -> Option<(&'a str, &'static str)> {
+/// Visit every symbol `(name, kind)` declared by an AST node (handling comma-separated C/C++
+/// multi-declarator declarations such as `int oldPwd[3], newPwd[3];` and `typedef struct S S_t, *S_ptr_t;`).
+pub(super) fn for_each_symbol_name_and_kind<'a>(
+    node: Node<'a>,
+    source: &'a [u8],
+    mut visit: impl FnMut(&'a str, &'static str),
+) {
     match node.kind() {
-        "function_definition" => {
-            let decl = node.child_by_field_name("declarator")?;
-            let name = extract_declarator_ident(decl, source)?;
-            Some((name, "function"))
-        }
         "type_definition" => {
-            let decl = node.child_by_field_name("declarator")?;
-            let name = extract_declarator_ident(decl, source)?;
-            // Check whether underlying type is struct/union/enum
             let kind = node
                 .child_by_field_name("type")
                 .map(|t| match t.kind() {
@@ -358,26 +383,12 @@ pub(super) fn symbol_name_and_kind<'a>(node: Node<'a>, source: &'a [u8]) -> Opti
                     _ => "typedef",
                 })
                 .unwrap_or("typedef");
-            Some((name, kind))
-        }
-        "struct_specifier" => {
-            // Only match top-level or named definitions with a body
-            node.child_by_field_name("body")?;
-            let name = node.child_by_field_name("name")?;
-            Some((node_text(name, source), "struct"))
-        }
-        "enum_specifier" => {
-            node.child_by_field_name("body")?;
-            let name = node.child_by_field_name("name")?;
-            Some((node_text(name, source), "enum"))
-        }
-        "enumerator" => {
-            let name = node.child_by_field_name("name")?;
-            Some((node_text(name, source), "enum_value"))
-        }
-        "preproc_def" | "preproc_function_def" => {
-            let name = node.child_by_field_name("name")?;
-            Some((node_text(name, source), "macro"))
+            let mut cur = node.walk();
+            for decl in node.children_by_field_name("declarator", &mut cur) {
+                if let Some(name) = extract_declarator_ident(decl, source) {
+                    visit(name, kind);
+                }
+            }
         }
         "declaration" => {
             // Only index file-scope global/static variable declarations here
@@ -395,16 +406,88 @@ pub(super) fn symbol_name_and_kind<'a>(node: Node<'a>, source: &'a [u8]) -> Opti
                 )
             });
             if !is_top_level {
-                return None;
+                return;
             }
+            let mut cur = node.walk();
+            for decl in node.children_by_field_name("declarator", &mut cur) {
+                // Skip forward function prototypes (including pointer-returning `uint8_t *foo(void);`);
+                // prefer actual function definitions.
+                if is_function_declarator(decl) {
+                    continue;
+                }
+                if let Some(name) = extract_declarator_ident(decl, source) {
+                    visit(name, "variable");
+                }
+            }
+        }
+        _ => {
+            if let Some((name, kind)) = single_symbol_name_and_kind(node, source) {
+                visit(name, kind);
+            }
+        }
+    }
+}
+
+pub(super) fn symbol_kind_for_target(
+    node: Node<'_>,
+    source: &[u8],
+    target: &str,
+) -> Option<&'static str> {
+    let mut found = None;
+    for_each_symbol_name_and_kind(node, source, |name, kind| {
+        if found.is_none() && name == target {
+            found = Some(kind);
+        }
+    });
+    found
+}
+
+pub(super) fn symbol_name_and_kind<'a>(
+    node: Node<'a>,
+    source: &'a [u8],
+) -> Option<(&'a str, &'static str)> {
+    let mut first = None;
+    for_each_symbol_name_and_kind(node, source, |name, kind| {
+        if first.is_none() {
+            first = Some((name, kind));
+        }
+    });
+    first
+}
+
+fn single_symbol_name_and_kind<'a>(
+    node: Node<'a>,
+    source: &'a [u8],
+) -> Option<(&'a str, &'static str)> {
+    match node.kind() {
+        "function_definition" => {
             let decl = node.child_by_field_name("declarator")?;
-            // Skip forward function prototypes (including pointer-returning `uint8_t *foo(void);`);
-            // prefer actual function definitions.
-            if is_function_declarator(decl) {
-                return None;
-            }
             let name = extract_declarator_ident(decl, source)?;
-            Some((name, "variable"))
+            Some((name, "function"))
+        }
+        "struct_specifier" => {
+            // Only match top-level or named definitions with a body
+            node.child_by_field_name("body")?;
+            let name = node.child_by_field_name("name")?;
+            Some((node_text(name, source), "struct"))
+        }
+        "union_specifier" => {
+            node.child_by_field_name("body")?;
+            let name = node.child_by_field_name("name")?;
+            Some((node_text(name, source), "union"))
+        }
+        "enum_specifier" => {
+            node.child_by_field_name("body")?;
+            let name = node.child_by_field_name("name")?;
+            Some((node_text(name, source), "enum"))
+        }
+        "enumerator" => {
+            let name = node.child_by_field_name("name")?;
+            Some((node_text(name, source), "enum_value"))
+        }
+        "preproc_def" | "preproc_function_def" => {
+            let name = node.child_by_field_name("name")?;
+            Some((node_text(name, source), "macro"))
         }
         "function_item" => {
             let name = node.child_by_field_name("name")?;
@@ -439,18 +522,16 @@ pub(super) fn is_function_declarator(mut node: Node) -> bool {
 }
 
 fn find_symbol_node<'a>(node: Node<'a>, source: &'a [u8], target: &str) -> Option<Node<'a>> {
-    if let Some((name, _)) = symbol_name_and_kind(node, source) {
-        if name == target {
-            // If struct_specifier is directly inside a type_definition, prefer the outer type_definition
-            if node.kind() == "struct_specifier" || node.kind() == "enum_specifier" {
-                if let Some(parent) = node.parent() {
-                    if parent.kind() == "type_definition" {
-                        return Some(parent);
-                    }
+    if symbol_kind_for_target(node, source, target).is_some() {
+        // If struct_specifier is directly inside a type_definition, prefer the outer type_definition
+        if node.kind() == "struct_specifier" || node.kind() == "enum_specifier" {
+            if let Some(parent) = node.parent() {
+                if parent.kind() == "type_definition" {
+                    return Some(parent);
                 }
             }
-            return Some(node);
         }
+        return Some(node);
     }
 
     // Python `def name(...)` / `class Name:`
@@ -471,31 +552,68 @@ fn find_symbol_node<'a>(node: Node<'a>, source: &'a [u8], target: &str) -> Optio
     None
 }
 
+thread_local! {
+    static INCLUDE_CONTEXT_LINES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Temporarily toggle `build_context_lines` materialization on this thread so hover-peek
+/// queries skip allocating 1,001–2,000 `ContextLine` strings while preserving `Ctrl+Click`
+/// jump context untouched.
+pub(crate) fn with_context_lines_enabled<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    let prev = INCLUDE_CONTEXT_LINES.with(|c| c.replace(enabled));
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INCLUDE_CONTEXT_LINES.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Restore(prev);
+    f()
+}
+
 pub fn build_context_lines(
     source: &str,
     start_line: usize,
     end_line: usize,
     radius: usize,
 ) -> Vec<ContextLine> {
-    let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
+    if source.is_empty() || !INCLUDE_CONTEXT_LINES.with(|c| c.get()) {
+        return Vec::new();
+    }
+    let total_lines = {
+        let nl = source.as_bytes().iter().filter(|&&b| b == b'\n').count();
+        if source.ends_with('\n') {
+            nl
+        } else {
+            nl + 1
+        }
+    };
+    if total_lines == 0 {
         return Vec::new();
     }
     // Load the entire file freely scrollable for typical firmware files (<= 2,000 lines);
-    // for very large files, keep a generous ±radius window around the target definition.
-    let (from, to) = if lines.len() <= 2000 {
-        (1, lines.len())
+    // for very large files (e.g. 13k-line stm32g431xx.h), slice only the ±radius window without
+    // allocating a full-file Vec<&str>.
+    let (from, to) = if total_lines <= 2000 {
+        (1, total_lines)
     } else {
         (
             start_line.saturating_sub(radius).max(1),
-            (end_line + radius).min(lines.len()),
+            (end_line + radius).min(total_lines),
         )
     };
-    (from..=to)
-        .map(|ln| ContextLine {
-            line_no: ln,
-            text: lines[ln - 1].to_string(),
-            highlight: ln >= start_line && ln <= end_line,
+    source
+        .lines()
+        .enumerate()
+        .skip(from - 1)
+        .take(to.saturating_sub(from) + 1)
+        .map(|(idx, text)| {
+            let ln = idx + 1;
+            ContextLine {
+                line_no: ln,
+                text: text.to_string(),
+                highlight: ln >= start_line && ln <= end_line,
+            }
         })
         .collect()
 }
@@ -730,8 +848,9 @@ fn find_symbol_in_snippet(
     let lang = SupportedLang::from_alias(current_lang).unwrap_or(SupportedLang::C);
     if let Some(tree) = with_parser(lang, |p| p.parse(code, None)).flatten() {
         if let Some(node) = find_symbol_node(tree.root_node(), code.as_bytes(), symbol_name) {
-            let (_, kind) =
-                symbol_name_and_kind(node, code.as_bytes()).unwrap_or((symbol_name, "symbol"));
+            let kind = symbol_kind_for_target(node, code.as_bytes(), symbol_name)
+                .or_else(|| symbol_name_and_kind(node, code.as_bytes()).map(|(_, k)| k))
+                .unwrap_or("symbol");
             let (start_line, end_line) = node_line_range(node);
             let sig = code
                 .lines()
@@ -775,6 +894,254 @@ fn find_symbol_in_snippet(
         }
     }
     None
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_whole_word(source: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let len = ident.len();
+    for (idx, _) in source.match_indices(ident) {
+        if idx > 0 && is_ident_byte(bytes[idx - 1]) {
+            continue;
+        }
+        let end = idx + len;
+        if end < bytes.len() && is_ident_byte(bytes[end]) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Lightweight whole-word candidate screen used ONLY to prioritize which unparsed files enter
+/// Tree-sitter AST indexing first (never replaces Tree-sitter; Pass 2 falls back to remaining
+/// whole-word files for zero false negatives).
+/// Filters out comments and call/expression sites (`tick = HAL_GetTick();`, `return HAL_OK;`,
+/// `if (status != HAL_OK)`) so searching a common HAL symbol never parses 40 unrelated 8k-line
+/// HAL `.c` files before reaching its defining file.
+pub(crate) fn file_likely_defines_symbol(source: &str, symbol_name: &str) -> bool {
+    if symbol_name.is_empty() {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let len = symbol_name.len();
+
+    for (idx, _) in source.match_indices(symbol_name) {
+        if idx > 0 && is_ident_byte(bytes[idx - 1]) {
+            continue;
+        }
+        let end = idx + len;
+        if end < bytes.len() && is_ident_byte(bytes[end]) {
+            continue;
+        }
+        let line_start = source[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let line_end = source[end..]
+            .find('\n')
+            .map(|p| end + p)
+            .unwrap_or(source.len());
+        let line = &source[line_start..line_end];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+
+        let raw_before = &source[line_start..idx];
+        let before = raw_before.trim_end();
+        let after = source[end..line_end].trim_start();
+
+        // 1. Preprocessor `#define NAME`
+        if trimmed.starts_with('#') {
+            if let Some(after_hash) = before.trim_start().strip_prefix('#') {
+                if after_hash.trim() == "define" {
+                    return true;
+                }
+            }
+            continue;
+        }
+
+        // 2. ASM label (`Reset_Handler:`) or Linker symbol / Enum enumerator (`_estack = ...`, `HAL_OK = 0x00U,`)
+        if after.starts_with(':') && !after.starts_with("::") {
+            return true;
+        }
+        if before.is_empty() && after.starts_with('=') && !after.starts_with("==") {
+            return true;
+        }
+
+        // 3. Enum enumerator (`HAL_OK,`, `enum { A = 1, B }`)
+        if (before.is_empty()
+            || before.ends_with('{')
+            || before.ends_with(',')
+            || before.ends_with("*/"))
+            && (after.is_empty()
+                || after.starts_with(',')
+                || (after.starts_with('=') && !after.starts_with("=="))
+                || after.starts_with('}')
+                || after.starts_with('/'))
+        {
+            return true;
+        }
+
+        // 4. Split-line C function signature starting at column 0 (`uint32_t\nHAL_GetTick(void)\n{`)
+        if raw_before.is_empty() && after.starts_with('(') && !line.trim_end().ends_with(';') {
+            return true;
+        }
+
+        // 5. Reject obvious expression/member/comparison uses
+        if after.starts_with("->")
+            || after.starts_with('.')
+            || after.starts_with("==")
+            || after.starts_with("!=")
+        {
+            continue;
+        }
+
+        // 6. Standard C/C++ declarator preceded by a type/qualifier/pointer/closing brace
+        //    (rejects call arguments, assignments, binary ops, and `return`/`case`/`if`/etc.)
+        if let Some(last_b) = before.as_bytes().last().copied() {
+            if matches!(last_b, b'*' | b'}' | b']') || before.ends_with("*/") {
+                return true;
+            }
+            if is_ident_byte(last_b) {
+                let tok_start = before
+                    .as_bytes()
+                    .iter()
+                    .rposition(|&b| !is_ident_byte(b))
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                let prev_tok = &before[tok_start..];
+                if !matches!(
+                    prev_tok,
+                    "return"
+                        | "case"
+                        | "goto"
+                        | "sizeof"
+                        | "typeof"
+                        | "if"
+                        | "else"
+                        | "while"
+                        | "for"
+                        | "switch"
+                        | "do"
+                        | "break"
+                        | "continue"
+                        | "default"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Search ONLY the bounded anchor-local translation unit (`anchor_tu_files`, e.g. an anchored `.c`
+/// file and its local `#include "..."` companion headers) for a struct field or top-level symbol.
+/// Returns `None` when `symbol_name` is not defined in those local TU files (allowing fallback to
+/// `project_root` / `clangd` for shared HAL/CMSIS symbols).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_symbol_in_anchor_tu(
+    workspace_root: Option<&Path>,
+    project_root: Option<&Path>,
+    anchor_tu_files: &[Arc<CachedFile>],
+    symbol_name: &str,
+    current_code: Option<&str>,
+    current_lang: &str,
+    cursor_line: Option<usize>,
+    cursor_col: Option<usize>,
+) -> Option<SymbolLocation> {
+    if anchor_tu_files.is_empty() {
+        return None;
+    }
+    let search_root = project_root.or(workspace_root);
+    let is_c_or_cpp = matches!(
+        SupportedLang::from_alias(current_lang),
+        Some(SupportedLang::C | SupportedLang::Cpp)
+    );
+    let ast_ctx = if is_c_or_cpp {
+        current_code.and_then(|c| {
+            inspect_cursor_ast_context(c, current_lang, symbol_name, cursor_line, cursor_col)
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref ctx) = ast_ctx {
+        if !ctx.is_field_access && ctx.local_decl.is_some() {
+            return None;
+        }
+        if ctx.is_field_access {
+            let inferred_struct = ctx.receiver_struct_type.clone().or_else(|| {
+                let recv = ctx.receiver_ident.as_deref()?;
+                anchor_tu_files
+                    .iter()
+                    .find_map(|cf| find_file_scope_var_type(&cf.content, current_lang, recv))
+            });
+            return lookup_struct_field(
+                workspace_root,
+                search_root,
+                anchor_tu_files,
+                symbol_name,
+                inferred_struct.as_deref(),
+                None,
+                None,
+                current_lang,
+            );
+        }
+    }
+
+    let mut roots: Vec<&Path> = Vec::with_capacity(2);
+    if let Some(ws) = workspace_root {
+        roots.push(ws);
+    }
+    if let Some(sr) = search_root {
+        roots.push(sr);
+    }
+    let mut extern_fallback: Option<SymbolLocation> = None;
+    for cf in anchor_tu_files {
+        if cf.ast_index.get().is_none() && !cf.content.contains(symbol_name) {
+            continue;
+        }
+        let syms = cached_all_def_symbols(cf);
+        let Some(hit) = syms.get(symbol_name) else {
+            continue;
+        };
+        let file = &cf.path;
+        let rel = relative_slash_path(file, &roots);
+        let loc = SymbolLocation {
+            name: symbol_name.to_string(),
+            kind: hit.kind.to_string(),
+            origin: SymbolOrigin::WorkspaceFile {
+                rel_path: rel.clone(),
+            },
+            file_path: file.to_string_lossy().replace('\\', "/"),
+            rel_path: rel,
+            start_line: hit.start_line,
+            end_line: hit.end_line,
+            signature: hit.signature.clone(),
+            context_lines: build_context_lines(&cf.content, hit.start_line, hit.end_line, 500),
+            source_engine: "tree-sitter".to_string(),
+            language: None,
+        };
+        let is_extern_decl = hit.kind == "variable"
+            && hit.signature.trim_start().starts_with("extern ")
+            && !hit.signature.contains('=');
+        if is_extern_decl {
+            if extern_fallback.is_none() {
+                extern_fallback = Some(loc);
+            }
+            continue;
+        }
+        return Some(loc);
+    }
+    extern_fallback
 }
 
 /// Scope-aware symbol search unified across Workspace mode and StandaloneDocument mode.
@@ -940,6 +1307,30 @@ pub fn find_symbol_in_scope(
         }
     }
 
+    // Collect bounded anchor-local TU files (anchored file + sibling `#include "..."` headers +
+    // companion `.c`) so anchored excerpts outside `projectRoot` resolve their own symbols first.
+    let anchor_tu_files: Vec<Arc<CachedFile>> = anchor_rel_path
+        .and_then(|rel| {
+            resolve_code_anchor_path_in_scope(
+                workspace_root,
+                project_root,
+                doc_dir,
+                system_include_dirs,
+                rel,
+            )
+        })
+        .map(|abs| {
+            collect_anchor_tu_files(
+                &abs,
+                workspace_root,
+                project_root,
+                doc_dir,
+                include_dirs,
+                system_include_dirs,
+            )
+        })
+        .unwrap_or_default();
+
     // Only scan project files when an actual workspace is active (zero disk scan in standalone mode)
     let scanned = search_root.map(scan_project_files);
     let files: &[Arc<CachedFile>] = scanned
@@ -947,15 +1338,35 @@ pub fn find_symbol_in_scope(
         .map(|s| s.impl_first_files.as_slice())
         .unwrap_or(&[]);
 
-    // === Priority 1: Explicit Struct/Union Member Access (`motor->vbus_mv`, `cfg->baudrate`) ===
+    // === Priority 1: Explicit Struct/Union Member Access (`motor->vbus_mv`, `cfg->baudrate`, `Key[i].Hold`) ===
     if let Some(ref ctx) = ast_ctx {
         if ctx.is_field_access {
+            let inferred_struct = ctx.receiver_struct_type.clone().or_else(|| {
+                let recv = ctx.receiver_ident.as_deref()?;
+                anchor_tu_files
+                    .iter()
+                    .find_map(|cf| find_file_scope_var_type(&cf.content, current_lang, recv))
+            });
+            if !anchor_tu_files.is_empty() {
+                if let Some(hit) = lookup_struct_field(
+                    workspace_root,
+                    search_root,
+                    &anchor_tu_files,
+                    symbol_name,
+                    inferred_struct.as_deref(),
+                    None,
+                    None,
+                    current_lang,
+                ) {
+                    return Some(hit);
+                }
+            }
             if let Some(hit) = lookup_struct_field(
                 workspace_root,
                 search_root,
                 files,
                 symbol_name,
-                ctx.receiver_struct_type.as_deref(),
+                inferred_struct.as_deref(),
                 current_code,
                 peer_code,
                 current_lang,
@@ -965,50 +1376,146 @@ pub fn find_symbol_in_scope(
         }
     }
 
-    // === Priority 3: Top-level Project Symbols (functions, structs, enums, macros, typedefs, globals, ASM labels, LD symbols) ===
-    // Pure `extern` forward declarations (without initializer) defer to real definitions in `.c`, `.S`, or `.ld` files.
-    if let Some(ws) = workspace_root {
-        let sr = search_root.unwrap_or(ws);
-        let mut extern_fallback: Option<SymbolLocation> = None;
-        for cf in files.iter() {
+    // === Priority 2.5: Anchor-local TU Top-Level Definitions (anchored `.c` + sibling `#include "..."` headers) ===
+    // Prioritized over `project_root` so multi-project workspaces (e.g. `01_Provincial_MultiFile/Core/Src/key.c`
+    // while `projectRoot` points to `03_National_ThreeFile_Minimal`) resolve their own file & companion headers
+    // with zero cross-template pollution. Pure `extern` declarations wait to see if `project_root` has a real definition.
+    let mut anchor_extern_fallback: Option<SymbolLocation> = None;
+    if !anchor_tu_files.is_empty() {
+        let mut roots: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ws) = workspace_root {
+            roots.push(ws);
+        }
+        if let Some(sr) = search_root {
+            roots.push(sr);
+        }
+        for cf in &anchor_tu_files {
             if cf.ast_index.get().is_none() && !cf.content.contains(symbol_name) {
                 continue;
             }
             let syms = cached_all_def_symbols(cf);
-            if let Some(hit) = syms.get(symbol_name) {
-                let file = &cf.path;
-                let rel = relative_slash_path(file, &[ws, sr]);
-
-                let loc = SymbolLocation {
-                    name: symbol_name.to_string(),
-                    kind: hit.kind.to_string(),
-                    origin: SymbolOrigin::WorkspaceFile {
-                        rel_path: rel.clone(),
-                    },
-                    file_path: file.to_string_lossy().replace('\\', "/"),
-                    rel_path: rel,
-                    start_line: hit.start_line,
-                    end_line: hit.end_line,
-                    signature: hit.signature.clone(),
-                    context_lines: build_context_lines(&cf.content, hit.start_line, hit.end_line, 500),
-                    source_engine: "tree-sitter".to_string(),
-                    language: None,
-                };
-                let is_extern_decl = hit.kind == "variable"
-                    && hit.signature.trim_start().starts_with("extern ")
-                    && !hit.signature.contains('=');
-                if is_extern_decl {
-                    if extern_fallback.is_none() {
-                        extern_fallback = Some(loc);
-                    }
-                    continue;
+            let Some(hit) = syms.get(symbol_name) else {
+                continue;
+            };
+            let file = &cf.path;
+            let rel = relative_slash_path(file, &roots);
+            let loc = SymbolLocation {
+                name: symbol_name.to_string(),
+                kind: hit.kind.to_string(),
+                origin: SymbolOrigin::WorkspaceFile {
+                    rel_path: rel.clone(),
+                },
+                file_path: file.to_string_lossy().replace('\\', "/"),
+                rel_path: rel,
+                start_line: hit.start_line,
+                end_line: hit.end_line,
+                signature: hit.signature.clone(),
+                context_lines: build_context_lines(&cf.content, hit.start_line, hit.end_line, 500),
+                source_engine: "tree-sitter".to_string(),
+                language: None,
+            };
+            let is_extern_decl = hit.kind == "variable"
+                && hit.signature.trim_start().starts_with("extern ")
+                && !hit.signature.contains('=');
+            if is_extern_decl {
+                if anchor_extern_fallback.is_none() {
+                    anchor_extern_fallback = Some(loc);
                 }
+                continue;
+            }
+            return Some(loc);
+        }
+    }
+
+    // === Priority 3: Top-level Project Symbols (functions, structs, enums, macros, typedefs, globals, ASM labels, LD symbols) ===
+    // Pure `extern` forward declarations (without initializer) defer to real definitions in `.c`, `.S`, or `.ld` files.
+    // 3-pass strategy avoids full Tree-sitter AST parsing of 8k-line HAL `.c` call-site files:
+    //   Pass 0: O(1) lookup across already-parsed files
+    //   Pass 1: Tree-sitter parse ONLY unparsed files matching `file_likely_defines_symbol`
+    //   Pass 2: Soundness fallback across remaining whole-word files (zero false negatives)
+    if let Some(ws) = workspace_root {
+        let sr = search_root.unwrap_or(ws);
+        let mut extern_fallback: Option<SymbolLocation> = None;
+
+        let check_file = |cf: &CachedFile,
+                          extern_fallback: &mut Option<SymbolLocation>|
+         -> Option<SymbolLocation> {
+            let syms = cached_all_def_symbols(cf);
+            let hit = syms.get(symbol_name)?;
+            let file = &cf.path;
+            let rel = relative_slash_path(file, &[ws, sr]);
+            let loc = SymbolLocation {
+                name: symbol_name.to_string(),
+                kind: hit.kind.to_string(),
+                origin: SymbolOrigin::WorkspaceFile {
+                    rel_path: rel.clone(),
+                },
+                file_path: file.to_string_lossy().replace('\\', "/"),
+                rel_path: rel,
+                start_line: hit.start_line,
+                end_line: hit.end_line,
+                signature: hit.signature.clone(),
+                context_lines: build_context_lines(&cf.content, hit.start_line, hit.end_line, 500),
+                source_engine: "tree-sitter".to_string(),
+                language: None,
+            };
+            let is_extern_decl = hit.kind == "variable"
+                && hit.signature.trim_start().starts_with("extern ")
+                && !hit.signature.contains('=');
+            if is_extern_decl {
+                if extern_fallback.is_none() {
+                    *extern_fallback = Some(loc);
+                }
+                return None;
+            }
+            Some(loc)
+        };
+
+        let mut pass1_candidates: Vec<&Arc<CachedFile>> = Vec::new();
+        let mut pass2_candidates: Vec<&Arc<CachedFile>> = Vec::new();
+
+        for cf in files.iter() {
+            if cf.ast_index.get().is_some() {
+                if let Some(loc) = check_file(cf, &mut extern_fallback) {
+                    return Some(loc);
+                }
+                continue;
+            }
+            if !cf.content.contains(symbol_name) {
+                continue;
+            }
+            if file_likely_defines_symbol(&cf.content, symbol_name) {
+                pass1_candidates.push(cf);
+            } else if contains_whole_word(&cf.content, symbol_name) {
+                pass2_candidates.push(cf);
+            }
+        }
+
+        for cf in pass1_candidates {
+            if let Some(loc) = check_file(cf, &mut extern_fallback) {
+                return Some(loc);
+            }
+        }
+        if extern_fallback.is_some() {
+            // Check Pass 2 ONLY if an `extern` declaration might have a real non-extern definition
+            for cf in pass2_candidates {
+                if let Some(loc) = check_file(cf, &mut extern_fallback) {
+                    return Some(loc);
+                }
+            }
+            return extern_fallback;
+        }
+        for cf in pass2_candidates {
+            if let Some(loc) = check_file(cf, &mut extern_fallback) {
                 return Some(loc);
             }
         }
         if extern_fallback.is_some() {
             return extern_fallback;
         }
+    }
+    if anchor_extern_fallback.is_some() {
+        return anchor_extern_fallback;
     }
 
     // === Priority 4: Top-level symbol declared inside the current Markdown code block itself ===
@@ -1054,38 +1561,57 @@ pub fn find_symbol_in_scope(
                 continue;
             }
             let headers = scan_header_files_in_dir(&canon_dir, if is_sys { 2 } else { 1 }, 512);
+            let build_header_loc = |cf: &CachedFile| -> Option<SymbolLocation> {
+                let syms = cached_all_def_symbols(cf);
+                let hit = syms.get(symbol_name)?;
+                let clean = strip_verbatim_prefix(&cf.path);
+                let (origin, rel) = classify_symbol_path_in_scope(
+                    workspace_root,
+                    project_root,
+                    doc_dir,
+                    system_include_dirs,
+                    &clean,
+                );
+                Some(SymbolLocation {
+                    name: symbol_name.to_string(),
+                    kind: hit.kind.to_string(),
+                    origin,
+                    file_path: clean.to_string_lossy().replace('\\', "/"),
+                    rel_path: rel,
+                    start_line: hit.start_line,
+                    end_line: hit.end_line,
+                    signature: hit.signature.clone(),
+                    context_lines: build_context_lines(
+                        &cf.content,
+                        hit.start_line,
+                        hit.end_line,
+                        500,
+                    ),
+                    source_engine: "tree-sitter".to_string(),
+                    language: None,
+                })
+            };
+            let mut hdr_pass1: Vec<&Arc<CachedFile>> = Vec::new();
+            let mut hdr_pass2: Vec<&Arc<CachedFile>> = Vec::new();
             for cf in headers.iter() {
-                if cf.ast_index.get().is_none() && !cf.content.contains(symbol_name) {
+                if cf.ast_index.get().is_some() {
+                    if let Some(loc) = build_header_loc(cf) {
+                        return Some(loc);
+                    }
                     continue;
                 }
-                let syms = cached_all_def_symbols(cf);
-                if let Some(hit) = syms.get(symbol_name) {
-                    let clean = strip_verbatim_prefix(&cf.path);
-                    let (origin, rel) = classify_symbol_path_in_scope(
-                        workspace_root,
-                        project_root,
-                        doc_dir,
-                        system_include_dirs,
-                        &clean,
-                    );
-                    return Some(SymbolLocation {
-                        name: symbol_name.to_string(),
-                        kind: hit.kind.to_string(),
-                        origin,
-                        file_path: clean.to_string_lossy().replace('\\', "/"),
-                        rel_path: rel,
-                        start_line: hit.start_line,
-                        end_line: hit.end_line,
-                        signature: hit.signature.clone(),
-                        context_lines: build_context_lines(
-                            &cf.content,
-                            hit.start_line,
-                            hit.end_line,
-                            500,
-                        ),
-                        source_engine: "tree-sitter".to_string(),
-                        language: None,
-                    });
+                if !cf.content.contains(symbol_name) {
+                    continue;
+                }
+                if file_likely_defines_symbol(&cf.content, symbol_name) {
+                    hdr_pass1.push(cf);
+                } else if contains_whole_word(&cf.content, symbol_name) {
+                    hdr_pass2.push(cf);
+                }
+            }
+            for cf in hdr_pass1.into_iter().chain(hdr_pass2) {
+                if let Some(loc) = build_header_loc(cf) {
+                    return Some(loc);
                 }
             }
         }
@@ -1131,70 +1657,119 @@ fn lookup_struct_field(
     peer_code: Option<&str>,
     current_lang: &str,
 ) -> Option<SymbolLocation> {
-    let mut fallback_field: Option<SymbolLocation> = None;
+    let make_loc = |cf: &CachedFile, hit: &CachedStructField| -> SymbolLocation {
+        let file = &cf.path;
+        let mut roots = Vec::with_capacity(2);
+        if let Some(ws) = workspace_root {
+            roots.push(ws);
+        }
+        if let Some(sr) = search_root {
+            roots.push(sr);
+        }
+        let rel = relative_slash_path(file, &roots);
+        SymbolLocation {
+            name: format!("{}.{symbol_name}", hit.struct_name),
+            kind: "field".to_string(),
+            origin: SymbolOrigin::WorkspaceFile {
+                rel_path: rel.clone(),
+            },
+            file_path: file.to_string_lossy().replace('\\', "/"),
+            rel_path: rel,
+            start_line: hit.line_no,
+            end_line: hit.line_no,
+            signature: hit.signature.clone(),
+            context_lines: build_context_lines(&cf.content, hit.line_no, hit.line_no, 500),
+            source_engine: "tree-sitter".to_string(),
+            language: None,
+        }
+    };
 
     // Canonical C/C++ struct/union type definitions live in headers (`.h`/`.hpp`); scan headers first.
-    let ordered = files
-        .iter()
-        .filter(|cf| is_header_path(&cf.path))
-        .chain(files.iter().filter(|cf| !is_header_path(&cf.path)));
+    let mut fallback_hit: Option<(&Arc<CachedFile>, CachedStructField)> = None;
 
-    for cf in ordered {
-        if !cf.has_struct_or_union {
-            continue;
-        }
-        if cf.ast_index.get().is_none() && !cf.content.contains(symbol_name) {
-            continue;
-        }
-        let fields = cached_struct_fields(cf);
-        let mut matched_exact: Option<&CachedStructField> = None;
-        let mut matched_first: Option<&CachedStructField> = None;
-        for f in fields.iter() {
-            if f.field_name == symbol_name {
-                if preferred_struct == Some(f.struct_name.as_str()) {
-                    matched_exact = Some(f);
-                    break;
+    if let Some(target_struct) = preferred_struct {
+        // 2-pass exact-struct prioritization: check files mentioning `target_struct` first
+        // (likely defining files ahead of call-site files) before falling back to arbitrary structs.
+        let mut likely_target: Vec<&Arc<CachedFile>> = Vec::new();
+        let mut other_target: Vec<&Arc<CachedFile>> = Vec::new();
+        let mut rest_files: Vec<&Arc<CachedFile>> = Vec::new();
+
+        for cf in files
+            .iter()
+            .filter(|cf| is_header_path(&cf.path))
+            .chain(files.iter().filter(|cf| !is_header_path(&cf.path)))
+        {
+            if !cf.has_struct_or_union {
+                continue;
+            }
+            if cf.ast_index.get().is_some() {
+                let fields = cached_struct_fields(cf);
+                for f in fields.iter() {
+                    if f.field_name == symbol_name {
+                        if f.struct_name == target_struct {
+                            return Some(make_loc(cf, f));
+                        }
+                        if fallback_hit.is_none() {
+                            fallback_hit = Some((cf, f.clone()));
+                        }
+                    }
                 }
-                if matched_first.is_none() {
-                    matched_first = Some(f);
+                continue;
+            }
+            if !cf.content.contains(symbol_name) {
+                continue;
+            }
+            if cf.content.contains(target_struct) {
+                if file_likely_defines_symbol(&cf.content, target_struct) {
+                    likely_target.push(cf);
+                } else {
+                    other_target.push(cf);
+                }
+            } else {
+                rest_files.push(cf);
+            }
+        }
+
+        for cf in likely_target.into_iter().chain(other_target) {
+            let fields = cached_struct_fields(cf);
+            for f in fields.iter() {
+                if f.field_name == symbol_name {
+                    if f.struct_name == target_struct {
+                        return Some(make_loc(cf, f));
+                    }
+                    if fallback_hit.is_none() {
+                        fallback_hit = Some((cf, f.clone()));
+                    }
                 }
             }
         }
-        if let Some(hit) = matched_exact.or(matched_first) {
-            let file = &cf.path;
-            let mut roots = Vec::with_capacity(2);
-            if let Some(ws) = workspace_root {
-                roots.push(ws);
-            }
-            if let Some(sr) = search_root {
-                roots.push(sr);
-            }
-            let rel = relative_slash_path(file, &roots);
-            let loc = SymbolLocation {
-                name: format!("{}.{symbol_name}", hit.struct_name),
-                kind: "field".to_string(),
-                origin: SymbolOrigin::WorkspaceFile {
-                    rel_path: rel.clone(),
-                },
-                file_path: file.to_string_lossy().replace('\\', "/"),
-                rel_path: rel,
-                start_line: hit.line_no,
-                end_line: hit.line_no,
-                signature: hit.signature.clone(),
-                context_lines: build_context_lines(&cf.content, hit.line_no, hit.line_no, 500),
-                source_engine: "tree-sitter".to_string(),
-                language: None,
-            };
-            if matched_exact.is_some() {
-                return Some(loc);
-            }
-            if fallback_field.is_none() {
-                fallback_field = Some(loc);
+        if let Some((cf, hit)) = fallback_hit {
+            return Some(make_loc(cf, &hit));
+        }
+        for cf in rest_files {
+            let fields = cached_struct_fields(cf);
+            if let Some(hit) = fields.iter().find(|f| f.field_name == symbol_name) {
+                return Some(make_loc(cf, hit));
             }
         }
-    }
-    if fallback_field.is_some() {
-        return fallback_field;
+    } else {
+        // Unqualified field lookup (no preferred struct): return immediately on the first match.
+        let ordered = files
+            .iter()
+            .filter(|cf| is_header_path(&cf.path))
+            .chain(files.iter().filter(|cf| !is_header_path(&cf.path)));
+        for cf in ordered {
+            if !cf.has_struct_or_union {
+                continue;
+            }
+            if cf.ast_index.get().is_none() && !cf.content.contains(symbol_name) {
+                continue;
+            }
+            let fields = cached_struct_fields(cf);
+            if let Some(hit) = fields.iter().find(|f| f.field_name == symbol_name) {
+                return Some(make_loc(cf, hit));
+            }
+        }
     }
 
     for (snippet_opt, origin) in [
@@ -1239,6 +1814,9 @@ pub fn list_project_symbols(
     project_root: Option<&Path>,
     limit: usize,
 ) -> Vec<SymbolSummary> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let search_root = project_root.unwrap_or(workspace_root);
     let scanned = scan_project_files(search_root);
     let mut primary = Vec::with_capacity(limit.min(256));
@@ -1246,6 +1824,9 @@ pub fn list_project_symbols(
     const MAX_MACROS_PER_FILE: usize = 16;
 
     for cf in scanned.files.iter() {
+        if primary.len() >= limit {
+            break;
+        }
         let syms = cached_direct_top_symbols(cf);
         if syms.is_empty() {
             continue;
@@ -1259,27 +1840,34 @@ pub fn list_project_symbols(
                 sym.kind,
                 "function" | "struct" | "union" | "enum" | "typedef" | "class"
             );
-            let item = SymbolSummary {
-                name: sym.name.clone(),
-                kind: sym.kind.to_string(),
-                rel_path: rel.clone(),
-                line: sym.start_line,
-                signature: sym.signature.clone(),
-            };
             if is_primary {
-                if primary.len() < limit {
-                    primary.push(item);
+                if primary.len() >= limit {
+                    break;
                 }
+                primary.push(SymbolSummary {
+                    name: sym.name.clone(),
+                    kind: sym.kind.to_string(),
+                    rel_path: rel.clone(),
+                    line: sym.start_line,
+                    signature: sym.signature.clone(),
+                });
             } else {
+                if secondary.len() >= limit {
+                    continue;
+                }
                 if sym.kind == "macro" {
                     if macros_from_file >= MAX_MACROS_PER_FILE {
                         continue;
                     }
                     macros_from_file += 1;
                 }
-                if secondary.len() < limit {
-                    secondary.push(item);
-                }
+                secondary.push(SymbolSummary {
+                    name: sym.name.clone(),
+                    kind: sym.kind.to_string(),
+                    rel_path: rel.clone(),
+                    line: sym.start_line,
+                    signature: sym.signature.clone(),
+                });
             }
         }
     }

@@ -1,4 +1,4 @@
-use crate::anchor::check_document_anchors;
+use crate::anchor::check_document_anchors_with_hooks;
 use crate::fs::{canonical_normalized, resolve_within_roots, resolve_within_workspace};
 use crate::workspace::WorkspaceConfig;
 use crate::Result;
@@ -31,12 +31,37 @@ pub fn scan_markdown_proofread_with_anchors<F>(
 where
     F: Fn(&str, &str, &str) -> Option<(usize, usize, String)>,
 {
-    let mut issues = scan_markdown_proofread_inner(workspace_root, current_doc_path, markdown, false)?;
-    let anchors = check_document_anchors(
+    scan_markdown_proofread_with_cached_anchors(
         workspace_root,
         config,
         current_doc_path,
         markdown,
+        |path| crate::fs::read_text_auto_encoding(path).ok().map(std::sync::Arc::new),
+        |_path, lang, src, sym| symbol_extractor(lang, src, sym),
+    )
+}
+
+/// Cache-aware variant of [`scan_markdown_proofread_with_anchors`] allowing shared `FILE_CACHE`
+/// reads and AST-indexed symbol lookups without re-parsing source files per anchor.
+pub fn scan_markdown_proofread_with_cached_anchors<R, F>(
+    workspace_root: &Path,
+    config: &WorkspaceConfig,
+    current_doc_path: Option<&str>,
+    markdown: &str,
+    file_reader: R,
+    symbol_extractor: F,
+) -> Result<Vec<ProofreadIssue>>
+where
+    R: Fn(&Path) -> Option<std::sync::Arc<String>>,
+    F: Fn(&Path, &str, &str, &str) -> Option<(usize, usize, String)>,
+{
+    let mut issues = scan_markdown_proofread_inner(workspace_root, current_doc_path, markdown, false)?;
+    let anchors = check_document_anchors_with_hooks(
+        workspace_root,
+        config,
+        current_doc_path,
+        markdown,
+        file_reader,
         symbol_extractor,
     );
 
@@ -77,6 +102,11 @@ where
         }
     }
 
+    issues.extend(crate::annotation::scan_markdown_annotation_proofread(
+        workspace_root,
+        current_doc_path,
+        markdown,
+    ));
     issues.sort_by_key(|i| i.line);
     Ok(issues)
 }

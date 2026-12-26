@@ -324,6 +324,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
       .onWindowCloseRequested(async (event, win) => {
         if (allowWindowCloseRef.current) return;
         editorHandleRef.current?.flushPendingChanges();
+        sourceHandleRef.current?.flushPendingChanges();
         const curTabs = tabsRef.current;
         const hasConflict = (t: OpenTab) =>
           Boolean(pendingExternalRef?.current.has(t.externalPath ?? t.relPath));

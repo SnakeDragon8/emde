@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "1.0",
+  "baseImage": "../../docs/assets/foc_hardware_topology.svg",
+  "baseHash": "f71a1593",
+  "annotations": [
+    {
+      "id": "a1",
+      "type": "box",
+      "rect": [32, 189, 225, 428],
+      "color": "#2563eb",
+      "label": "CAN 遥测总线",
+      "note": "1 Mbps · 1 kHz 周期上报 CanTelemetryFrame_t",
+      "links": {
+        "symbol": "CAN_PackTelemetry",
+        "reg": "CAN1->MCR"
+      }
+    },
+    {
+      "id": "a2",
+      "type": "box",
+      "rect": [332, 356, 459, 478],
+      "color": "#e5484d",
+      "label": "TIM1 互补 PWM",
+      "note": "ARR=4200 · 死区 250 ns · BKIN 硬件关断",
+      "links": {
+        "symbol": "FOC_StepCurrentLoop",
+        "reg": "TIM1->BDTR"
+      }
+    },
+    {
+      "id": "a3",
+      "type": "box",
+      "rect": [714, 572, 968, 839],
+      "color": "#059669",
+      "label": "双相下桥采样",
+      "note": "INA240 20 V/V · ADC1 注入通道同步触发",
+      "links": {
+        "reg": "ADC1->CR2",
+        "net": "VBUS_48V"
+      }
+    }
+  ]
+}

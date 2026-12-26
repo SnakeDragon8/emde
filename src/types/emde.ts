@@ -150,7 +150,14 @@ export interface FoldRange {
 export interface ProofreadIssue {
   id: string;
   severity: "error" | "warning" | "info";
-  category: "broken_link" | "large_html" | "source_anchor" | "source_drift";
+  category:
+    | "broken_link"
+    | "large_html"
+    | "source_anchor"
+    | "source_drift"
+    | "hw_hex"
+    | "hw_reg"
+    | "hw_annotation";
   line: number;
   title: string;
   detail: string;
@@ -351,6 +358,7 @@ export interface SymbolPeekInfo {
   language?: string | null;
   structFields?: PeekFieldRow[] | null;
   structFieldsOmitted?: number | null;
+  svdRegister?: SvdLookupHit | null;
 }
 
 export interface SymbolLookupResult {
@@ -444,6 +452,14 @@ export type InspectorSelection =
       byteLength: number;
       offset?: number;
       structName?: string;
+      autoOpen?: boolean;
+      analysis?: HexAnalysisResult | null;
+      selectionOffset?: number;
+      selectionLength?: number;
+      selectionInfo?: HexSelectionInspection | null;
+      overrides?: HexAnalysisOverrides;
+      onPreviewOverrides?: (next: HexAnalysisOverrides) => void;
+      onWriteHeader?: (next: HexAnalysisOverrides) => void;
     }
   | {
       kind: "svd";
@@ -451,6 +467,13 @@ export type InspectorSelection =
       register?: string;
       address?: string;
       resetValue?: string;
+      autoOpen?: boolean;
+      hit?: SvdLookupHit | null;
+      chips?: SvdChipSummary[];
+      peripherals?: SvdPeripheralSummary[];
+      onSelectRegister?: (query: string) => void;
+      onSelectChip?: (chipId: string) => void;
+      onMountSvd?: () => void;
     }
   | {
       kind: "annotation";
@@ -458,6 +481,14 @@ export type InspectorSelection =
       src: string;
       annFile: string;
       layerCount?: number;
+      autoOpen?: boolean;
+      loaded?: LoadedAnnotationSidecar | null;
+      selectedItemId?: string | null;
+      onSelectItem?: (id: string | null) => void;
+      onUpdateDoc?: (doc: AnnotationDocument) => void;
+      onOpenStudio?: () => void;
+      onOpenLinkSymbol?: (symbol: string) => void;
+      onOpenLinkReg?: (reg: string) => void;
     };
 
 export interface ToastItem {
@@ -481,4 +512,386 @@ export interface EngineLogEntry {
   time: string;
   source: string;
   message: string;
+}
+
+/* ==================== Phase 3.1: Byte-Stream (hex / hexdiff) ==================== */
+
+export type EndiannessMode = "little" | "big";
+
+export interface BindDirective {
+  structName: string;
+  fromFile?: string | null;
+  endian?: EndiannessMode | null;
+  packed?: boolean | null;
+}
+
+export interface VerifyDirective {
+  algorithm: string;
+  range: string;
+  target?: string | null;
+  endian?: EndiannessMode | null;
+  customWidth?: number | null;
+  customPoly?: number | null;
+  customInit?: number | null;
+  customRefin?: boolean | null;
+  customRefout?: boolean | null;
+  customXorout?: number | null;
+}
+
+export interface FileDirective {
+  path: string;
+  offset?: number | null;
+  length?: number | null;
+}
+
+export interface HexDirectives {
+  bind?: BindDirective | null;
+  fieldsDsl?: string | null;
+  verifies: VerifyDirective[];
+  endian?: EndiannessMode | null;
+  file?: FileDirective | null;
+  leftFile?: string | null;
+  rightFile?: string | null;
+  offset?: number | null;
+  length?: number | null;
+  label?: string | null;
+}
+
+export interface AddressSegment {
+  startAddr: number;
+  bytes: number[];
+}
+
+export type HexFieldKind =
+  | "scalar"
+  | "float"
+  | "fixedPoint"
+  | "array"
+  | "bitfield"
+  | "group"
+  | "padding"
+  | "bytes";
+
+export interface HexFieldNode {
+  id: string;
+  name: string;
+  typeLabel: string;
+  kind: HexFieldKind;
+  byteStart: number;
+  byteEnd: number;
+  bitOffset?: number | null;
+  bitWidth?: number | null;
+  colorIndex: number;
+  displayValue: string;
+  hexValue?: string | null;
+  rawInt?: number | null;
+  truncated: boolean;
+  children: HexFieldNode[];
+}
+
+export type VerifyStatus = "pass" | "fail" | "computedOnly" | "error";
+
+export interface VerifyResult {
+  algorithm: string;
+  status: VerifyStatus;
+  widthBits: number;
+  rangeStart: number;
+  rangeEnd: number;
+  targetStart?: number | null;
+  targetEnd?: number | null;
+  computed: number;
+  computedHex: string;
+  expected?: number | null;
+  expectedHex?: string | null;
+  message?: string | null;
+}
+
+export type HexSourceKind = "inline" | "externalBinary" | "intelHex";
+
+export interface HexAnalysisOverrides {
+  endian?: EndiannessMode;
+  verifyAlgorithm?: string;
+  verifyRange?: string;
+  verifyTarget?: string;
+  verifyEndian?: EndiannessMode;
+  structName?: string;
+  packed?: boolean;
+}
+
+export interface HexAnalysisResult {
+  sourceKind: HexSourceKind;
+  label?: string | null;
+  directives: HexDirectives;
+  endian: EndiannessMode;
+  baseAddress: number;
+  totalBytes: number;
+  inlineBytes?: number[] | null;
+  binaryHandle?: string | null;
+  fileOffset: number;
+  segments?: AddressSegment[];
+  boundStructName?: string | null;
+  fields: HexFieldNode[];
+  verifications: VerifyResult[];
+  warnings: string[];
+}
+
+export interface QFormatReadout {
+  label: string;
+  fracBits: number;
+  value: number;
+  formatted: string;
+}
+
+export interface HexSelectionInspection {
+  offset: number;
+  length: number;
+  endian: EndiannessMode;
+  hexBytes: string;
+  binaryBits: string;
+  u8Val?: number | null;
+  i8Val?: number | null;
+  u16Val?: number | null;
+  i16Val?: number | null;
+  u32Val?: number | null;
+  i32Val?: number | null;
+  u64Val?: string | null;
+  i64Val?: string | null;
+  f32Val?: string | null;
+  f64Val?: string | null;
+  qFormats: QFormatReadout[];
+  asciiPreview: string;
+}
+
+export type HexDiffMode = "realignedBytes" | "intelHexAddress";
+export type HexDiffCellKind = "equal" | "modified" | "added" | "removed" | "empty";
+
+export interface HexDiffCell {
+  left?: number | null;
+  right?: number | null;
+  kind: HexDiffCellKind;
+}
+
+export interface HexDiffRow {
+  rowIndex: number;
+  address: number;
+  leftOffset?: number | null;
+  rightOffset?: number | null;
+  hasDiff: boolean;
+  cells: HexDiffCell[];
+}
+
+export interface HexDiffStats {
+  leftBytes: number;
+  rightBytes: number;
+  equalBytes: number;
+  modifiedBytes: number;
+  addedBytes: number;
+  removedBytes: number;
+  diffRowIndices: number[];
+  truncated: boolean;
+}
+
+export interface HexDiffResult {
+  mode: HexDiffMode;
+  leftLabel: string;
+  rightLabel: string;
+  stats: HexDiffStats;
+  rows: HexDiffRow[];
+  warnings: string[];
+}
+
+/* ==================== Phase 3.2: SVD & Register Views (reg / regdiff) ==================== */
+
+export type SvdAccess = "readOnly" | "writeOnly" | "readWrite" | "writeOnce" | "readWriteOnce";
+
+export interface SvdEnumValue {
+  name: string;
+  value: number;
+  description?: string | null;
+}
+
+export interface SvdField {
+  name: string;
+  bitOffset: number;
+  bitWidth: number;
+  description?: string | null;
+  access?: SvdAccess | null;
+  enumeratedValues: SvdEnumValue[];
+}
+
+export interface SvdRegister {
+  name: string;
+  peripheral: string;
+  description?: string | null;
+  addressOffset: number;
+  absoluteAddress: number;
+  sizeBits: number;
+  resetValue: number;
+  access: SvdAccess;
+  fields: SvdField[];
+}
+
+export interface SvdChipSummary {
+  id: string;
+  chipName: string;
+  sourcePath: string;
+  relPath: string;
+  peripheralCount: number;
+  registerCount: number;
+  isActive: boolean;
+}
+
+export interface SvdPeripheralSummary {
+  name: string;
+  groupName?: string | null;
+  baseAddress: string;
+  registerNames: string[];
+}
+
+export interface SvdLookupHit {
+  chipId: string;
+  chipName: string;
+  peripheral: string;
+  peripheralBase: number;
+  register: SvdRegister;
+  addressHex: string;
+  resetHex: string;
+  siblingRegisters?: string[];
+}
+
+export interface DecodedBitField {
+  name: string;
+  bitOffset: number;
+  bitWidth: number;
+  value: number;
+  valueHex: string;
+  resetValue?: number | null;
+  changedFromReset: boolean;
+  access: SvdAccess;
+  description?: string | null;
+  enumLabel?: string | null;
+  enumDescription?: string | null;
+  enumeratedValues: SvdEnumValue[];
+}
+
+export interface DecodedRegisterEntry {
+  query: string;
+  peripheral?: string | null;
+  registerName: string;
+  chipName?: string | null;
+  addressHex?: string | null;
+  description?: string | null;
+  sizeBits: number;
+  value: number;
+  valueHex: string;
+  resetValue?: number | null;
+  resetHex?: string | null;
+  access: SvdAccess;
+  fromSvd: boolean;
+  fields: DecodedBitField[];
+  warnings: string[];
+}
+
+export interface RegBlockResult {
+  svdHint?: string | null;
+  entries: DecodedRegisterEntry[];
+  warnings: string[];
+}
+
+export interface RegDiffField {
+  name: string;
+  bitOffset: number;
+  bitWidth: number;
+  expectValue: number;
+  actualValue: number;
+  expectHex: string;
+  actualHex: string;
+  expectEnum?: string | null;
+  actualEnum?: string | null;
+  changed: boolean;
+  access: SvdAccess;
+  description?: string | null;
+}
+
+export interface RegDiffResult {
+  query: string;
+  peripheral?: string | null;
+  registerName: string;
+  chipName?: string | null;
+  addressHex?: string | null;
+  description?: string | null;
+  sizeBits: number;
+  expectValue: number;
+  actualValue: number;
+  diffMask: number;
+  expectHex: string;
+  actualHex: string;
+  diffHex: string;
+  fromSvd: boolean;
+  changedBitCount: number;
+  fields: RegDiffField[];
+  warnings: string[];
+}
+
+/* ==================== Phase 3.3: Layered Annotation & Agent Rules ==================== */
+
+export type AnnotationKind = "box" | "arrow" | "highlight" | "callout";
+
+export interface AnnotationLinks {
+  symbol?: string | null;
+  reg?: string | null;
+  net?: string | null;
+}
+
+export interface AnnotationItem {
+  id: string;
+  type: AnnotationKind;
+  rect?: [number, number, number, number] | null;
+  from?: [number, number] | null;
+  to?: [number, number] | null;
+  point?: [number, number] | null;
+  number?: number | null;
+  color: string;
+  label: string;
+  note?: string | null;
+  links?: AnnotationLinks | null;
+}
+
+export interface AnnotationDocument {
+  schemaVersion: string;
+  baseImage: string;
+  baseHash: string;
+  annotations: AnnotationItem[];
+}
+
+export interface LoadedAnnotationSidecar {
+  annAbsPath: string;
+  annRelPath: string;
+  pngRelPath: string;
+  baseImageAbsPath: string;
+  baseImageRelPath: string;
+  baseHashDrifted: boolean;
+  currentBaseHash?: string | null;
+  doc: AnnotationDocument;
+}
+
+export interface CreatedAnnotationSidecar {
+  annFileName: string;
+  pngRelToDoc: string;
+  markdownSrc: string;
+  loaded: LoadedAnnotationSidecar;
+}
+
+export type AgentRuleTarget = "agentsMd" | "claudeMd" | "cursorRule";
+
+export interface AgentRuleWriteResult {
+  relPath: string;
+  absPath: string;
+  updatedExisting: boolean;
+}
+
+export interface ExportHtmlResult {
+  outputPath: string;
+  bytesWritten: number;
+  warnings: string[];
 }

@@ -11,6 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const RACY_WINDOW_NS: u128 = 30_000_000; // 30 ms
 const MAX_FILE_CACHE_ENTRIES: usize = 4096;
 const MAX_PROJECT_CACHE_ENTRIES: usize = 64;
+const MAX_SCAN_CACHE_ENTRIES: usize = 32;
+/// Safety ceiling on cached project directory scans when a filesystem watcher is active.
+/// Proactive `invalidate_paths` / `invalidate_workspace` evicts entries immediately on change.
+const WATCHED_SCAN_TTL_NS: u128 = 2_000_000_000; // 2.0 s
 /// Safety ceiling preventing pathological accidental scans (e.g. opening `C:\`),
 /// while never truncating real embedded firmware repositories.
 pub(crate) const MAX_SCAN_FILES: usize = 16_384;
@@ -66,6 +70,20 @@ pub(crate) struct CachedStructField {
     pub signature: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CachedFunctionScope {
+    pub start_row: usize,
+    pub end_row: usize,
+    pub params: Vec<String>,
+    pub locals: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CachedAnchorScope {
+    pub globals: Vec<String>,
+    pub functions: Vec<CachedFunctionScope>,
+}
+
 /// Unified single-pass Tree-sitter AST index per source file.
 /// Eliminates redundant parses across symbol lookup, Ctrl+K listing, struct field lookup,
 /// enum evaluation, and hidden-pointer typedef resolution.
@@ -88,9 +106,11 @@ pub struct CachedFile {
     pub has_enum: bool,
     pub has_struct_or_union: bool,
     pub has_typedef: bool,
+    pub has_inline_asm: bool,
     last_used: AtomicU64,
     pub(crate) defines: OnceLock<Arc<Vec<CachedMacroDef>>>,
     pub(crate) ast_index: OnceLock<Arc<CachedFileIndex>>,
+    pub(crate) anchor_scope: OnceLock<Arc<CachedAnchorScope>>,
 }
 
 impl CachedFile {
@@ -103,13 +123,40 @@ impl CachedFile {
     fn last_used_tick(&self) -> u64 {
         self.last_used.load(Ordering::Relaxed)
     }
+
+    #[inline]
+    pub fn is_ast_indexed(&self) -> bool {
+        self.ast_index.get().is_some()
+    }
 }
 
 pub(crate) struct ScannedProjectFiles {
     pub files: Arc<Vec<Arc<CachedFile>>>,
     pub impl_first_files: Arc<Vec<Arc<CachedFile>>>,
     pub ref_files: Arc<Vec<Arc<CachedFile>>>,
+    #[allow(dead_code)]
     pub files_fingerprint: u64,
+    /// Fingerprint computed ONLY over `#define`-bearing files so editing a `.c` file
+    /// without `#define` never forces a 20k-macro `PROJECT_DEFINES_CACHE` rebuild.
+    pub defines_fingerprint: u64,
+}
+
+struct CachedProjectScan {
+    scanned: Arc<ScannedProjectFiles>,
+    cached_at_nanos: u128,
+    last_used: AtomicU64,
+}
+
+impl CachedProjectScan {
+    #[inline]
+    fn touch(&self) {
+        self.last_used.store(next_tick(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn last_used_tick(&self) -> u64 {
+        self.last_used.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -140,6 +187,80 @@ impl CachedProjectDefines {
 static FILE_CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<CachedFile>>>> = OnceLock::new();
 static PROJECT_DEFINES_CACHE: OnceLock<RwLock<HashMap<ProjectDefinesKey, CachedProjectDefines>>> =
     OnceLock::new();
+static PROJECT_SCAN_CACHE: OnceLock<RwLock<HashMap<(PathBuf, u64), CachedProjectScan>>> =
+    OnceLock::new();
+static WATCHED_ROOTS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+static CANON_ROOT_CACHE: OnceLock<RwLock<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+
+fn canon_root_cache() -> &'static RwLock<HashMap<PathBuf, PathBuf>> {
+    CANON_ROOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn canonical_root_cached(root: &Path) -> PathBuf {
+    let norm = normalize_cache_path(root);
+    if let Ok(guard) = canon_root_cache().read() {
+        if let Some(hit) = guard.get(&norm) {
+            return hit.clone();
+        }
+    }
+    let canon = canonical_normalized(&norm);
+    if let Ok(mut guard) = canon_root_cache().write() {
+        if guard.len() >= 128 {
+            // Bounded partial eviction (never clear the whole map).
+            let to_drop: Vec<PathBuf> = guard.keys().take(32).cloned().collect();
+            for k in to_drop {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(norm, canon.clone());
+    }
+    canon
+}
+
+fn project_scan_cache() -> &'static RwLock<HashMap<(PathBuf, u64), CachedProjectScan>> {
+    PROJECT_SCAN_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn watched_roots() -> &'static RwLock<HashSet<PathBuf>> {
+    WATCHED_ROOTS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn is_root_watched(norm_root: &Path) -> bool {
+    watched_roots()
+        .read()
+        .ok()
+        .is_some_and(|guard| {
+            guard
+                .iter()
+                .any(|watched| path_starts_with_norm(norm_root, watched))
+        })
+}
+
+/// Mark `root` as actively monitored by `WorkspaceWatcher` so `scan_project_files` can reuse
+/// cached directory listings between IPC calls (immediately invalidated by `invalidate_paths`
+/// or `invalidate_workspace`).
+pub fn register_watched_root(root: &Path) {
+    let canon = canonical_normalized(root);
+    if let Ok(mut guard) = watched_roots().write() {
+        guard.insert(canon);
+    }
+}
+
+/// Remove `root` from active watcher tracking and evict any cached directory scans under it.
+pub fn unregister_watched_root(root: &Path) {
+    let norm = normalize_cache_path(root);
+    let canon = canonical_normalized(root);
+    if let Ok(mut guard) = watched_roots().write() {
+        guard.remove(&norm);
+        guard.remove(&canon);
+    }
+    if let Ok(mut guard) = project_scan_cache().write() {
+        guard.retain(|(scan_root, _), _| {
+            !path_starts_with_norm(scan_root, &norm)
+                && (canon == norm || !path_starts_with_norm(scan_root, &canon))
+        });
+    }
+}
 
 type HeaderScanKey = (PathBuf, usize, usize);
 type CachedHeaderList = Arc<Vec<Arc<CachedFile>>>;
@@ -147,8 +268,13 @@ type CachedHeaderList = Arc<Vec<Arc<CachedFile>>>;
 struct ValidationScope {
     depth: usize,
     files: HashMap<PathBuf, Arc<CachedFile>>,
-    scans: HashMap<PathBuf, Arc<ScannedProjectFiles>>,
+    scans: HashMap<(PathBuf, u64), Arc<ScannedProjectFiles>>,
     header_scans: HashMap<HeaderScanKey, CachedHeaderList>,
+}
+
+struct ExcludeDirsState {
+    patterns: Vec<String>,
+    hash: u64,
 }
 
 thread_local! {
@@ -158,6 +284,162 @@ thread_local! {
         scans: HashMap::new(),
         header_scans: HashMap::new(),
     });
+    static ACTIVE_EXCLUDE_DIRS: RefCell<ExcludeDirsState> = const {
+        RefCell::new(ExcludeDirsState {
+            patterns: Vec::new(),
+            hash: 0,
+        })
+    };
+}
+
+fn normalize_exclude_pattern(raw: &str) -> Option<String> {
+    let norm = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string();
+    if norm.is_empty() {
+        return None;
+    }
+    Some(if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    })
+}
+
+fn hash_exclude_patterns(patterns: &[String]) -> u64 {
+    if patterns.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in patterns {
+        h ^= fnv1a_64(p.as_bytes());
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Execute `f` with workspace-configured `code.excludeDirs` active for project scans on this thread.
+/// Automatically restores the prior exclusion set on exit or panic.
+pub fn with_exclude_dirs<T>(exclude_dirs: &[String], f: impl FnOnce() -> T) -> T {
+    if exclude_dirs.is_empty() {
+        return f();
+    }
+    let mut normalized: Vec<String> = exclude_dirs
+        .iter()
+        .filter_map(|s| normalize_exclude_pattern(s))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    if normalized.is_empty() {
+        return f();
+    }
+    let next_hash = hash_exclude_patterns(&normalized);
+    let prev = ACTIVE_EXCLUDE_DIRS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        std::mem::replace(
+            &mut *state,
+            ExcludeDirsState {
+                patterns: normalized,
+                hash: next_hash,
+            },
+        )
+    });
+    struct RestoreGuard(Option<ExcludeDirsState>);
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                ACTIVE_EXCLUDE_DIRS.with(|cell| {
+                    *cell.borrow_mut() = prev;
+                });
+            }
+        }
+    }
+    let _guard = RestoreGuard(Some(prev));
+    f()
+}
+
+pub(crate) fn is_dir_excluded_active(dir_path: &Path, root: &Path) -> bool {
+    ACTIVE_EXCLUDE_DIRS.with(|cell| {
+        let st = cell.borrow();
+        is_dir_excluded(dir_path, root, &st.patterns)
+    })
+}
+
+fn is_dir_excluded(dir_path: &Path, root: &Path, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let rel_raw = dir_path
+        .strip_prefix(root)
+        .unwrap_or(dir_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let rel_trimmed = rel_raw.trim_matches('/');
+    let rel = if cfg!(windows) {
+        rel_trimmed.to_ascii_lowercase()
+    } else {
+        rel_trimmed.to_string()
+    };
+    let name = dir_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        })
+        .unwrap_or_default();
+
+    for pat in patterns {
+        if pat.contains('/') {
+            if rel == *pat || rel.starts_with(&format!("{pat}/")) {
+                return true;
+            }
+        } else if name == *pat || rel == *pat {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` (relative to `root`) lies inside a vendor/HAL/CMSIS/middleware
+/// library directory so user firmware files (`Core/`, `App/`, `Src/`, `User/`, etc.) are always
+/// searched before multi-thousand-line SDK drivers.
+pub(crate) fn is_vendor_or_library_dir(path: &Path, root: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    for comp in parent.components() {
+        let Some(seg) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        let low = seg.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "drivers"
+                | "cmsis"
+                | "middlewares"
+                | "third_party"
+                | "thirdparty"
+                | "vendor"
+                | "external"
+                | "ext"
+                | "sdk"
+                | "hal"
+                | "libs"
+        ) || low.contains("_hal_driver")
+            || low.contains("_ll_driver")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Scope that deduplicates filesystem scans across multiple sub-queries executed within a single
@@ -228,7 +510,7 @@ pub(crate) fn relative_slash_path(file: &Path, roots: &[&Path]) -> String {
                 .trim_start_matches("./")
                 .to_string();
         }
-        let canon_root = canonical_normalized(root);
+        let canon_root = canonical_root_cached(root);
         if let Ok(sub) = norm_file.strip_prefix(&canon_root) {
             return sub
                 .to_string_lossy()
@@ -305,6 +587,70 @@ fn is_mtime_trustworthy(now: u128, mtime: u128) -> bool {
     mtime > 0 && now >= mtime && (now - mtime) >= RACY_WINDOW_NS
 }
 
+/// Fast comment- and word-boundary-aware pre-check for C/C++ inline assembly keywords
+/// (`asm`, `__asm`, `__asm__`, `_asm`, `__ASM`, `__ASM__`) so `clangd`-backed reference searches
+/// skip Tree-sitter parsing on HAL files that merely contain `"asm"` inside comments or identifiers.
+fn detect_inline_asm_hint(content: &str) -> bool {
+    if !content.contains("asm") && !content.contains("ASM") {
+        return false;
+    }
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &content[start..i];
+            if matches!(
+                word,
+                "asm" | "__asm" | "__asm__" | "_asm" | "__ASM" | "__ASM__"
+            ) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn build_cached_file(
     path: PathBuf,
     stamp: FileStamp,
@@ -318,6 +664,7 @@ fn build_cached_file(
     let has_struct_or_union =
         !is_asm_or_ld && (content.contains("struct") || content.contains("union"));
     let has_typedef = !is_asm_or_ld && content.contains("typedef");
+    let has_inline_asm = !is_asm_or_ld && detect_inline_asm_hint(&content);
     let path_hash = fnv1a_64(path.to_string_lossy().as_bytes());
     Arc::new(CachedFile {
         path,
@@ -329,9 +676,11 @@ fn build_cached_file(
         has_enum,
         has_struct_or_union,
         has_typedef,
+        has_inline_asm,
         last_used: AtomicU64::new(next_tick()),
         defines: OnceLock::new(),
         ast_index: OnceLock::new(),
+        anchor_scope: OnceLock::new(),
     })
 }
 
@@ -344,6 +693,10 @@ fn clone_with_new_stamp(old: &CachedFile, stamp: FileStamp) -> Arc<CachedFile> {
     if let Some(v) = old.ast_index.get() {
         let _ = ast_index.set(Arc::clone(v));
     }
+    let anchor_scope = OnceLock::new();
+    if let Some(v) = old.anchor_scope.get() {
+        let _ = anchor_scope.set(Arc::clone(v));
+    }
     Arc::new(CachedFile {
         path: old.path.clone(),
         path_hash: old.path_hash,
@@ -354,9 +707,11 @@ fn clone_with_new_stamp(old: &CachedFile, stamp: FileStamp) -> Arc<CachedFile> {
         has_enum: old.has_enum,
         has_struct_or_union: old.has_struct_or_union,
         has_typedef: old.has_typedef,
+        has_inline_asm: old.has_inline_asm,
         last_used: AtomicU64::new(next_tick()),
         defines,
         ast_index,
+        anchor_scope,
     })
 }
 
@@ -511,6 +866,8 @@ struct DiscoveredEntry {
 
 fn discover_entries_rec(
     dir: &Path,
+    root: &Path,
+    excludes: &[String],
     depth: usize,
     src_count: &mut usize,
     ref_count: &mut usize,
@@ -547,10 +904,11 @@ fn discover_entries_rec(
                         | "Debug"
                         | "Release"
                 )
-            ) {
+            ) || is_dir_excluded(&path, root, excludes)
+            {
                 continue;
             }
-            discover_entries_rec(&path, depth + 1, src_count, ref_count, out);
+            discover_entries_rec(&path, root, excludes, depth + 1, src_count, ref_count, out);
         } else if ft.is_file() {
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
@@ -606,10 +964,15 @@ fn discover_entries_rec(
 /// Uses a single unified key per normalized `root` — zero conflicting `max_files` truncation caps.
 pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
     let norm_root = canonical_normalized(root);
+    let (excludes, excludes_hash) = ACTIVE_EXCLUDE_DIRS.with(|cell| {
+        let state = cell.borrow();
+        (state.patterns.clone(), state.hash)
+    });
+    let scan_key = (norm_root.clone(), excludes_hash);
     let scoped = VALIDATION_SCOPE.with(|cell| {
         let scope = cell.borrow();
         if scope.depth > 0 {
-            scope.scans.get(&norm_root).cloned()
+            scope.scans.get(&scan_key).cloned()
         } else {
             None
         }
@@ -618,13 +981,43 @@ pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
         return hit;
     }
 
+    let now = now_nanos();
+    let watched = is_root_watched(&norm_root);
+    if watched {
+        if let Ok(guard) = project_scan_cache().read() {
+            if let Some(entry) = guard.get(&scan_key) {
+                if now.saturating_sub(entry.cached_at_nanos) <= WATCHED_SCAN_TTL_NS {
+                    entry.touch();
+                    let hit = Arc::clone(&entry.scanned);
+                    VALIDATION_SCOPE.with(|cell| {
+                        let mut scope = cell.borrow_mut();
+                        if scope.depth > 0 {
+                            for cf in hit.files.iter() {
+                                scope.files.insert(cf.path.clone(), Arc::clone(cf));
+                            }
+                            scope.scans.insert(scan_key.clone(), Arc::clone(&hit));
+                        }
+                    });
+                    return hit;
+                }
+            }
+        }
+    }
+
     let mut entries = Vec::new();
     let mut src_count = 0usize;
     let mut ref_count = 0usize;
-    discover_entries_rec(&norm_root, 0, &mut src_count, &mut ref_count, &mut entries);
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    discover_entries_rec(
+        &norm_root,
+        &norm_root,
+        &excludes,
+        0,
+        &mut src_count,
+        &mut ref_count,
+        &mut entries,
+    );
+    entries.sort_by_cached_key(|e| (is_vendor_or_library_dir(&e.path, &norm_root), e.path.clone()));
 
-    let now = now_nanos();
     let mut files = Vec::with_capacity(src_count);
     let mut ref_files = Vec::with_capacity(ref_count);
 
@@ -658,23 +1051,33 @@ pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
     insert_file_cache_batch(newly_loaded);
 
     let files_fingerprint = compute_files_fingerprint(&files);
+    let defines_fingerprint = compute_defines_fingerprint(&files);
     let mut impl_first = files.clone();
-    impl_first.sort_by(|a, b| {
-        let tier = |p: &Path| -> u8 {
-            match p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
+    impl_first.sort_by_cached_key(|f| {
+        let vendor = is_vendor_or_library_dir(&f.path, &norm_root);
+        let tier = match f.path.extension().and_then(|e| e.to_str()) {
+            Some(ext)
+                if ext.eq_ignore_ascii_case("h")
+                    || ext.eq_ignore_ascii_case("hpp")
+                    || ext.eq_ignore_ascii_case("hh")
+                    || ext.eq_ignore_ascii_case("hxx") =>
             {
-                Some("h" | "hpp" | "hh" | "hxx") => 2,
-                Some("s" | "asm" | "a51" | "ld" | "lds" | "icf" | "sct") => 1,
-                _ => 0,
+                2u8
             }
+            Some(ext)
+                if ext.eq_ignore_ascii_case("s")
+                    || ext.eq_ignore_ascii_case("asm")
+                    || ext.eq_ignore_ascii_case("a51")
+                    || ext.eq_ignore_ascii_case("ld")
+                    || ext.eq_ignore_ascii_case("lds")
+                    || ext.eq_ignore_ascii_case("icf")
+                    || ext.eq_ignore_ascii_case("sct") =>
+            {
+                1u8
+            }
+            _ => 0u8,
         };
-        tier(&a.path)
-            .cmp(&tier(&b.path))
-            .then_with(|| a.path.cmp(&b.path))
+        (vendor, tier, f.path.clone())
     });
 
     let scanned = Arc::new(ScannedProjectFiles {
@@ -682,7 +1085,25 @@ pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
         impl_first_files: Arc::new(impl_first),
         ref_files: Arc::new(ref_files),
         files_fingerprint,
+        defines_fingerprint,
     });
+
+    if watched {
+        if let Ok(mut guard) = project_scan_cache().write() {
+            let incoming = if guard.contains_key(&scan_key) { 0 } else { 1 };
+            evict_lru_map(&mut guard, MAX_SCAN_CACHE_ENTRIES, incoming, |c| {
+                c.last_used_tick()
+            });
+            guard.insert(
+                scan_key.clone(),
+                CachedProjectScan {
+                    scanned: Arc::clone(&scanned),
+                    cached_at_nanos: now,
+                    last_used: AtomicU64::new(next_tick()),
+                },
+            );
+        }
+    }
 
     VALIDATION_SCOPE.with(|cell| {
         let mut scope = cell.borrow_mut();
@@ -690,7 +1111,7 @@ pub(crate) fn scan_project_files(root: &Path) -> Arc<ScannedProjectFiles> {
             for cf in scanned.files.iter() {
                 scope.files.insert(cf.path.clone(), Arc::clone(cf));
             }
-            scope.scans.insert(norm_root, Arc::clone(&scanned));
+            scope.scans.insert(scan_key, Arc::clone(&scanned));
         }
     });
 
@@ -836,6 +1257,27 @@ pub(crate) fn compute_files_fingerprint(files: &[Arc<CachedFile>]) -> u64 {
     h
 }
 
+pub(crate) fn compute_defines_fingerprint(files: &[Arc<CachedFile>]) -> u64 {
+    let mut count = 0u64;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for f in files {
+        if !f.has_define {
+            continue;
+        }
+        count += 1;
+        h ^= f.path_hash;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= f.content_hash;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= f.stamp.len;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= (f.stamp.modified_nanos as u64) ^ ((f.stamp.modified_nanos >> 64) as u64);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= count;
+    h.wrapping_mul(0x100000001b3)
+}
+
 pub(crate) fn get_cached_project_defines(
     workspace_root: &Path,
     search_root: &Path,
@@ -885,6 +1327,44 @@ pub(crate) fn put_cached_project_defines(
     }
 }
 
+/// Surgically invalidate ONLY the specified changed file paths in `FILE_CACHE` and any
+/// affected `PROJECT_SCAN_CACHE` entries, preserving all untouched cached files, Tree-sitter
+/// AST indices, and unaffected `PROJECT_DEFINES_CACHE` entries.
+pub fn invalidate_paths(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut targets: Vec<PathBuf> = Vec::with_capacity(paths.len() * 2);
+    for p in paths {
+        let norm = normalize_cache_path(p);
+        let canon = canonical_normalized(p);
+        targets.push(norm.clone());
+        if canon != norm {
+            targets.push(canon);
+        }
+    }
+
+    let matches_any_file = |cached_path: &Path| -> bool {
+        targets
+            .iter()
+            .any(|t| emde_core::fs::paths_equal_norm(cached_path, t))
+    };
+
+    if let Ok(mut guard) = file_cache().write() {
+        guard.retain(|p, _| !matches_any_file(p));
+    }
+
+    let touches_root = |root: &Path| -> bool {
+        targets
+            .iter()
+            .any(|t| path_starts_with_norm(t, root))
+    };
+
+    if let Ok(mut guard) = project_scan_cache().write() {
+        guard.retain(|(scan_root, _), _| !touches_root(scan_root));
+    }
+}
+
 /// Explicitly invalidate all cached files and merged macro indices belonging to `root`,
 /// normalizing Windows verbatim `\\?\` prefixes and casing consistently.
 pub fn invalidate_workspace(root: &Path) {
@@ -900,6 +1380,9 @@ pub fn invalidate_workspace(root: &Path) {
     if let Ok(mut guard) = project_defines_cache().write() {
         guard.retain(|k, _| !matches_root(&k.workspace_root) && !matches_root(&k.search_root));
     }
+    if let Ok(mut guard) = project_scan_cache().write() {
+        guard.retain(|(scan_root, _), _| !matches_root(scan_root));
+    }
 }
 
 /// Clear all in-memory `emde-code` caches globally (primarily for tests & diagnostics).
@@ -908,6 +1391,9 @@ pub fn clear_all_caches() {
         g.clear();
     }
     if let Ok(mut g) = project_defines_cache().write() {
+        g.clear();
+    }
+    if let Ok(mut g) = project_scan_cache().write() {
         g.clear();
     }
 }

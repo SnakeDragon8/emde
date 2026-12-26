@@ -1,4 +1,4 @@
-import type { ThemeMode } from "@/types/emde";
+import type { InspectorSelection, ThemeMode } from "@/types/emde";
 import type { MediaDarkOverride } from "@/utils/darkMediaAdapt";
 import { ICON_CODE_13, ICON_EYE_13, ICON_MOON_13, ICON_SUN_13 } from "@/utils/icons";
 import { animateHeightTransition, replayViewFadeIn } from "@/utils/motion";
@@ -26,10 +26,15 @@ export interface CodeBlockPreviewHost {
   getCode: () => string;
   getTheme: () => ThemeMode;
   getPos: () => number | undefined;
+  getDocPath?: () => string | null;
+  getPeerCode?: () => string;
+  onReplaceCode?: (nextCode: string) => void;
+  onSelectInspector?: (sel: InspectorSelection) => void;
   isCollapsed: () => boolean;
   uncollapseSilently: () => void;
   refreshWrapBtnVisibility: () => void;
   onNotifyInspector: () => void;
+  onBeforeShowSource?: () => void;
   onFocusCode: () => void;
   onExtractDiagram: (
     pos: number,
@@ -112,7 +117,12 @@ export class CodeBlockPreviewController {
         return;
       }
       const scrollRoot = this.host.dom.closest(CODEBLOCK_SCROLL_ROOT_SELECTOR) as HTMLElement | null;
-      const margin = this.host.isReadOnly ? "320px 0px 320px 0px" : "900px 0px 900px 0px";
+      const spec = this.activePlugin();
+      const margin = this.host.isReadOnly
+        ? spec?.id === "html-sandbox"
+          ? "320px 0px 320px 0px"
+          : "900px 0px 900px 0px"
+        : "1600px 0px 1600px 0px";
       this.observer = new IntersectionObserver(
         (entries) => {
           // Ignore transient callbacks while a container (such as sidebar Rendered mode) is hidden via `display: none`
@@ -126,7 +136,22 @@ export class CodeBlockPreviewController {
             if (this.showingPreview && !this.host.isCollapsed()) {
               if (this.activeViewer?.onViewportChange) {
                 this.activeViewer.onViewportChange(visible);
-              } else {
+              } else if (visible) {
+                // Lazy-mount when first scrolled into view; keep mounted afterwards to prevent scroll flicker
+                if (!this.activeViewer) {
+                  this.renderPreview(false);
+                }
+                if (!this.activePlugin()?.teardownOffscreen) {
+                  this.observer?.disconnect();
+                  this.observer = null;
+                }
+              } else if (this.activePlugin()?.teardownOffscreen) {
+                // Freeze exact rendered height right BEFORE tearing down an off-screen iframe so the
+                // placeholder skeleton has Δheight === 0px and can NEVER oscillate across rootMargin.
+                const measured = this.host.previewContainer.getBoundingClientRect().height;
+                if (measured > 20) {
+                  this.lastViewerHeight = Math.round(measured);
+                }
                 this.renderPreview(false);
               }
             }
@@ -190,6 +215,7 @@ export class CodeBlockPreviewController {
 
   public setPreviewMode(show: boolean, animate = true): void {
     const spec = this.activePlugin();
+    const wasShowing = this.showingPreview;
     const nextPreview = Boolean(show && spec);
     const fromHeight = animate ? this.host.bodyEl.getBoundingClientRect().height : 0;
     this.showingPreview = nextPreview;
@@ -230,6 +256,9 @@ export class CodeBlockPreviewController {
       this.refreshDarkAdaptBtn();
       this.host.previewContainer.innerHTML = "";
       this.host.previewContainer.style.display = "none";
+      if (wasShowing) {
+        this.host.onBeforeShowSource?.();
+      }
       this.host.cmContainer.style.display = "block";
       if (animate) {
         animateHeightTransition(this.host.bodyEl, fromHeight);
@@ -248,6 +277,11 @@ export class CodeBlockPreviewController {
 
   public onThemeChanged(): void {
     if (this.showingPreview && !this.host.isCollapsed()) {
+      if (this.activeViewer?.onThemeChange) {
+        this.activeViewer.onThemeChange(this.host.getTheme());
+        this.refreshDarkAdaptBtn();
+        return;
+      }
       this.renderPreview(false);
     } else {
       this.refreshDarkAdaptBtn();
@@ -324,7 +358,7 @@ export class CodeBlockPreviewController {
       return;
     }
 
-    const measureFrom = fromHeight ?? this.host.bodyEl.getBoundingClientRect().height;
+    const measureFrom = animate ? (fromHeight ?? this.host.bodyEl.getBoundingClientRect().height) : 0;
     this.activeViewer = spec.mountViewer({
       code: this.host.getCode(),
       language: this.host.getLang(),
@@ -343,6 +377,11 @@ export class CodeBlockPreviewController {
       animate,
       fromHeight: measureFrom,
       darkOverride: this.darkOverride,
+      getDocPath: this.host.getDocPath,
+      getPeerCode: this.host.getPeerCode,
+      getPos: this.host.getPos,
+      onReplaceCode: this.host.onReplaceCode,
+      onSelectInspector: this.host.onSelectInspector,
       onHeightChange: (h) => {
         this.lastViewerHeight = h;
       },

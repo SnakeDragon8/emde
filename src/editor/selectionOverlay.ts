@@ -19,6 +19,7 @@ interface SelectionBand {
 }
 
 const MAX_INLINE_GAP_PX = 28;
+const MAX_POOL_SIZE = 64;
 
 function isInsideExcludedEditor(node: Node | null): boolean {
   if (!node) return false;
@@ -29,12 +30,87 @@ function isInsideExcludedEditor(node: Node | null): boolean {
   );
 }
 
+function isExcludedBlockElement(el: HTMLElement): boolean {
+  return (
+    el.classList.contains("cm-editor") ||
+    el.classList.contains("emde-codeblock-wrapper") ||
+    el.classList.contains("emde-math-block") ||
+    el.classList.contains("emde-diagram-embed") ||
+    el.classList.contains("emde-fm-bar") ||
+    el.tagName === "TEXTAREA" ||
+    el.tagName === "INPUT"
+  );
+}
+
+function isInlineAtomElement(el: HTMLElement): boolean {
+  return (
+    el.classList.contains("emde-math-inline") ||
+    el.classList.contains("emde-inline-image")
+  );
+}
+
+/** Advance in document order to the first node strictly AFTER `node`'s subtree within `root`. */
+function nextAfterSubtree(node: Node, root: Node): Node | null {
+  let cur: Node | null = node;
+  while (cur && cur !== root) {
+    if (cur.nextSibling) return cur.nextSibling;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+
+/** Advance in document order (entering children when `enterChildren` is true) bounded by `root`. */
+function nextInTree(node: Node, root: Node, enterChildren: boolean): Node | null {
+  if (enterChildren && node.firstChild) return node.firstChild;
+  return nextAfterSubtree(node, root);
+}
+
+/** Resolve the first DOM node at or after the start boundary of `range` within `root`. */
+function resolveStartNode(range: Range, root: Node): Node | null {
+  const sc = range.startContainer;
+  if (sc.nodeType === Node.TEXT_NODE) {
+    // If start lies inside an inline atom (e.g. KaTeX internal text), lift to the atom element.
+    const atom = sc.parentElement?.closest(".emde-math-inline, .emde-inline-image");
+    return atom && root.contains(atom) ? atom : sc;
+  }
+  if (range.startOffset < sc.childNodes.length) {
+    return sc.childNodes[range.startOffset];
+  }
+  return nextAfterSubtree(sc, root);
+}
+
+/**
+ * Resolve the exclusive stop node (if any) or check whether `cur` lies strictly past `range`'s end.
+ * Keeps cross-paragraph drag selection strictly O(selected nodes) instead of O(entire document).
+ */
+function isPastRangeEnd(cur: Node, range: Range): boolean {
+  const ec = range.endContainer;
+  if (ec.nodeType === Node.ELEMENT_NODE) {
+    if (range.endOffset === 0) {
+      if (cur === ec) return true;
+      return Boolean(ec.compareDocumentPosition(cur) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    if (range.endOffset < ec.childNodes.length) {
+      const stopNode = ec.childNodes[range.endOffset];
+      if (cur === stopNode) return true;
+      return Boolean(stopNode.compareDocumentPosition(cur) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    // endOffset === ec.childNodes.length: everything inside `ec` is included; stop once past `ec`.
+    if (cur === ec || ec.contains(cur)) return false;
+    return Boolean(ec.compareDocumentPosition(cur) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  // Text node endContainer: stop strictly after `ec`
+  if (cur === ec) return false;
+  return Boolean(ec.compareDocumentPosition(cur) & Node.DOCUMENT_POSITION_FOLLOWING);
+}
+
 /**
  * Collects exact leaf client rects (Text runs + inline atom nodes) intersecting `range`,
  * skipping internal DOM trees of non-editable atoms (such as KaTeX's nested spans)
  * and never capturing block wrapper containers.
+ * Strictly O(selection) by starting at `range.startContainer` and halting past `range.endContainer`.
  */
-function collectRangeLeafRects(
+export function collectRangeLeafRects(
   viewDom: HTMLElement,
   range: Range,
   coveredAtoms: Set<HTMLElement>
@@ -45,22 +121,34 @@ function collectRangeLeafRects(
       ? range.commonAncestorContainer
       : range.commonAncestorContainer.parentNode || viewDom;
 
+  // Cache uniform inline-code horizontal padding once per pass (eliminates per-node getComputedStyle).
+  let cachedInlinePad: { left: number; right: number } | null = null;
+  const getInlineCodePad = (inlineBox: HTMLElement | null): { left: number; right: number } => {
+    if (!inlineBox) return { left: 0, right: 0 };
+    if (!cachedInlinePad) {
+      const cs = getComputedStyle(inlineBox);
+      cachedInlinePad = {
+        left: parseFloat(cs.paddingLeft) || 0,
+        right: parseFloat(cs.paddingRight) || 0,
+      };
+    }
+    return cachedInlinePad;
+  };
+
   // Fast path: selection strictly within a single Text node
   if (range.startContainer === range.endContainer && range.startContainer.nodeType === Node.TEXT_NODE) {
     if (!isInsideExcludedEditor(range.startContainer)) {
       const textNode = range.startContainer as Text;
       const inlineBox = textNode.parentElement?.closest("code.emde-inline-code") as HTMLElement | null;
-      const cs = inlineBox ? getComputedStyle(inlineBox) : null;
-      const boxPadL = cs ? parseFloat(cs.paddingLeft) || 0 : 0;
-      const boxPadR = cs ? parseFloat(cs.paddingRight) || 0 : 0;
+      const pad = getInlineCodePad(inlineBox);
       const len = textNode.data.length;
       const subRects = Array.from(range.getClientRects()).filter(
         (r) => r.width > 0.5 && r.height > 0.5
       );
       for (let i = 0; i < subRects.length; i++) {
         const r = subRects[i];
-        const addL = i === 0 ? (range.startOffset === 0 ? boxPadL : 0) : boxPadL;
-        const addR = i === subRects.length - 1 ? (range.endOffset === len ? boxPadR : 0) : boxPadR;
+        const addL = i === 0 ? (range.startOffset === 0 ? pad.left : 0) : pad.left;
+        const addR = i === subRects.length - 1 ? (range.endOffset === len ? pad.right : 0) : pad.right;
         rects.push({
           left: r.left - addL,
           right: r.right + addR,
@@ -74,100 +162,87 @@ function collectRangeLeafRects(
   }
 
   const subRange = document.createRange();
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-    acceptNode(node) {
-      if (node instanceof HTMLElement) {
-        if (
-          node.classList.contains("cm-editor") ||
-          node.classList.contains("emde-codeblock-wrapper") ||
-          node.classList.contains("emde-math-block") ||
-          node.classList.contains("emde-diagram-embed") ||
-          node.classList.contains("emde-fm-bar") ||
-          node.tagName === "TEXTAREA" ||
-          node.tagName === "INPUT"
-        ) {
-          return NodeFilter.FILTER_REJECT;
-        }
-        // Treat inline atoms (inline math, inline images) as one indivisible unit
-        if (
-          node.classList.contains("emde-math-inline") ||
-          node.classList.contains("emde-inline-image")
-        ) {
-          return NodeFilter.FILTER_ACCEPT;
-        }
-        return NodeFilter.FILTER_SKIP;
-      }
-      // Text node: skip whitespace-only layout text inside non-editable blocks
-      if (node.parentElement?.closest('[contenteditable="false"]')) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
+  let cur: Node | null = resolveStartNode(range, root);
 
-  let cur: Node | null = walker.nextNode();
   while (cur) {
+    if (isPastRangeEnd(cur, range)) {
+      break;
+    }
+
     if (cur.nodeType === Node.ELEMENT_NODE) {
       const el = cur as HTMLElement;
-      // Check if this inline atom is covered by the selection range
-      let intersects = false;
-      try {
-        intersects = range.intersectsNode(el);
-      } catch {
-        intersects = false;
+      if (isExcludedBlockElement(el)) {
+        cur = nextAfterSubtree(el, root);
+        continue;
       }
-      if (intersects) {
-        coveredAtoms.add(el);
-        const r = el.getBoundingClientRect();
-        if (r.width > 0.5 && r.height > 0.5) {
-          rects.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, isText: false });
+      if (isInlineAtomElement(el)) {
+        let intersects = false;
+        try {
+          intersects = range.intersectsNode(el);
+        } catch {
+          intersects = false;
         }
+        if (intersects) {
+          coveredAtoms.add(el);
+          const r = el.getBoundingClientRect();
+          if (r.width > 0.5 && r.height > 0.5) {
+            rects.push({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, isText: false });
+          }
+        }
+        // Treat inline atom as indivisible — never descend into KaTeX internals
+        cur = nextAfterSubtree(el, root);
+        continue;
       }
-      cur = walker.nextNode();
+      if (el.getAttribute("contenteditable") === "false") {
+        cur = nextAfterSubtree(el, root);
+        continue;
+      }
+      cur = nextInTree(el, root, true);
       continue;
     }
 
-    // Text node
-    const textNode = cur as Text;
-    const len = textNode.data.length;
-    if (len > 0) {
-      let intersects = false;
-      try {
-        intersects = range.intersectsNode(textNode);
-      } catch {
-        intersects = false;
-      }
-      if (intersects) {
-        const startOff = textNode === range.startContainer ? range.startOffset : 0;
-        const endOff = textNode === range.endContainer ? range.endOffset : len;
-        if (endOff > startOff) {
-          subRange.setStart(textNode, startOff);
-          subRange.setEnd(textNode, endOff);
-          // If this text sits inside a padded inline element (like `<code>`), include its horizontal
-          // padding when the selection reaches the start/end of the element so pills never poke out.
-          const inlineBox = textNode.parentElement?.closest("code.emde-inline-code") as HTMLElement | null;
-          const cs = inlineBox ? getComputedStyle(inlineBox) : null;
-          const boxPadL = cs ? parseFloat(cs.paddingLeft) || 0 : 0;
-          const boxPadR = cs ? parseFloat(cs.paddingRight) || 0 : 0;
-          const subRects = Array.from(subRange.getClientRects()).filter(
-            (r) => r.width > 0.5 && r.height > 0.5
-          );
-          for (let i = 0; i < subRects.length; i++) {
-            const r = subRects[i];
-            const addL = i === 0 ? (startOff === 0 ? boxPadL : 0) : boxPadL;
-            const addR = i === subRects.length - 1 ? (endOff === len ? boxPadR : 0) : boxPadR;
-            rects.push({
-              left: r.left - addL,
-              right: r.right + addR,
-              top: r.top,
-              bottom: r.bottom,
-              isText: true,
-            });
+    if (cur.nodeType === Node.TEXT_NODE) {
+      const textNode = cur as Text;
+      const len = textNode.data.length;
+      if (len > 0 && !textNode.parentElement?.closest('[contenteditable="false"]')) {
+        let intersects = false;
+        try {
+          intersects = range.intersectsNode(textNode);
+        } catch {
+          intersects = false;
+        }
+        if (intersects) {
+          const startOff = textNode === range.startContainer ? range.startOffset : 0;
+          const endOff = textNode === range.endContainer ? range.endOffset : len;
+          if (endOff > startOff) {
+            subRange.setStart(textNode, startOff);
+            subRange.setEnd(textNode, endOff);
+            const inlineBox = textNode.parentElement?.closest("code.emde-inline-code") as HTMLElement | null;
+            const pad = getInlineCodePad(inlineBox);
+            const subRects = Array.from(subRange.getClientRects()).filter(
+              (r) => r.width > 0.5 && r.height > 0.5
+            );
+            for (let i = 0; i < subRects.length; i++) {
+              const r = subRects[i];
+              const addL = i === 0 ? (startOff === 0 ? pad.left : 0) : pad.left;
+              const addR = i === subRects.length - 1 ? (endOff === len ? pad.right : 0) : pad.right;
+              rects.push({
+                left: r.left - addL,
+                right: r.right + addR,
+                top: r.top,
+                bottom: r.bottom,
+                isText: true,
+              });
+            }
           }
         }
       }
+      if (textNode === range.endContainer) {
+        break;
+      }
     }
-    cur = walker.nextNode();
+
+    cur = nextAfterSubtree(cur, root);
   }
 
   return rects;
@@ -292,6 +367,9 @@ export function createSelectionOverlayPlugin(surfaceEl: HTMLElement): Plugin {
       };
 
       const clearLayer = () => {
+        while (pool.length > MAX_POOL_SIZE) {
+          pool.pop()?.remove();
+        }
         for (const el of pool) {
           el.style.display = "none";
         }

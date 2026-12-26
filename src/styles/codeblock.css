@@ -12,7 +12,9 @@
 
 .emde-codeblock-wrapper:focus-within,
 .emde-codeblock-wrapper.ProseMirror-selectednode,
-.emde-diagram-embed.ProseMirror-selectednode {
+.emde-diagram-embed:focus-within,
+.emde-diagram-embed.ProseMirror-selectednode,
+.emde-diagram-embed.emde-chip-selected {
   border-color: var(--emde-border-strong);
 }
 
@@ -177,7 +179,36 @@
   background: transparent;
 }
 
-/* Embedded CodeMirror 6 */
+/* Embedded CodeMirror 6 + lightweight off-screen static placeholder */
+.emde-cm-placeholder {
+  margin: 0;
+  padding: 13px 12px 13px 40px;
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-code-font-size);
+  line-height: var(--emde-code-line-height);
+  font-weight: var(--emde-code-font-weight, 400);
+  letter-spacing: 0;
+  tab-size: 4;
+  white-space: pre;
+  overflow-x: auto;
+  color: var(--emde-fg);
+  background: transparent;
+  cursor: text;
+}
+
+.emde-codeblock-wrapper.is-ascii-diagram .emde-cm-placeholder {
+  padding: 14px 12px;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "chws" 0, "halt" 0, "palt" 0, "kern" 0;
+}
+
+.emde-codeblock-wrapper.is-wrapped .emde-cm-placeholder {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: hidden;
+}
+
 .emde-cm-host .cm-editor {
   font-family: var(--emde-font-mono);
   font-size: var(--emde-code-font-size);

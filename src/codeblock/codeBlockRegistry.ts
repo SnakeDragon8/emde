@@ -26,6 +26,7 @@ export interface CodeLineScrollOptions {
 export interface CodeBlockRegistryEntry {
   readonly dom: HTMLElement;
   readonly isReadOnly: boolean;
+  isCmMounted(): boolean;
   startAnalysis(): void;
   refreshSemantics(): void;
   ensurePrintSemantics(): Promise<void>;
@@ -61,6 +62,42 @@ const blocksByDom = new WeakMap<Element, CodeBlockRegistryEntry>();
 const proximityObservers = new WeakMap<Element, IntersectionObserver>();
 let fallbackProximityObserver: IntersectionObserver | undefined;
 
+// P1-F3: Budget proximity-triggered CM6 lazy mounts to at most 2 blocks per animation frame
+// so fast scrolling past 40+ code blocks never triggers a single 300ms+ synchronous mount spike.
+const MAX_CM_MOUNTS_PER_FRAME = 4;
+const pendingMountQueue = new Set<CodeBlockRegistryEntry>();
+let mountQueueRaf = 0;
+
+function drainMountQueue(): void {
+  mountQueueRaf = 0;
+  let budget = MAX_CM_MOUNTS_PER_FRAME;
+  for (const entry of pendingMountQueue) {
+    pendingMountQueue.delete(entry);
+    if (!activeCodeBlockViews.has(entry)) continue;
+    entry.startAnalysis();
+    budget -= 1;
+    if (budget <= 0) break;
+  }
+  if (pendingMountQueue.size > 0) {
+    mountQueueRaf = requestAnimationFrame(drainMountQueue);
+  }
+}
+
+function scheduleProximityMount(entry: CodeBlockRegistryEntry): void {
+  if (entry.isCmMounted()) {
+    entry.startAnalysis();
+    return;
+  }
+  if (typeof requestAnimationFrame === "undefined") {
+    entry.startAnalysis();
+    return;
+  }
+  pendingMountQueue.add(entry);
+  if (!mountQueueRaf) {
+    mountQueueRaf = requestAnimationFrame(drainMountQueue);
+  }
+}
+
 function getScopedCodeBlocks(pmView?: PMView | null): Iterable<CodeBlockRegistryEntry> {
   if (!pmView) return activeCodeBlockViews;
   return codeBlocksByEditor.get(pmView) ?? [];
@@ -69,24 +106,32 @@ function getScopedCodeBlocks(pmView?: PMView | null): Iterable<CodeBlockRegistry
 function getProximityObserver(scrollRoot: Element | null): IntersectionObserver {
   if (!scrollRoot) {
     return (fallbackProximityObserver ??= new IntersectionObserver(
-      (entries) => {
+      (entries, observer) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) blocksByDom.get(entry.target)?.startAnalysis();
+          if (entry.isIntersecting) {
+            observer.unobserve(entry.target);
+            const view = blocksByDom.get(entry.target);
+            if (view) scheduleProximityMount(view);
+          }
         }
       },
-      { rootMargin: "800px 0px" }
+      { rootMargin: "1800px 0px" }
     ));
   }
   let obs = proximityObservers.get(scrollRoot);
   if (!obs) {
     obs = new IntersectionObserver(
-      (entries) => {
+      (entries, observer) => {
         if ((scrollRoot as HTMLElement).clientHeight === 0) return;
         for (const entry of entries) {
-          if (entry.isIntersecting) blocksByDom.get(entry.target)?.startAnalysis();
+          if (entry.isIntersecting) {
+            observer.unobserve(entry.target);
+            const view = blocksByDom.get(entry.target);
+            if (view) scheduleProximityMount(view);
+          }
         }
       },
-      { root: scrollRoot, rootMargin: "800px 0px" }
+      { root: scrollRoot, rootMargin: "1800px 0px" }
     );
     proximityObservers.set(scrollRoot, obs);
   }
@@ -132,6 +177,7 @@ export function unregisterCodeBlockView(
   entry: CodeBlockRegistryEntry,
   pmView: PMView
 ): void {
+  pendingMountQueue.delete(entry);
   blocksByDom.delete(entry.dom);
   activeCodeBlockViews.delete(entry);
   const editorSet = codeBlocksByEditor.get(pmView);
@@ -140,6 +186,11 @@ export function unregisterCodeBlockView(
     if (editorSet.size === 0) codeBlocksByEditor.delete(pmView);
   }
   if (!activeCodeBlockViews.size) {
+    if (mountQueueRaf) {
+      cancelAnimationFrame(mountQueueRaf);
+      mountQueueRaf = 0;
+    }
+    pendingMountQueue.clear();
     window.removeEventListener("keydown", onCtrlPress);
     unsubscribeGlobalCtrlLock?.();
     unsubscribeGlobalCtrlLock = null;
@@ -165,6 +216,14 @@ export function getLatestEditorAnchorChecks(pmView: PMView): AnchorCheckResult[]
 
 export function getCodeBlockViewForDom(dom: Element | null): CodeBlockRegistryEntry | undefined {
   return dom ? blocksByDom.get(dom) : undefined;
+}
+
+export function countMountedCmBlocks(pmView: PMView): number {
+  let count = 0;
+  for (const nv of getScopedCodeBlocks(pmView)) {
+    if (nv.isCmMounted()) count += 1;
+  }
+  return count;
 }
 
 export function refreshCodeSemantics(): void {

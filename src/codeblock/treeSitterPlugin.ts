@@ -1,5 +1,5 @@
-import { Compartment, type EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, ViewPlugin } from "@codemirror/view";
+import { Compartment, type EditorState, RangeSetBuilder, StateEffect, StateField, type Extension } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import {
   HighlightStyle,
   Language,
@@ -27,7 +27,6 @@ export interface ResolvedSyntaxToken {
 }
 
 interface TsFieldState {
-  decos: DecorationSet;
   tokens: ResolvedSyntaxToken[];
 }
 
@@ -65,7 +64,7 @@ export const emdeCodeTheme = EditorView.theme({
   "&.cm-focused .cm-cursor": {
     animation: "emdeCaretBreathe 1.15s ease-in-out infinite",
   },
-  ":root.emde-caret-moving &.cm-focused .cm-cursor": {
+  "&.cm-focused.emde-cm-caret-moving .cm-cursor": {
     animation: "none",
     opacity: "1",
   },
@@ -80,10 +79,10 @@ export const emdeCodeTheme = EditorView.theme({
     background: "transparent",
     color: "inherit",
   },
-  ".cm-selectionBackground, &:not(.cm-focused) .cm-selectionBackground": {
+  "&.cm-editor > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, &.cm-editor:not(.cm-focused) > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": {
     background: "transparent",
   },
-  "&.cm-focused .cm-selectionBackground": {
+  "&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
     background: "var(--emde-selection-bg)",
     borderRadius: "2px",
   },
@@ -126,14 +125,23 @@ export const emdeHighlightStyle = HighlightStyle.define([
   { tag: [t.link, t.url], color: "var(--emde-accent)" },
 ]);
 
-function buildTsState(text: string, spans: HighlightSpan[]): TsFieldState {
-  if (!spans.length) return { decos: Decoration.none, tokens: [] };
+const tsMarkCache = new Map<string, Decoration>();
+function getTsMark(kind: string): Decoration {
+  let mark = tsMarkCache.get(kind);
+  if (!mark) {
+    mark = Decoration.mark({ class: `emde-ts-${kind}` });
+    tsMarkCache.set(kind, mark);
+  }
+  return mark;
+}
+
+function buildTsTokens(text: string, spans: HighlightSpan[]): ResolvedSyntaxToken[] {
+  if (!spans.length) return [];
   const byteToChar = buildByteToUtf16Table(text);
   const offset = (byte: number) =>
     byteToChar
       ? byteToChar[Math.min(byte, byteToChar.length - 1)]
       : Math.min(byte, text.length);
-  const decos: ReturnType<Decoration["range"]>[] = [];
   const tokens: ResolvedSyntaxToken[] = [];
   let lastTo = 0;
 
@@ -141,26 +149,41 @@ function buildTsState(text: string, spans: HighlightSpan[]): TsFieldState {
     const from = offset(s.startByte) ?? 0;
     const to = offset(s.endByte) ?? from;
     if (to > from && from >= lastTo && to <= text.length) {
-      decos.push(Decoration.mark({ class: `emde-ts-${s.kind}` }).range(from, to));
       tokens.push(s.role ? { from, to, kind: s.kind, role: s.role } : { from, to, kind: s.kind });
       lastTo = to;
     }
   }
-  return { decos: Decoration.set(decos), tokens };
+  return tokens;
 }
 
 /**
- * Shared singleton StateField holding BOTH visual `.emde-ts-*` decorations and the sorted
- * UTF-16 `ResolvedSyntaxToken[]` table (single source of truth for AST navigation roles
- * across ProseMirror code blocks, SourceEditor, Markdown source mode, and Context Window).
+ * Shared singleton StateField holding the sorted UTF-16 `ResolvedSyntaxToken[]` table
+ * (single source of truth for AST navigation roles across ProseMirror code blocks, SourceEditor,
+ * Markdown source mode, and Context Window). Decorations are built strictly over `view.visibleRanges`
+ * by `tsVisibleDecoPlugin` so 10k-line files never materialize tens of thousands of offscreen marks.
  */
 export const tsStateField = StateField.define<TsFieldState>({
-  create: () => ({ decos: Decoration.none, tokens: [] }),
+  create: () => ({ tokens: [] }),
   update(value, tr) {
     let next = value;
-    if (tr.docChanged) {
-      const mappedTokens: ResolvedSyntaxToken[] = [];
-      for (const tok of value.tokens) {
+    if (tr.docChanged && value.tokens.length > 0) {
+      // Find earliest edited position so tokens strictly before the change copy in O(1) without mapPos
+      let minChangedFrom = tr.startState.doc.length;
+      tr.changes.iterChangedRanges((fromA) => {
+        if (fromA < minChangedFrom) minChangedFrom = fromA;
+      });
+      // Binary search first token whose `to > minChangedFrom`
+      const toks = value.tokens;
+      let lo = 0;
+      let hi = toks.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (toks[mid].to <= minChangedFrom) lo = mid + 1;
+        else hi = mid;
+      }
+      const mappedTokens: ResolvedSyntaxToken[] = lo > 0 ? toks.slice(0, lo) : [];
+      for (let i = lo; i < toks.length; i++) {
+        const tok = toks[i];
         const from = tr.changes.mapPos(tok.from, 1);
         const to = tr.changes.mapPos(tok.to, -1);
         if (to > from) {
@@ -169,17 +192,69 @@ export const tsStateField = StateField.define<TsFieldState>({
           );
         }
       }
-      next = { decos: value.decos.map(tr.changes), tokens: mappedTokens };
+      next = { tokens: mappedTokens };
     }
     for (const eff of tr.effects) {
       if (eff.is(setTsSpansEffect)) {
-        next = buildTsState(tr.state.doc.toString(), eff.value);
+        next = { tokens: buildTsTokens(tr.state.doc.toString(), eff.value) };
       }
     }
     return next;
   },
-  provide: (f) => EditorView.decorations.from(f, (v) => v.decos),
 });
+
+function buildVisibleTsDecorations(view: EditorView): DecorationSet {
+  const field = view.state.field(tsStateField, false);
+  const tokens = field?.tokens;
+  if (!tokens || tokens.length === 0) return Decoration.none;
+  const ranges = view.visibleRanges;
+  if (!ranges.length) return Decoration.none;
+
+  const builder = new RangeSetBuilder<Decoration>();
+  let lastEnd = -1;
+  for (let r = 0; r < ranges.length; r++) {
+    const { from: visFrom, to: visTo } = ranges[r];
+    if (visTo <= visFrom) continue;
+    // Binary search first token with `tok.to > visFrom`
+    let lo = 0;
+    let hi = tokens.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (tokens[mid].to <= visFrom) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.from >= visTo) break;
+      const start = tok.from < visFrom ? visFrom : tok.from;
+      const end = tok.to > visTo ? visTo : tok.to;
+      if (end > start && start >= lastEnd) {
+        builder.add(start, end, getTsMark(tok.kind));
+        lastEnd = end;
+      }
+    }
+  }
+  return builder.finish();
+}
+
+const tsVisibleDecoPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildVisibleTsDecorations(view);
+    }
+    update(update: ViewUpdate) {
+      if (
+        update.docChanged ||
+        update.viewportChanged ||
+        update.transactions.some((tr) => tr.effects.some((e) => e.is(setTsSpansEffect)))
+      ) {
+        this.decorations = buildVisibleTsDecorations(update.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations }
+);
 
 /** O(log N) lookup of the authoritative AST/lexer token covering UTF-16 offset `pos`. */
 export function getSyntaxTokenAt(state: EditorState, pos: number): ResolvedSyntaxToken | null {
@@ -468,6 +543,7 @@ export function createMarkdownTreeSitterExtension(): Extension[] {
     emdeCodeTheme,
     syntaxHighlighting(emdeHighlightStyle, { fallback: true }),
     tsStateField,
+    tsVisibleDecoPlugin,
     ...getFallbackCmLanguage("markdown"),
   ];
 }
@@ -527,6 +603,7 @@ export function createTreeSitterExtension(language: string): Extension[] {
       foldingChanged: update => update.transactions.some(tr => tr.effects.some(effect => effect.is(setTsFoldsEffect))),
     }),
     tsStateField,
+    tsVisibleDecoPlugin,
     foldsField,
     tsFoldProvider,
     ...(enableBracketGuides ? [createBracketGuidesExtension(normLang)] : []),

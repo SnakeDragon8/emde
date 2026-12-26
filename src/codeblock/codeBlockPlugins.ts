@@ -1,7 +1,16 @@
 import type { ContextMenuAction, InspectorSelection, ThemeMode } from "@/types/emde";
 import type { MediaDarkOverride, SandboxDarkMode } from "@/utils/darkMediaAdapt";
 import { mountHtmlSandboxPreview } from "./htmlSandboxPreview";
-import { getCachedMermaidSvg, mountMermaidSvgInto, renderMermaidToSvg } from "./mermaidPreview";
+import { hexDiffPlugin, hexPlugin } from "./hexPlugin";
+import { regDiffPlugin, regPlugin } from "./regPlugin";
+import { wavedromPlugin } from "./wavedromPlugin";
+import {
+  getCachedMermaidDiagram,
+  getCachedMermaidSvg,
+  mountMermaidSvgInto,
+  renderMermaidDiagram,
+  type RenderedMermaidDiagram,
+} from "./mermaidPreview";
 
 export interface InteractiveViewerContext {
   code: string;
@@ -21,6 +30,11 @@ export interface InteractiveViewerContext {
   animate: boolean;
   fromHeight: number;
   darkOverride?: MediaDarkOverride;
+  getDocPath?: () => string | null;
+  getPeerCode?: () => string;
+  getPos?: () => number | undefined;
+  onReplaceCode?: (nextCode: string) => void;
+  onSelectInspector?: (sel: InspectorSelection) => void;
   onHeightChange: (h: number) => void;
   onNotifyInspector: () => void;
   onDoubleClickToSource: () => void;
@@ -34,6 +48,8 @@ export interface MountedInteractiveViewer {
   handlesVisibilitySwap?: boolean;
   deactivate?: () => void;
   onViewportChange?: (inViewport: boolean) => void;
+  /** Optional zero-teardown theme update hook for CSS-token / prop-driven viewers (avoids re-running IPC). */
+  onThemeChange?: (theme: ThemeMode) => void;
   destroy: () => void;
 }
 
@@ -81,6 +97,12 @@ export interface InteractiveCodeBlockSpec {
     hasContent: boolean;
   }) => boolean;
   usesScrollPassthrough: boolean;
+  /**
+   * When true, unmounts the viewer to a height-matched skeleton when scrolled far off-screen
+   * (used strictly for heavy WebView2 sandboxed iframes; lightweight native React viewers stay
+   * mounted once loaded so off-screen scrolling never oscillates height or re-runs IPC).
+   */
+  teardownOffscreen?: boolean;
   supportsExtract?: boolean;
   supportsDarkAdapt?: boolean;
   /** When true, the viewer handles showing `previewContainer` after async render (avoids blank flash). */
@@ -89,7 +111,7 @@ export interface InteractiveCodeBlockSpec {
   mountViewer: (ctx: InteractiveViewerContext) => MountedInteractiveViewer;
   inspectorPayload?: (
     base: Extract<InspectorSelection, { kind: "code" }>
-  ) => InspectorSelection;
+  ) => InspectorSelection | null;
   getToolbarActions?: (ctx: {
     isReadOnly: boolean;
     showingPreview: boolean;
@@ -202,26 +224,34 @@ const mermaidPlugin: InteractiveCodeBlockSpec = {
   hasWarmCache: (code, theme) => getCachedMermaidSvg(code, theme) !== undefined,
   mountViewer(ctx) {
     let cancelled = false;
-    const mountSvg = (svgHtml: string, isError: boolean, fromHeight: number) => {
-      mountMermaidSvgInto({
+    let disposeMounted: (() => void) | null = null;
+    const mountDiagram = (
+      diagram: RenderedMermaidDiagram | null,
+      errorText: string | undefined,
+      fromHeight: number
+    ) => {
+      disposeMounted?.();
+      disposeMounted = mountMermaidSvgInto({
         previewContainer: ctx.previewContainer,
         cmContainer: ctx.cmContainer,
         bodyEl: ctx.bodyEl,
-        svgHtml,
-        isError,
+        diagram,
+        errorText,
         animate: ctx.animate,
         fromHeight,
         onDoubleClickToSource: ctx.onDoubleClickToSource,
       });
     };
 
-    const cached = getCachedMermaidSvg(ctx.code, ctx.theme);
+    const cached = getCachedMermaidDiagram(ctx.code, ctx.theme);
     if (cached !== undefined) {
-      mountSvg(cached, false, ctx.fromHeight);
+      mountDiagram(cached, undefined, ctx.fromHeight);
       return {
         handlesVisibilitySwap: true,
         destroy: () => {
           cancelled = true;
+          disposeMounted?.();
+          disposeMounted = null;
         },
       };
     }
@@ -233,14 +263,14 @@ const mermaidPlugin: InteractiveCodeBlockSpec = {
 
     void (async () => {
       try {
-        const svg = await renderMermaidToSvg(ctx.code, ctx.theme);
+        const diagram = await renderMermaidDiagram(ctx.code, ctx.theme);
         if (cancelled || !ctx.isStillActive()) return;
         const liveFromHeight = ctx.animate ? ctx.bodyEl.getBoundingClientRect().height : 0;
-        mountSvg(svg, false, liveFromHeight);
+        mountDiagram(diagram, undefined, liveFromHeight);
       } catch (err) {
         if (cancelled || !ctx.isStillActive()) return;
         const liveFromHeight = ctx.animate ? ctx.bodyEl.getBoundingClientRect().height : 0;
-        mountSvg(String(err), true, liveFromHeight);
+        mountDiagram(null, String(err), liveFromHeight);
       }
     })();
 
@@ -248,6 +278,8 @@ const mermaidPlugin: InteractiveCodeBlockSpec = {
       handlesVisibilitySwap: true,
       destroy: () => {
         cancelled = true;
+        disposeMounted?.();
+        disposeMounted = null;
       },
     };
   },
@@ -329,3 +361,8 @@ const htmlSandboxPlugin: InteractiveCodeBlockSpec = {
 
 registerCodeBlockPlugin(mermaidPlugin);
 registerCodeBlockPlugin(htmlSandboxPlugin);
+registerCodeBlockPlugin(hexPlugin);
+registerCodeBlockPlugin(hexDiffPlugin);
+registerCodeBlockPlugin(regPlugin);
+registerCodeBlockPlugin(regDiffPlugin);
+registerCodeBlockPlugin(wavedromPlugin);

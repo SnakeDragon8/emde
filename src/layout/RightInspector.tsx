@@ -66,7 +66,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
     const ctxCodeRef = useRef<HTMLDivElement | null>(null);
     const userPickedStructRef = useRef<string | null>(null);
     const scrollMemoryRef = useRef<ContextScrollMemory>({
-      savedScrollTop: 0,
+      tabReturnScroll: null,
       lastFlashedFocusKey: "",
       prevRelPath: "",
     });
@@ -161,9 +161,12 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
           callbacks.onTrackSymbol(picked, ctxFullCode, anchorSrc ? { anchorSrc } : undefined);
           return;
         }
-      } else if (nextTab === "struct" && resolved.mode === "tab" && resolved.tab === "context") {
-        if (ctxCodeRef.current) {
-          scrollMemoryRef.current.savedScrollTop = ctxCodeRef.current.scrollTop;
+      } else if (nextTab !== "context" && resolved.mode === "tab" && resolved.tab === "context") {
+        if (ctxCodeRef.current && currentCtxFocusKey) {
+          scrollMemoryRef.current.tabReturnScroll = {
+            focusKey: currentCtxFocusKey,
+            scrollTop: ctxCodeRef.current.scrollTop,
+          };
         }
       }
       callbacks.onChangeTab(nextTab);
@@ -221,6 +224,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
               onContextBack={callbacks.onContextBack}
               onContextForward={callbacks.onContextForward}
               onContextJumpIndex={callbacks.onContextJumpIndex}
+              onCloseContextIndex={callbacks.onCloseContextIndex}
               onClearContext={callbacks.onClearContext}
               onCopyInline={handleCopyInline}
               onOpenContextMenu={callbacks.onOpenContextMenu}
@@ -265,7 +269,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
           {showTabBar ? (
             <div className="emde-inspector-tabs" role="tablist" aria-label="工程分屏切换">
               {resolved.visibleTabs.map((tab) => {
-                const isActive = resolved.mode === "tab" && resolved.tab === tab.id;
+                const isActive =
+                  (resolved.mode === "tab" && resolved.tab === tab.id) ||
+                  (resolved.mode === "selection" && tab.id === "inspector");
                 return (
                   <button
                     key={tab.id}

@@ -1,6 +1,6 @@
 use super::{
     extract_declarator_ident, is_function_declarator, node_line_range, node_text,
-    symbol_name_and_kind,
+    symbol_kind_for_target, symbol_name_and_kind,
 };
 use crate::{with_parser, SupportedLang};
 use tree_sitter::Node;
@@ -132,6 +132,10 @@ pub fn enrich_definition_span(
                 return (full_name, "field".to_string(), line_1based, line_1based);
             }
             "type_definition" => {
+                if let Some(kind) = symbol_kind_for_target(cur, bytes, symbol_name) {
+                    let (s, e) = node_line_range(cur);
+                    return (symbol_name.to_string(), kind.to_string(), s, e);
+                }
                 if let Some((name, kind)) = symbol_name_and_kind(cur, bytes) {
                     let (s, e) = node_line_range(cur);
                     return (name.to_string(), kind.to_string(), s, e);
@@ -256,12 +260,12 @@ fn decl_declares_name(decl_node: Node, source: &[u8], target_name: &str) -> bool
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct LocalDeclInfo {
-    pub(super) name: String,
-    pub(super) line_1based: usize,
-    pub(super) type_name: Option<String>,
-    pub(super) signature: String,
-    pub(super) kind: &'static str, // "parameter" | "local"
+pub(crate) struct LocalDeclInfo {
+    pub(crate) name: String,
+    pub(crate) line_1based: usize,
+    pub(crate) type_name: Option<String>,
+    pub(crate) signature: String,
+    pub(crate) kind: &'static str, // "parameter" | "local"
 }
 
 /// Walk enclosing lexical scopes (compound blocks -> for loops -> function parameters) from `cursor_node`
@@ -415,16 +419,65 @@ fn find_first_ast_decl(node: Node, source: &[u8], var_name: &str) -> Option<Loca
 }
 
 /// AST-exact cursor context inside C/C++ code.
-pub(super) struct CursorAstContext {
+pub(crate) struct CursorAstContext {
     /// True ONLY when cursor is on the right-hand `field_identifier` of `expr->field` / `expr.field`.
-    pub(super) is_field_access: bool,
+    pub(crate) is_field_access: bool,
     /// When `is_field_access`, the inferred struct type name of the receiver (if resolvable in local AST).
-    pub(super) receiver_struct_type: Option<String>,
+    pub(crate) receiver_struct_type: Option<String>,
+    /// When `is_field_access`, the base receiver identifier (e.g. `Key` in `Key[i].Hold`), used to
+    /// resolve file-scope global variable types when the receiver isn't a local/parameter.
+    pub(crate) receiver_ident: Option<String>,
     /// True if cursor is directly inside a local/parameter declaration for `symbol_name`.
-    pub(super) local_decl: Option<LocalDeclInfo>,
+    pub(crate) local_decl: Option<LocalDeclInfo>,
 }
 
-pub(super) fn inspect_cursor_ast_context(
+/// Infer the non-builtin C/C++ type name of a file-scope global variable declaration
+/// (e.g. `volatile Key_t Key[4];` or `extern volatile Key_t Key[4];` -> `Some("Key_t")`).
+pub(crate) fn find_file_scope_var_type(
+    source: &str,
+    lang_alias: &str,
+    var_name: &str,
+) -> Option<String> {
+    if !source.contains(var_name) {
+        return None;
+    }
+    let lang = SupportedLang::from_alias(lang_alias).unwrap_or(SupportedLang::C);
+    let tree = with_parser(lang, |parser| parser.parse(source, None)).flatten()?;
+    let bytes = source.as_bytes();
+
+    fn walk_top(node: Node, bytes: &[u8], var_name: &str) -> Option<String> {
+        match node.kind() {
+            "declaration" => {
+                if decl_declares_name(node, bytes, var_name) {
+                    return extract_ast_type_name(node, bytes)
+                        .filter(|t| !is_builtin_c_type(t.as_str()));
+                }
+                None
+            }
+            "translation_unit"
+            | "preproc_ifdef"
+            | "preproc_if"
+            | "preproc_else"
+            | "preproc_elif"
+            | "linkage_specification"
+            | "namespace_definition"
+            | "declaration_list" => {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    if let Some(ty) = walk_top(ch, bytes, var_name) {
+                        return Some(ty);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    walk_top(tree.root_node(), bytes, var_name)
+}
+
+pub(crate) fn inspect_cursor_ast_context(
     code: &str,
     lang_alias: &str,
     symbol_name: &str,
@@ -438,6 +491,7 @@ pub(super) fn inspect_cursor_ast_context(
 
     let mut is_field_access = false;
     let mut receiver_struct_type: Option<String> = None;
+    let mut receiver_ident: Option<String> = None;
 
     let cursor_row0 = cursor_line.map(|l| l.saturating_sub(1));
     let cursor_byte_col0 = match (cursor_line, cursor_col) {
@@ -467,6 +521,7 @@ pub(super) fn inspect_cursor_ast_context(
                                         .type_name
                                         .filter(|t| !is_builtin_c_type(t.as_str()));
                                 }
+                                receiver_ident = Some(recv);
                             }
                         }
                     } else {
@@ -518,6 +573,7 @@ pub(super) fn inspect_cursor_ast_context(
     Some(CursorAstContext {
         is_field_access,
         receiver_struct_type,
+        receiver_ident,
         local_decl,
     })
 }

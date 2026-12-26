@@ -19,7 +19,10 @@ import {
   resolveImageDarkMode,
   subscribeMediaDarkAdapt,
 } from "@/utils/darkMediaAdapt";
+import { AnnotationEmbedNodeView } from "@/viewers/AnnotationEmbedNodeView";
 import { DiagramEmbedNodeView } from "@/viewers/DiagramEmbedNodeView";
+import type { AnnotationStudioRequest } from "@/layout/AnnotationStudioModal";
+import type { LightboxSvgDiagram } from "@/layout/ImageLightbox";
 import { MathNodeView } from "@/viewers/MathNodeView";
 import { FrontmatterNodeView, HtmlCommentNodeView } from "@/viewers/MetadataNodeView";
 import { parseImageFragment } from "./markdownRoundtrip";
@@ -44,8 +47,12 @@ export interface EmdeNodeViewDeps {
   ) => Promise<void>;
   onOpenContextMenu: (x: number, y: number, items: ContextMenuEntry[]) => void;
   onOpenAsciiDiagram?: (code: string, title?: string) => void;
+  onOpenSvgDiagram?: (diagram: LightboxSvgDiagram) => void;
   onOpenSymbolContext?: (loc: SymbolLocation, macroEval: MacroEvalResult | null) => void;
   onOpenStructLayout?: (sel: InspectorSelection) => void;
+  onOpenAnnotationStudio?: (req: AnnotationStudioRequest) => void;
+  onTrackSymbol?: (symbolName: string) => void;
+  onInspectSvdReg?: (regQuery: string) => void;
   onAnchorSynced?: (label: string) => void;
 }
 
@@ -68,6 +75,7 @@ export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, Node
         onExtractDiagram: (pos, lang, code, png) => deps.onExtractDiagram(pos, lang, code, png),
         onOpenContextMenu: (x, y, items) => deps.onOpenContextMenu(x, y, items),
         onOpenAsciiDiagram: deps.onOpenAsciiDiagram,
+        onOpenSvgDiagram: deps.onOpenSvgDiagram,
         onOpenSymbolContext: (loc, macro) => deps.onOpenSymbolContext?.(loc, macro),
         onOpenStructLayout: (sel) => deps.onOpenStructLayout?.(sel),
         onAnchorSynced: (label) => deps.onAnchorSynced?.(label),
@@ -78,6 +86,8 @@ export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, Node
       const img = document.createElement("img");
       img.className = "emde-inline-image";
       img.draggable = false;
+      img.loading = "lazy";
+      img.decoding = "async";
       let currentRaw = "";
       let currentResolved = "";
       let currentAdaptKey = "";
@@ -138,8 +148,20 @@ export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, Node
         },
       };
     },
-    diagram_embed: (node, v, getPos) =>
-      new DiagramEmbedNodeView(node, v, getPos, {
+    diagram_embed: (node, v, getPos) => {
+      const route = parseImageFragment(String(node.attrs.src || ""));
+      if (route.kind === "annotation") {
+        return new AnnotationEmbedNodeView(node, v, getPos, {
+          getCurrentDocPath: deps.getDocKey,
+          getTheme: deps.getTheme,
+          onSelectInspector: (sel) => deps.onSelectInspector(sel),
+          onOpenAnnotationStudio: deps.onOpenAnnotationStudio,
+          onTrackSymbol: deps.onTrackSymbol,
+          onInspectSvdReg: deps.onInspectSvdReg,
+          onOpenContextMenu: (x, y, items) => deps.onOpenContextMenu(x, y, items),
+        });
+      }
+      return new DiagramEmbedNodeView(node, v, getPos, {
         getCurrentDocPath: deps.getDocKey,
         getTheme: deps.getTheme,
         onSelectInspector: (sel) => deps.onSelectInspector(sel),
@@ -154,6 +176,7 @@ export function createEmdeNodeViews(deps: EmdeNodeViewDeps): Record<string, Node
           const tr = closeHistory(v.state.tr.replaceWith(pos, pos + target.nodeSize, codeNode));
           v.dispatch(tr);
         },
-      }),
+      });
+    },
   };
 }

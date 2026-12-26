@@ -1,5 +1,6 @@
 mod commands;
-mod state;
+pub mod hw_service;
+pub mod state;
 
 use commands::{code, desktop, document, hardware, platform, workspace};
 use emde_core::fs::resolve_within_roots;
@@ -187,61 +188,82 @@ pub fn run() {
                 _ => {}
             }
         })
-        .register_uri_scheme_protocol("emde-asset", |ctx, request| {
-            let state = ctx.app_handle().state::<AppState>();
-            let raw_path = request.uri().path().trim_start_matches('/');
-            let decoded = percent_decode(raw_path);
+        .register_asynchronous_uri_scheme_protocol("emde-asset", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let raw_path = request.uri().path().trim_start_matches('/').to_string();
+            let range_header = request
+                .headers()
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
 
-            let Some(resolved) = resolve_authorized_asset(&state, &decoded) else {
-                return build_empty_response(StatusCode::NOT_FOUND);
-            };
-            let mime = guess_mime(&resolved);
-
-            let Ok(meta) = std::fs::metadata(&resolved) else {
-                return build_empty_response(StatusCode::NOT_FOUND);
-            };
-            let total = meta.len();
-
-            if let Some(range_val) = request.headers().get(RANGE).and_then(|v| v.to_str().ok()) {
-                let Some((start, end)) = parse_byte_range(range_val, total) else {
-                    return Response::builder()
-                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                        .header(CONTENT_RANGE, format!("bytes */{total}"))
-                        .body(Vec::new())
-                        .unwrap_or_else(|_| build_empty_response(StatusCode::RANGE_NOT_SATISFIABLE));
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = app.state::<AppState>();
+                let decoded = percent_decode(&raw_path);
+                let Some(resolved) = resolve_authorized_asset(&state, &decoded) else {
+                    responder.respond(build_empty_response(StatusCode::NOT_FOUND));
+                    return;
                 };
-                let slice_len = (end - start + 1) as usize;
-                let mut file = match File::open(&resolved) {
-                    Ok(f) => f,
-                    Err(_) => return build_empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+                let mime = guess_mime(&resolved);
+                let Ok(meta) = std::fs::metadata(&resolved) else {
+                    responder.respond(build_empty_response(StatusCode::NOT_FOUND));
+                    return;
                 };
-                if file.seek(SeekFrom::Start(start)).is_err() {
-                    return build_empty_response(StatusCode::INTERNAL_SERVER_ERROR);
-                }
-                let mut buf = Vec::with_capacity(slice_len);
-                if file.take(slice_len as u64).read_to_end(&mut buf).is_err() {
-                    return build_empty_response(StatusCode::INTERNAL_SERVER_ERROR);
-                }
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(CONTENT_TYPE, mime)
-                    .header(ACCEPT_RANGES, "bytes")
-                    .header(CONTENT_LENGTH, buf.len().to_string())
-                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
-                    .body(buf)
-                    .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR));
-            }
+                let total = meta.len();
 
-            match std::fs::read(&resolved) {
-                Ok(bytes) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, mime)
-                    .header(ACCEPT_RANGES, "bytes")
-                    .header(CONTENT_LENGTH, bytes.len().to_string())
-                    .body(bytes)
-                    .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
-                Err(_) => build_empty_response(StatusCode::INTERNAL_SERVER_ERROR),
-            }
+                if let Some(ref range_val) = range_header {
+                    let Some((start, end)) = parse_byte_range(range_val, total) else {
+                        let resp = Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(CONTENT_RANGE, format!("bytes */{total}"))
+                            .body(Vec::new())
+                            .unwrap_or_else(|_| {
+                                build_empty_response(StatusCode::RANGE_NOT_SATISFIABLE)
+                            });
+                        responder.respond(resp);
+                        return;
+                    };
+                    let slice_len = (end - start + 1) as usize;
+                    let mut file = match File::open(&resolved) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            responder.respond(build_empty_response(StatusCode::INTERNAL_SERVER_ERROR));
+                            return;
+                        }
+                    };
+                    if file.seek(SeekFrom::Start(start)).is_err() {
+                        responder.respond(build_empty_response(StatusCode::INTERNAL_SERVER_ERROR));
+                        return;
+                    }
+                    let mut buf = Vec::with_capacity(slice_len);
+                    if file.take(slice_len as u64).read_to_end(&mut buf).is_err() {
+                        responder.respond(build_empty_response(StatusCode::INTERNAL_SERVER_ERROR));
+                        return;
+                    }
+                    let resp = Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_TYPE, mime)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(CONTENT_LENGTH, buf.len().to_string())
+                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                        .body(buf)
+                        .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR));
+                    responder.respond(resp);
+                    return;
+                }
+
+                let resp = match std::fs::read(&resolved) {
+                    Ok(bytes) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, mime)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(CONTENT_LENGTH, bytes.len().to_string())
+                        .body(bytes)
+                        .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
+                    Err(_) => build_empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+                };
+                responder.respond(resp);
+            });
         })
         .invoke_handler(tauri::generate_handler![
             workspace::open_workspace,
@@ -274,6 +296,22 @@ pub fn run() {
             hardware::open_binary_source,
             hardware::read_binary_slice,
             hardware::close_binary_source,
+            hardware::analyze_hex_block,
+            hardware::analyze_hex_diff,
+            hardware::inspect_hex_selection,
+            hardware::ensure_svd_index,
+            hardware::mount_svd_file,
+            hardware::set_active_svd_chip,
+            hardware::list_svd_chips,
+            hardware::list_svd_peripherals,
+            hardware::lookup_svd_register,
+            hardware::analyze_reg_block,
+            hardware::analyze_reg_diff,
+            hardware::load_annotation_sidecar,
+            hardware::create_annotation_for_image,
+            hardware::save_annotation_sidecar,
+            hardware::generate_agent_rules,
+            hardware::export_interactive_html,
             document::check_doc_anchors,
             document::compute_text_diff,
             document::apply_text_hunks,
@@ -320,6 +358,9 @@ pub fn run() {
                     g.clear();
                 };
                 if let Ok(mut g) = state.svd_index.lock() {
+                    g.clear();
+                };
+                if let Ok(mut g) = state.svd_registry.write() {
                     g.clear();
                 };
             }
