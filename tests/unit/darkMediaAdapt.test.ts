@@ -2,13 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import {
   clearMediaDarkOverrides,
   getMediaDarkOverride,
+  hashDarkHint,
   isSvgAssetUrl,
   makeMediaAdaptKey,
   resolveImageDarkMode,
+  resolveImageThemeVisibility,
   setMediaDarkOverride,
   shouldAutoAdaptSandboxInDark,
   subscribeMediaDarkAdapt,
 } from "@/utils/darkMediaAdapt";
+import { deriveThemeVariantCandidates, shouldSkipAutoVariantProbe } from "@/utils/themeImageNaming";
 import { buildSandboxedSrcdoc, patchSandboxMonospaceCjkFallback } from "@/viewers/htmlSandboxUtils";
 
 describe("Dark-mode HTML/SVG sandbox & image adaptation (Scheme C)", () => {
@@ -103,5 +106,56 @@ describe("Dark-mode HTML/SVG sandbox & image adaptation (Scheme C)", () => {
 
     unsub();
     clearMediaDarkOverrides();
+  });
+
+  it("parses GitHub-compatible theme visibility fragments and keeps native dark variants un-inverted", () => {
+    expect(resolveImageThemeVisibility("assets/arch.svg#gh-dark-mode-only")).toBe("dark-only");
+    expect(resolveImageThemeVisibility("assets/arch.svg#gh-light-mode-only")).toBe("light-only");
+    expect(resolveImageThemeVisibility("assets/arch.svg#dark-only")).toBe("dark-only");
+    expect(resolveImageThemeVisibility("assets/arch.svg#light-only")).toBe("light-only");
+    expect(resolveImageThemeVisibility("assets/arch.svg#GH-Dark-Mode-Only&foo=1")).toBe("dark-only");
+    expect(resolveImageThemeVisibility("assets/arch.svg#no-invert")).toBeNull();
+    expect(resolveImageThemeVisibility("assets/arch.svg")).toBeNull();
+
+    expect(hashDarkHint("assets/arch_dark.svg#gh-dark-mode-only")).toBe("original");
+    expect(resolveImageDarkMode("assets/arch_dark.svg#gh-dark-mode-only")).toBe("original");
+    expect(resolveImageDarkMode("assets/arch.svg", undefined, undefined, true)).toBe("original");
+    // Explicit manual override still wins over auto native-dark default
+    expect(resolveImageDarkMode("assets/arch.svg", undefined, "invert", true)).toBe("invert");
+  });
+
+  it("derives sibling suffix candidates across neutral, _light/-light/.light, and _dark/-dark/.dark naming", () => {
+    expect(deriveThemeVariantCandidates("assets/arch.svg")).toEqual({
+      selfRole: "neutral",
+      darkCandidates: ["assets/arch_dark.svg", "assets/arch-dark.svg", "assets/arch.dark.svg"],
+      lightCandidates: [],
+    });
+
+    expect(deriveThemeVariantCandidates("../img/bus-light.png")).toEqual({
+      selfRole: "light",
+      darkCandidates: ["../img/bus-dark.png", "../img/bus_dark.png", "../img/bus.dark.png"],
+      lightCandidates: [],
+    });
+
+    expect(deriveThemeVariantCandidates("img/bus.dark.SVG")).toEqual({
+      selfRole: "dark",
+      darkCandidates: [],
+      lightCandidates: [
+        "img/bus.light.SVG",
+        "img/bus_light.SVG",
+        "img/bus-light.SVG",
+        "img/bus.SVG",
+      ],
+    });
+
+    expect(deriveThemeVariantCandidates("https://example.com/arch.svg")).toBeNull();
+    expect(deriveThemeVariantCandidates("datasheets/stm32.pdf")).toBeNull();
+
+    expect(shouldSkipAutoVariantProbe("assets/arch.svg")).toBe(false);
+    expect(shouldSkipAutoVariantProbe("assets/arch.svg#gh-light-mode-only")).toBe(true);
+    expect(shouldSkipAutoVariantProbe("assets/arch.svg#gh-dark-mode-only")).toBe(true);
+    expect(shouldSkipAutoVariantProbe("assets/arch.svg#no-invert")).toBe(true);
+    expect(shouldSkipAutoVariantProbe("https://example.com/arch.svg")).toBe(true);
+    expect(shouldSkipAutoVariantProbe("data:image/svg+xml;utf8,<svg/>")).toBe(true);
   });
 });

@@ -4,13 +4,21 @@ pub mod state;
 
 use commands::{code, desktop, document, hardware, platform, workspace};
 use emde_core::fs::resolve_within_roots;
-use state::{collect_allowed_roots, current_root, AppState};
+use state::{
+    authorize_external_file, collect_allowed_roots, current_root, load_authorized_external_files,
+    AppState,
+};
+
+const MAX_NON_RANGE_ASSET_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety ceiling for non-Range emde-asset:// reads
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::http::{
-    header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
+    header::{
+        ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_LENGTH,
+        CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    },
     Response, StatusCode,
 };
 use tauri::{Emitter, Manager, WindowEvent};
@@ -35,6 +43,8 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("json") => "application/json; charset=utf-8",
         Some("wasm") => "application/wasm",
         Some("pdf") => "application/pdf",
+        Some("epro") | Some("epro2") | Some("zip") => "application/zip",
+        Some("enet") => "application/json; charset=utf-8",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
@@ -119,6 +129,12 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let cwd_path = PathBuf::from(&cwd);
             let targets = desktop::parse_launch_args(args.iter().skip(1), Some(&cwd_path));
+            let state = app.state::<AppState>();
+            for t in &targets {
+                if t.kind == "file" {
+                    authorize_external_file(Some(app), &state, Path::new(&t.abs_path));
+                }
+            }
 
             if let Some(win) = app.get_webview_window("main") {
                 if !targets.is_empty() {
@@ -140,12 +156,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .setup(|app| {
+            let state = app.state::<AppState>();
+            load_authorized_external_files(app.handle(), &state);
+
             // Capture CLI arguments passed on initial launch (double-clicking .md, right-click menu, terminal)
             let cwd = std::env::current_dir().ok();
             let startup_args: Vec<String> = std::env::args().skip(1).collect();
             let startup_targets = desktop::parse_launch_args(&startup_args, cwd.as_deref());
             if !startup_targets.is_empty() {
-                if let Ok(mut pending) = app.state::<AppState>().pending_launch_targets.lock() {
+                for t in &startup_targets {
+                    if t.kind == "file" {
+                        authorize_external_file(Some(app.handle()), &state, Path::new(&t.abs_path));
+                    }
+                }
+                if let Ok(mut pending) = state.pending_launch_targets.lock() {
                     *pending = startup_targets;
                 }
             }
@@ -177,6 +201,13 @@ pub fn run() {
                     let app = window.app_handle();
                     if let Some(win) = app.get_webview_window("main") {
                         desktop::schedule_window_geometry_save(app, &win);
+                    }
+                }
+                WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    let app = window.app_handle();
+                    let state = app.state::<AppState>();
+                    for p in paths {
+                        authorize_external_file(Some(app), &state, p);
                     }
                 }
                 WindowEvent::CloseRequested { .. } => {
@@ -244,6 +275,11 @@ pub fn run() {
                         .status(StatusCode::PARTIAL_CONTENT)
                         .header(CONTENT_TYPE, mime)
                         .header(ACCEPT_RANGES, "bytes")
+                        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(
+                            ACCESS_CONTROL_EXPOSE_HEADERS,
+                            "Accept-Ranges, Content-Range, Content-Length",
+                        )
                         .header(CONTENT_LENGTH, buf.len().to_string())
                         .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
                         .body(buf)
@@ -252,11 +288,21 @@ pub fn run() {
                     return;
                 }
 
+                if total > MAX_NON_RANGE_ASSET_BYTES {
+                    responder.respond(build_empty_response(StatusCode::PAYLOAD_TOO_LARGE));
+                    return;
+                }
+
                 let resp = match std::fs::read(&resolved) {
                     Ok(bytes) => Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, mime)
                         .header(ACCEPT_RANGES, "bytes")
+                        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(
+                            ACCESS_CONTROL_EXPOSE_HEADERS,
+                            "Accept-Ranges, Content-Range, Content-Length",
+                        )
                         .header(CONTENT_LENGTH, bytes.len().to_string())
                         .body(bytes)
                         .unwrap_or_else(|_| build_empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
@@ -307,6 +353,16 @@ pub fn run() {
             hardware::lookup_svd_register,
             hardware::analyze_reg_block,
             hardware::analyze_reg_diff,
+            hardware::analyze_memmap_block,
+            hardware::analyze_calc_block,
+            hardware::ensure_eda_index,
+            hardware::list_eda_projects,
+            hardware::get_eda_project_overview,
+            hardware::lookup_eda_component,
+            hardware::lookup_eda_net,
+            hardware::search_eda_symbols,
+            hardware::search_svd_registers,
+            hardware::save_eda_fallback_png,
             hardware::load_annotation_sidecar,
             hardware::create_annotation_for_image,
             hardware::save_annotation_sidecar,
@@ -331,6 +387,12 @@ pub fn run() {
             platform::set_window_theme,
             desktop::take_pending_launch_targets,
             desktop::inspect_launch_path,
+            desktop::pick_workspace_dialog,
+            desktop::pick_open_file_dialog,
+            desktop::pick_save_file_dialog,
+            desktop::pick_image_file_dialog,
+            desktop::pick_svd_file_dialog,
+            desktop::pick_save_html_dialog,
             desktop::set_window_title,
             desktop::toggle_window_fullscreen,
             desktop::reveal_in_explorer,
@@ -361,6 +423,9 @@ pub fn run() {
                     g.clear();
                 };
                 if let Ok(mut g) = state.svd_registry.write() {
+                    g.clear();
+                };
+                if let Ok(mut g) = state.eda_registry.write() {
                     g.clear();
                 };
             }

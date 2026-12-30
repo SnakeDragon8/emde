@@ -421,6 +421,54 @@ interface StackedDimEdge extends ParsedEdge {
   lblW: number;
 }
 
+interface WdRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface PlacedCrossEdge {
+  edge: ParsedEdge;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  mx: number;
+  my: number;
+  isCurved: boolean;
+  isBidi: boolean;
+  labelBox?: WdRect;
+  anchorPt?: { x: number; y: number };
+}
+
+function wdRectOverlapArea(a: WdRect, b: WdRect, pad = 0): number {
+  const xOverlap = Math.min(a.x + a.w + pad, b.x + b.w) - Math.max(a.x - pad, b.x);
+  if (xOverlap <= 0) return 0;
+  const yOverlap = Math.min(a.y + a.h + pad, b.y + b.h) - Math.max(a.y - pad, b.y);
+  if (yOverlap <= 0) return 0;
+  return xOverlap * yOverlap;
+}
+
+function sampleCrossEdge(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  mx: number,
+  isCurved: boolean,
+  t: number
+): { x: number; y: number } {
+  if (!isCurved) {
+    return { x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t };
+  }
+  const u = 1 - t;
+  // Cubic Bezier with control points (mx, y1) and (mx, y2)
+  const x = u * u * u * x1 + 3 * u * u * t * mx + 3 * u * t * t * mx + t * t * t * x2;
+  const y = u * u * u * y1 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y2;
+  return { x, y };
+}
+
 /**
  * Render a WaveJSON document string into a theme-adaptive inline SVG + plot geometry.
  */
@@ -431,7 +479,7 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
   }
   const rows = flattenSignals(doc.signal ?? []);
   if (rows.length === 0) {
-    throw new Error("WaveJSON 缺少有效的 `signal` 或 `reg` 定义");
+    throw new Error("WaveJSON 缺少有效的 signal 或 reg 定义");
   }
 
   const uid = idSuffix ? `${hashId(rawCode)}-${idSuffix}` : hashId(rawCode);
@@ -465,8 +513,8 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
   }
   const stepW = baseStepW;
 
-  const rowH = 40;
-  const waveTopPad = 9;
+  const rowH = 42;
+  const waveTopPad = 10;
   const waveH = 22;
 
   // Record exact transition-edge anchor coordinates for named `node` markers
@@ -488,7 +536,7 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
   const sameRowDims: StackedDimEdge[] = [];
   const crossRowEdges: ParsedEdge[] = [];
   const rowExtraTop = new Array<number>(rows.length).fill(0);
-  const DIM_LANE_H = 24;
+  const DIM_LANE_H = 26;
 
   if (Array.isArray(doc.edge)) {
     const byRow = new Map<number, ParsedEdge[]>();
@@ -515,7 +563,7 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
       for (const e of list) {
         const xL = Math.min(e.from.x, e.to.x);
         const xR = Math.max(e.from.x, e.to.x);
-        const lblW = e.label ? Math.round(measureVisualCols(e.label) * 6.8 + 18) : 0;
+        const lblW = e.label ? Math.round(measureVisualCols(e.label) * 6.8 + 14) : 0;
         const mid = (xL + xR) / 2;
         const boxL = Math.min(xL, mid - lblW / 2) - 8;
         const boxR = Math.max(xR, mid + lblW / 2) + 8;
@@ -530,7 +578,19 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
         lanes[chosen].push({ l: boxL, r: boxR });
         sameRowDims.push({ ...e, row: rIdx, lane: chosen, xL, xR, lblW });
       }
-      rowExtraTop[rIdx] = lanes.length * DIM_LANE_H + 8;
+      rowExtraTop[rIdx] = lanes.length * DIM_LANE_H + 12;
+    }
+
+    // Reserve breathing corridor for adjacent cross-row labeled edges so they never crush into same-row callouts
+    const crossCorridorAdded = new Set<number>();
+    for (const e of crossRowEdges) {
+      if (!e.label) continue;
+      const lower = Math.max(e.from.row, e.to.row);
+      const upper = Math.min(e.from.row, e.to.row);
+      if (lower === upper + 1 && !crossCorridorAdded.has(lower)) {
+        crossCorridorAdded.add(lower);
+        rowExtraTop[lower] = rowExtraTop[lower] > 0 ? rowExtraTop[lower] + 22 : 24;
+      }
     }
   }
 
@@ -555,7 +615,161 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
   const footTextH = hasFootText ? 28 : 0;
   const bottomPad = footTickH + footTextH > 0 ? 4 : 8;
 
-  const width = Math.round(labelW + maxSteps * stepW + 24);
+  const baseWidth = Math.round(labelW + maxSteps * stepW + 24);
+
+  // Unified 2D collision layout across same-row dimensions, waveform bands, and cross-row labels
+  const occupiedLabelRects: WdRect[] = [];
+  let maxRightEdge = baseWidth;
+
+  for (const dim of sameRowDims) {
+    const waveTopY = rowY[dim.row] + waveTopPad;
+    const barY = waveTopY - 10 - dim.lane * DIM_LANE_H;
+    const mid = (dim.xL + dim.xR) / 2;
+    const boxW = dim.label ? Math.max(24, dim.lblW) : Math.max(12, dim.xR - dim.xL);
+    const rect: WdRect = {
+      x: mid - boxW / 2,
+      y: barY - 18,
+      w: boxW,
+      h: 22,
+    };
+    occupiedLabelRects.push(rect);
+    if (rect.x + rect.w + 14 > maxRightEdge) {
+      maxRightEdge = Math.ceil(rect.x + rect.w + 14);
+    }
+  }
+
+  const waveBandRects: WdRect[] = rows.map((_, rIdx) => ({
+    x: labelW - 2,
+    y: rowY[rIdx] + waveTopPad - 3,
+    w: maxSteps * stepW + 4,
+    h: waveH + 6,
+  }));
+
+  const placedCrossEdges: PlacedCrossEdge[] = [];
+  for (const e of crossRowEdges) {
+    const y1 = rowY[e.from.row] + waveTopPad + waveH / 2;
+    const y2 = rowY[e.to.row] + waveTopPad + waveH / 2;
+    const dirX = Math.sign(e.to.x - e.from.x);
+    const x1 = e.from.x + dirX * 1.5;
+    const x2 = e.to.x - dirX * 2.5;
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    const isCurved = e.op.includes("~");
+    const isBidi = e.op.startsWith("<");
+
+    let labelBox: WdRect | undefined;
+    let anchorPt: { x: number; y: number } | undefined;
+
+    if (e.label) {
+      const boxW = Math.max(28, Math.round(measureVisualCols(e.label) * 6.8 + 16));
+      const boxH = 20;
+      const upper = Math.min(e.from.row, e.to.row);
+      const lower = Math.max(e.from.row, e.to.row);
+      const gapTop = rowY[upper] + waveTopPad + waveH + 4;
+      const gapBot = rowY[lower] + waveTopPad - 4;
+      const gapMidY = (gapTop + gapBot) / 2;
+
+      const candidates: Array<{ cx: number; cy: number; anchor: { x: number; y: number } }> = [];
+      const sampleTs = [0.5, 0.64, 0.36, 0.78, 0.22];
+      for (const t of sampleTs) {
+        const pt = sampleCrossEdge(x1, y1, x2, y2, mx, isCurved, t);
+        candidates.push({ cx: pt.x, cy: pt.y, anchor: pt });
+        candidates.push({ cx: pt.x, cy: pt.y - 16, anchor: pt });
+        candidates.push({ cx: pt.x, cy: pt.y + 16, anchor: pt });
+        candidates.push({ cx: pt.x + boxW / 2 + 12, cy: pt.y, anchor: pt });
+        candidates.push({ cx: pt.x - boxW / 2 - 12, cy: pt.y, anchor: pt });
+      }
+      // Clean corridor candidates centered in the inter-row whitespace band
+      if (gapBot - gapTop >= boxH + 4) {
+        const midCurvePt = sampleCrossEdge(x1, y1, x2, y2, mx, isCurved, 0.5);
+        const rightX = Math.max(x1, x2);
+        const leftX = Math.min(x1, x2);
+        for (const cx of [
+          mx,
+          mx + boxW * 0.35,
+          rightX + boxW * 0.25,
+          mx - boxW * 0.35,
+          leftX - boxW * 0.25,
+          rightX + boxW / 2 + 10,
+        ]) {
+          candidates.push({ cx, cy: gapTop + boxH / 2 + 3, anchor: midCurvePt });
+          candidates.push({ cx, cy: gapMidY, anchor: midCurvePt });
+          candidates.push({ cx, cy: gapBot - boxH / 2 - 3, anchor: midCurvePt });
+        }
+      }
+
+      let bestRect: WdRect | null = null;
+      let bestAnchor = { x: mx, y: my };
+      let bestScore = Number.POSITIVE_INFINITY;
+
+      for (const cand of candidates) {
+        const rx = cand.cx - boxW / 2;
+        const ry = cand.cy - boxH / 2;
+        const rect: WdRect = { x: rx, y: ry, w: boxW, h: boxH };
+        let score = 0;
+
+        if (ry < plotTop + 2 || ry + boxH > plotBottom - 2) {
+          score += 9000;
+        }
+        if (rx < labelW + 4) {
+          score += 9000 + (labelW + 4 - rx) * 20;
+        }
+        const rightOver = rx + boxW - (baseWidth - 10);
+        if (rightOver > 0) {
+          score += rightOver <= 120 ? 120 + rightOver * 1.5 : 5000 + rightOver * 20;
+        }
+
+        for (const occ of occupiedLabelRects) {
+          const area = wdRectOverlapArea(rect, occ, 5);
+          if (area > 0) {
+            score += 20000 + area * 5;
+          }
+        }
+        for (const band of waveBandRects) {
+          const area = wdRectOverlapArea(rect, band, 2);
+          if (area > 0) {
+            score += 3000 + area * 3;
+          }
+        }
+
+        const dist = Math.hypot(cand.cx - cand.anchor.x, cand.cy - cand.anchor.y);
+        score += dist * 0.6;
+        // Gentle preference for keeping label close to the curve midpoint
+        score += Math.hypot(cand.cx - mx, cand.cy - my) * 0.2;
+
+        if (score < bestScore) {
+          bestScore = score;
+          bestRect = rect;
+          bestAnchor = cand.anchor;
+        }
+      }
+
+      if (bestRect) {
+        labelBox = bestRect;
+        anchorPt = bestAnchor;
+        occupiedLabelRects.push(bestRect);
+        if (bestRect.x + bestRect.w + 16 > maxRightEdge) {
+          maxRightEdge = Math.ceil(bestRect.x + bestRect.w + 16);
+        }
+      }
+    }
+
+    placedCrossEdges.push({
+      edge: e,
+      x1,
+      y1,
+      x2,
+      y2,
+      mx,
+      my,
+      isCurved,
+      isBidi,
+      labelBox,
+      anchorPt,
+    });
+  }
+
+  const width = maxRightEdge;
   const height = Math.round(plotBottom + footTickH + footTextH + bottomPad);
 
   const parts: string[] = [];
@@ -783,67 +997,66 @@ export function renderWaveDromDiagram(rawCode: string, idSuffix = ""): RenderedW
     }
   });
 
-  // Render stacked same-row engineering dimension callouts (Scheme C capsule labels)
+  // Render stacked same-row engineering dimension callouts (lightweight ruler + clean text above line)
   for (const dim of sameRowDims) {
     const waveTopY = rowY[dim.row] + waveTopPad;
-    const dimY = waveTopY - 14 - dim.lane * DIM_LANE_H;
+    const barY = waveTopY - 10 - dim.lane * DIM_LANE_H;
     const xL = dim.xL;
     const xR = dim.xR;
     const mid = (xL + xR) / 2;
-    const spanPx = xR - xL;
 
     // Witness tick lines dropping cleanly to exact transition edges
     parts.push(
-      `<line x1="${xL}" y1="${dimY - 3}" x2="${xL}" y2="${waveTopY - 2}" stroke="var(--emde-wd-dim-witness)" stroke-dasharray="2 2" stroke-width="1"/>`
+      `<line x1="${xL}" y1="${barY - 3}" x2="${xL}" y2="${waveTopY - 2}" stroke="var(--emde-wd-dim-witness)" stroke-dasharray="2 2" stroke-width="1"/>`
     );
     parts.push(
-      `<line x1="${xR}" y1="${dimY - 3}" x2="${xR}" y2="${waveTopY - 2}" stroke="var(--emde-wd-dim-witness)" stroke-dasharray="2 2" stroke-width="1"/>`
+      `<line x1="${xR}" y1="${barY - 3}" x2="${xR}" y2="${waveTopY - 2}" stroke="var(--emde-wd-dim-witness)" stroke-dasharray="2 2" stroke-width="1"/>`
     );
 
-    // Draw dimension bar when span is wider than the pill or when there is no label
-    if (!dim.label || spanPx > dim.lblW + 14) {
-      parts.push(
-        `<line x1="${xL + 2}" y1="${dimY}" x2="${xR - 2}" y2="${dimY}" stroke="var(--emde-wd-dim-line)" stroke-width="1.2" marker-start="url(#${arrLId})" marker-end="url(#${arrRId})"/>`
-      );
-    }
+    // Always draw crisp double-headed ruler bar beneath the label so span endpoints stay unmistakable
+    parts.push(
+      `<line x1="${xL + 2}" y1="${barY}" x2="${xR - 2}" y2="${barY}" stroke="var(--emde-wd-dim-line)" stroke-width="1.2" marker-start="url(#${arrLId})" marker-end="url(#${arrRId})"/>`
+    );
 
     if (dim.label) {
       const boxW = Math.max(24, dim.lblW);
-      const boxH = 18;
+      const textY = barY - 6;
+      // Subtle canvas-matched halo behind text so dashed grid lines stay crisp and never strike through glyphs
       parts.push(
-        `<rect x="${mid - boxW / 2}" y="${dimY - boxH / 2}" width="${boxW}" height="${boxH}" rx="4" fill="var(--emde-wd-dim-pill-bg)" stroke="var(--emde-wd-dim-pill-border)" stroke-width="1"/>`
+        `<rect x="${mid - boxW / 2}" y="${textY - 11.5}" width="${boxW}" height="15" rx="3" fill="var(--emde-bg-code)" fill-opacity="0.92"/>`
       );
       parts.push(
-        `<text x="${mid}" y="${dimY + 4}" text-anchor="middle" class="emde-wd-edge-lbl">${escXml(dim.label)}</text>`
+        `<text x="${mid}" y="${textY}" text-anchor="middle" data-edge-kind="dim" class="emde-wd-edge-lbl">${escXml(dim.label)}</text>`
       );
     }
   }
 
-  // Render cross-row causal edges cleanly
-  for (const e of crossRowEdges) {
-    const y1 = rowY[e.from.row] + waveTopPad + waveH / 2;
-    const y2 = rowY[e.to.row] + waveTopPad + waveH / 2;
-    const x1 = e.from.x;
-    const x2 = e.to.x;
-    const mx = (x1 + x2) / 2;
-    const my = (y1 + y2) / 2;
-    const isCurved = e.op.includes("~");
-    const isBidi = e.op.startsWith("<");
+  // Render collision-free cross-row causal edges and soft callout tags
+  for (const item of placedCrossEdges) {
+    const { edge: e, x1, y1, x2, y2, mx, isCurved, isBidi, labelBox, anchorPt } = item;
     const pathD = isCurved
       ? `M ${x1} ${y1} C ${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`
       : `M ${x1} ${y1} L ${x2} ${y2}`;
     const startMarker = isBidi ? ` marker-start="url(#${arrLId})"` : "";
     parts.push(
-      `<path d="${pathD}" fill="none" stroke="var(--emde-wd-dim-line)" stroke-width="1.3"${startMarker} marker-end="url(#${arrRId})"/>`
+      `<path d="${pathD}" fill="none" stroke="var(--emde-wd-dim-line)" stroke-width="1.3" stroke-opacity="0.9"${startMarker} marker-end="url(#${arrRId})"/>`
     );
-    if (e.label) {
-      const boxW = Math.max(24, Math.round(measureVisualCols(e.label) * 6.8 + 16));
-      const boxH = 18;
+
+    if (e.label && labelBox) {
+      const lcx = labelBox.x + labelBox.w / 2;
+      const lcy = labelBox.y + labelBox.h / 2;
+      if (anchorPt && Math.hypot(lcx - anchorPt.x, lcy - anchorPt.y) > 18) {
+        const edgeX = Math.max(labelBox.x, Math.min(labelBox.x + labelBox.w, anchorPt.x));
+        const edgeY = Math.max(labelBox.y, Math.min(labelBox.y + labelBox.h, anchorPt.y));
+        parts.push(
+          `<line x1="${anchorPt.x.toFixed(1)}" y1="${anchorPt.y.toFixed(1)}" x2="${edgeX.toFixed(1)}" y2="${edgeY.toFixed(1)}" stroke="var(--emde-wd-dim-witness)" stroke-dasharray="2 2" stroke-width="1"/>`
+        );
+      }
       parts.push(
-        `<rect x="${mx - boxW / 2}" y="${my - boxH / 2}" width="${boxW}" height="${boxH}" rx="4" fill="var(--emde-wd-dim-pill-bg)" stroke="var(--emde-wd-dim-pill-border)" stroke-width="1"/>`
+        `<rect x="${labelBox.x.toFixed(1)}" y="${labelBox.y.toFixed(1)}" width="${labelBox.w}" height="${labelBox.h}" rx="5" fill="var(--emde-wd-dim-pill-bg)" stroke="var(--emde-wd-dim-pill-border)" stroke-width="1"/>`
       );
       parts.push(
-        `<text x="${mx}" y="${my + 4}" text-anchor="middle" class="emde-wd-edge-lbl">${escXml(e.label)}</text>`
+        `<text x="${lcx.toFixed(1)}" y="${(lcy + 4).toFixed(1)}" text-anchor="middle" data-edge-kind="causal" class="emde-wd-edge-lbl">${escXml(e.label)}</text>`
       );
     }
   }

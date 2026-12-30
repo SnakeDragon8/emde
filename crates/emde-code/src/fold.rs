@@ -1,4 +1,4 @@
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree, SupportedLang};
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
@@ -52,7 +52,7 @@ pub fn get_code_folds(language: &str, code: &str) -> Vec<FoldRange> {
     let Some(lang) = SupportedLang::from_alias(language) else {
         return Vec::new();
     };
-    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+    let Some(tree) = parse_tree(lang, code) else {
         return Vec::new();
     };
     extract_folds_from_tree(tree.root_node())

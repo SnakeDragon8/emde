@@ -55,8 +55,7 @@ export const emdeCodeTheme = EditorView.theme({
     borderRadius: "2px",
     background: "var(--emde-caret-color)",
     boxShadow: "0 0 8px rgba(var(--emde-caret-rgb), 0.36)",
-    transition:
-      "left 68ms cubic-bezier(0.22, 1, 0.36, 1), top 68ms cubic-bezier(0.22, 1, 0.36, 1), height 75ms ease, width 90ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease",
+    transition: "background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease",
   },
   ".cm-cursorLayer": {
     animation: "none",

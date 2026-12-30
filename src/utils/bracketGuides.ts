@@ -687,7 +687,8 @@ export function findActiveScope(
 export function buildDashedGuideStyle(
   guides: LineGuideSpec[],
   leftPadPx: number,
-  charWidthPx?: number
+  charWidthPx?: number,
+  maxHeightPx?: number
 ): { backgroundImage: string; backgroundPosition: string; backgroundSize: string; backgroundRepeat: string } | null {
   if (guides.length === 0) return null;
   const images: string[] = [];
@@ -695,6 +696,10 @@ export function buildDashedGuideStyle(
   const sizes: string[] = [];
   const repeats: string[] = [];
   const hasMeasuredWidth = typeof charWidthPx === "number" && Number.isFinite(charWidthPx) && charWidthPx > 0;
+  const heightSpec =
+    typeof maxHeightPx === "number" && Number.isFinite(maxHeightPx) && maxHeightPx > 0
+      ? `${Math.round(maxHeightPx)}px`
+      : "100%";
 
   for (const g of guides) {
     const color = g.active
@@ -707,7 +712,7 @@ export function buildDashedGuideStyle(
     } else {
       positions.push(`calc(${leftPadPx}px + ${g.col}ch + 0.35ch) 0`);
     }
-    sizes.push(`1px 100%`);
+    sizes.push(`1px ${heightSpec}`);
     repeats.push(`no-repeat`);
   }
 

@@ -1,0 +1,93 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Length 1526 >>
+stream
+q
+0.97 0.98 1.0 rg 36 740 523 68 re f
+0.15 0.38 0.72 RG 1.2 w 36 740 523 68 re S
+BT /F2 15 Tf 0.08 0.14 0.25 rg 52 782 Td (STM32F407 Reference Manual - Excerpt) Tj ET
+BT /F1 10 Tf 0.25 0.32 0.42 rg 52 758 Td (Section 17.3.10: TIM1 Center-Aligned PWM & Dead-Time Insertion) Tj ET
+0.95 0.96 0.98 rg 48 440 499 270 re f
+0.20 0.28 0.40 RG 1 w 48 440 499 270 re S
+BT /F2 11 Tf 0.1 0.1 0.15 rg 64 688 Td (Figure 122: TIM1 Complementary Output OC1 / OC1N with Dead-Time DTG) Tj ET
+0.12 0.45 0.85 RG 1.6 w 70 630 m 140 630 l 140 660 l 270 660 l 270 630 l 400 630 l 400 660 l 515 660 l S
+BT /F1 9 Tf 0.1 0.2 0.35 rg 72 666 Td (TIM1_CH1 (High-Side Gate)) Tj ET
+0.80 0.25 0.20 RG 1.6 w 70 570 m 155 570 l 155 540 l 255 540 l 255 570 l 415 570 l 415 540 l 515 540 l S
+BT /F1 9 Tf 0.45 0.15 0.12 rg 72 576 Td (TIM1_CH1N (Low-Side Gate, DTG = 0x54 = 500ns)) Tj ET
+0.10 0.55 0.35 RG 1.2 w 70 480 m 455 480 l 455 510 l 515 510 l S
+BT /F1 9 Tf 0.08 0.38 0.24 rg 72 515 Td (TIM1_BKIN (Over-Current Hardware Break Input)) Tj ET
+BT /F1 10 Tf 0.15 0.15 0.18 rg 48 395 Td (Table 74. TIM1_BDTR Register Electrical Characteristics:) Tj ET
+BT /F1 9 Tf 0.2 0.2 0.25 rg 48 375 Td (- MOE [15]: Main Output Enable, cleared asynchronously on BKIN fault) Tj ET
+BT /F1 9 Tf 0.2 0.2 0.25 rg 48 358 Td (- BKE [12]: Break Enable, active-low external comparator trip) Tj ET
+BT /F1 9 Tf 0.2 0.2 0.25 rg 48 341 Td (- DTG [7:0]: Dead-time generator setup, 0x54 => 500 ns at 168 MHz) Tj ET
+BT /F1 8 Tf 0.45 0.45 0.5 rg 260 32 Td (RM0090 Excerpt - Page 1 / 2) Tj ET
+Q
+endstream
+endobj
+4 0 obj
+<< /Length 1085 >>
+stream
+q
+0.97 0.98 1.0 rg 36 740 523 68 re f
+0.15 0.38 0.72 RG 1.2 w 36 740 523 68 re S
+BT /F2 15 Tf 0.08 0.14 0.25 rg 52 782 Td (STM32F407 Memory Map & ADC Electrical Limits) Tj ET
+BT /F1 10 Tf 0.25 0.32 0.42 rg 52 758 Td (Section 2.4: Embedded Flash & SRAM Address Regions) Tj ET
+0.96 0.97 0.99 rg 48 520 499 180 re f
+0.20 0.28 0.40 RG 1 w 48 520 499 180 re S
+BT /F2 11 Tf 0.1 0.1 0.15 rg 64 676 Td (Table 5: Flash Memory Organization (512 KB / 1 MB)) Tj ET
+BT /F1 9.5 Tf 0.18 0.18 0.22 rg 64 648 Td (0x0800 0000 - 0x0800 7FFF : Bootloader Sectors 0-1 (32 KB)) Tj ET
+BT /F1 9.5 Tf 0.18 0.18 0.22 rg 64 628 Td (0x0800 8000 - 0x0803 FFFF : Application Slot A (224 KB)) Tj ET
+BT /F1 9.5 Tf 0.18 0.18 0.22 rg 64 608 Td (0x0804 0000 - 0x0807 7FFF : Application Slot B (224 KB)) Tj ET
+BT /F1 9.5 Tf 0.18 0.18 0.22 rg 64 588 Td (0x0807 8000 - 0x0807 FFFF : FOC Parameter EEPROM Emulation (32 KB)) Tj ET
+BT /F1 9.5 Tf 0.18 0.18 0.22 rg 64 552 Td (ADC1 VREF+ = 3.30 V, 12-bit Resolution = 4096 LSB, R_SHUNT = 5 mOhm) Tj ET
+BT /F1 8 Tf 0.45 0.45 0.5 rg 260 32 Td (RM0090 Excerpt - Page 2 / 2) Tj ET
+Q
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 7 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 3 0 R >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 7 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 4 0 R >>
+endobj
+7 0 obj
+<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 >>
+endobj
+8 0 obj
+<< /Type /Catalog /Pages 7 0 R /Outlines 9 0 R >>
+endobj
+9 0 obj
+<< /Type /Outlines /First 10 0 R /Last 11 0 R /Count 2 >>
+endobj
+10 0 obj
+<< /Title (17.3.10 TIM1 Complementary Output & Dead-Time) /Parent 9 0 R /Next 11 0 R /Dest [5 0 R /Fit] >>
+endobj
+11 0 obj
+<< /Title (2.4 Flash Memory Map & ADC Electrical Limits) /Parent 9 0 R /Prev 10 0 R /Dest [6 0 R /Fit] >>
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000015 00000 n 
+0000000085 00000 n 
+0000000160 00000 n 
+0000001738 00000 n 
+0000002875 00000 n 
+0000003011 00000 n 
+0000003147 00000 n 
+0000003210 00000 n 
+0000003275 00000 n 
+0000003348 00000 n 
+0000003471 00000 n 
+trailer
+<< /Size 12 /Root 8 0 R >>
+startxref
+3593
+%%EOF

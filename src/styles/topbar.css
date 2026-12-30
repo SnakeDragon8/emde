@@ -133,7 +133,7 @@
   background: var(--emde-bg-elevated);
   color: var(--emde-fg);
   border-color: var(--emde-border);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--emde-shadow-sm);
   font-weight: 500;
 }
 
@@ -430,30 +430,6 @@
 .emde-more-step-val:hover {
   background: var(--emde-bg-hover);
   color: var(--emde-fg);
-}
-
-.emde-more-chip-btn {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid var(--emde-border);
-  background: var(--emde-bg-elevated);
-  color: var(--emde-fg-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-}
-
-.emde-more-chip-btn:hover {
-  background: var(--emde-bg-hover);
-  color: var(--emde-fg);
-}
-
-.emde-more-chip-btn.active {
-  color: var(--emde-accent);
-  border-color: var(--emde-accent);
-  background: var(--emde-accent-soft);
 }
 
 /* Native-grade Theme-Adaptive Windows Frameless Controls */

@@ -6,7 +6,7 @@ use crate::cache::{
     CachedEnumFileIndex, CachedEnumerator, CachedFile, CachedFileIndex, CachedStructField,
     CachedSymbol,
 };
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree, SupportedLang};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -180,7 +180,7 @@ pub(super) fn extract_hidden_pointer_typedefs_from_str(source: &str) -> HashMap<
     if !source.contains("typedef") || !source.contains('*') {
         return out;
     }
-    let Some(tree) = with_parser(SupportedLang::C, |p| p.parse(source, None)).flatten() else {
+    let Some(tree) = parse_tree(SupportedLang::C, source) else {
         return out;
     };
     let bytes = source.as_bytes();
@@ -231,7 +231,7 @@ fn build_file_ast_index(file: &CachedFile) -> CachedFileIndex {
     let Some(lang) = SupportedLang::from_alias(lang_str) else {
         return CachedFileIndex::default();
     };
-    let Some(tree) = with_parser(lang, |p| p.parse(file.content.as_str(), None)).flatten() else {
+    let Some(tree) = parse_tree(lang, file.content.as_str()) else {
         return CachedFileIndex::default();
     };
 

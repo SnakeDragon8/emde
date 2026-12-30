@@ -102,9 +102,9 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror code
 html.emde-ctrl-pressed .ProseMirror a[href]:hover,
 html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emde-src-anchor:hover .emde-src-label {
   cursor: pointer;
-  color: var(--emde-accent);
+  color: var(--emde-ctrl-hover-fg);
   text-decoration: underline;
-  text-decoration-color: var(--emde-accent);
+  text-decoration-color: var(--emde-ctrl-hover-fg);
   text-underline-offset: 3px;
 }
 
@@ -534,6 +534,10 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
   background-size: 10px 10px;
 }
 
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror li.emde-task-item[data-checked="true"]::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.3 6.2L4.8 8.7L9.7 3.4' fill='none' stroke='%230c121a' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
 .emde-pm-surface .ProseMirror li.emde-task-item[data-checked="true"] > p {
   text-decoration: line-through;
   color: var(--emde-fg-muted);
@@ -581,6 +585,14 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 
 :root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-dark-adapt="original"] {
   filter: none;
+}
+
+/* GitHub-compatible dual-theme image visibility (#gh-dark-mode-only / #gh-light-mode-only) */
+:root:not([data-theme="dark"]) .emde-pm-surface .ProseMirror img.emde-inline-image[data-theme-only="dark"],
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror img.emde-inline-image[data-theme-only="light"],
+:root:not([data-theme="dark"]) .emde-pm-surface .ProseMirror p[data-theme-only-block="dark"],
+:root[data-theme="dark"] .emde-pm-surface .ProseMirror p[data-theme-only-block="light"] {
+  display: none;
 }
 
 .emde-fm-bar {
@@ -809,13 +821,13 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 
 .emde-src-status.is-drifted {
   color: var(--emde-warn);
-  background: rgba(217, 119, 6, 0.13);
+  background: color-mix(in srgb, var(--emde-warn) 14%, transparent);
   cursor: pointer;
   transition: background 0.12s ease, transform 0.08s ease;
 }
 
 .emde-src-status.is-drifted:hover {
-  background: rgba(217, 119, 6, 0.22);
+  background: color-mix(in srgb, var(--emde-warn) 22%, transparent);
 }
 
 .emde-src-status.is-drifted:active {
@@ -824,7 +836,7 @@ html.emde-ctrl-pressed .emde-app:not([data-view-mode="write"]) .ProseMirror .emd
 
 .emde-src-status.is-missing {
   color: var(--emde-danger);
-  background: rgba(217, 45, 32, 0.12);
+  background: color-mix(in srgb, var(--emde-danger) 13%, transparent);
 }
 
 .emde-html-comment-quiet {

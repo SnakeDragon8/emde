@@ -20,6 +20,22 @@ test.describe("Phase 3.4 WaveDrom & Offline Single-File Interactive HTML Export"
     fs.mkdirSync(assetsDir, { recursive: true });
     fs.mkdirSync(annDir, { recursive: true });
     fs.writeFileSync(path.join(assetsDir, "board_export.png"), TINY_PNG);
+    fs.writeFileSync(
+      path.join(assetsDir, "dual_auto.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#ffffff"/><text x="8" y="25" fill="#0f172a">AUTO_LIGHT</text></svg>'
+    );
+    fs.writeFileSync(
+      path.join(assetsDir, "dual_auto_dark.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#141820"/><text x="8" y="25" fill="#f8fafc">AUTO_DARK</text></svg>'
+    );
+    fs.writeFileSync(
+      path.join(assetsDir, "dual_gh_light.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#ffffff"/><text x="8" y="25" fill="#0f172a">GH_LIGHT</text></svg>'
+    );
+    fs.writeFileSync(
+      path.join(assetsDir, "dual_gh_dark.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#141820"/><text x="8" y="25" fill="#f8fafc">GH_DARK</text></svg>'
+    );
     fs.writeFileSync(path.join(annDir, "board_export.annotated.png"), TINY_PNG);
     fs.writeFileSync(
       path.join(annDir, "board_export.emde.ann.json"),
@@ -108,6 +124,12 @@ test.describe("Phase 3.4 WaveDrom & Offline Single-File Interactive HTML Export"
       "",
       "![板卡标注](../.emde/annotations/board_export.annotated.png#emde-ann=board_export.emde.ann.json)",
       "",
+      "![离线自动配对图](../.emde/assets/dual_auto.svg)",
+      "",
+      "![离线显式浅图](../.emde/assets/dual_gh_light.svg#gh-light-mode-only)",
+      "",
+      "![离线显式深图](../.emde/assets/dual_gh_dark.svg#gh-dark-mode-only)",
+      "",
     ].join("\n");
 
     await workspace.writeFile("docs/export_demo.md", md);
@@ -123,10 +145,17 @@ test.describe("Phase 3.4 WaveDrom & Offline Single-File Interactive HTML Export"
     await expect(waveInEditor).toContainText("SPI_CLK");
 
     // 1b. Hovering over waveform plot activates vertical alignment cursor, leaving hides it
-    const waveSvgBox = await waveInEditor.locator("svg").boundingBox();
+    const waveSvg = waveInEditor.locator("svg");
+    await waveSvg.scrollIntoViewIfNeeded();
+    const waveSvgBox = await waveSvg.boundingBox();
     expect(waveSvgBox).not.toBeNull();
     if (waveSvgBox) {
-      await page.mouse.move(waveSvgBox.x + waveSvgBox.width * 0.6, waveSvgBox.y + waveSvgBox.height * 0.6);
+      await waveSvg.hover({
+        position: {
+          x: Math.round(waveSvgBox.width * 0.6),
+          y: Math.round(waveSvgBox.height * 0.6),
+        },
+      });
       await expect(waveInEditor.locator(".emde-wd-cursor")).toBeVisible();
       await page.mouse.move(10, 10);
       await expect(waveInEditor.locator(".emde-wd-cursor")).toBeHidden();
@@ -196,15 +225,43 @@ test.describe("Phase 3.4 WaveDrom & Offline Single-File Interactive HTML Export"
 
     await offlinePage.goto(pathToFileURL(outPath).href, { waitUntil: "load" });
 
-    // Offline shell + TOC + Theme switch
+    // Offline shell + TOC + Theme switch + dual-theme SVG switching (both auto-suffix and #gh-*-mode-only)
     const viewer = offlinePage.getByTestId("emde-offline-viewer");
     await expect(viewer).toBeVisible({ timeout: 10000 });
     await expect(offlinePage.getByTestId("viewer-toc")).toContainText("1. 数学公式与结构体");
 
+    const autoLightImg = viewer.locator('img[alt="离线自动配对图"][data-theme-only="light"]');
+    const autoDarkImg = viewer.locator('img[alt="离线自动配对图"][data-theme-only="dark"]');
+    const ghLightImg = viewer.locator('img[alt="离线显式浅图"]');
+    const ghDarkImg = viewer.locator('img[alt="离线显式深图"]');
+
+    await expect(autoLightImg).toBeVisible();
+    await expect(autoDarkImg).toBeHidden();
+    await expect(ghLightImg).toBeVisible();
+    await expect(ghDarkImg).toBeHidden();
+
     await offlinePage.getByTestId("viewer-theme-dark").click();
     await expect(offlinePage.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(autoLightImg).toBeHidden();
+    await expect(autoDarkImg).toBeVisible();
+    await expect(autoDarkImg).toHaveAttribute("data-dark-adapt", "original");
+    await expect(autoDarkImg).toHaveCSS("filter", "none");
+    await expect(ghLightImg).toBeHidden();
+    await expect(ghDarkImg).toBeVisible();
+    await expect(ghDarkImg).toHaveCSS("filter", "none");
+
+    // Printing from Dark theme in offline HTML forces light images only
+    await offlinePage.emulateMedia({ media: "print" });
+    await expect(autoLightImg).toBeVisible();
+    await expect(autoDarkImg).toBeHidden();
+    await expect(ghLightImg).toBeVisible();
+    await expect(ghDarkImg).toBeHidden();
+    await offlinePage.emulateMedia({ media: "screen" });
+
     await offlinePage.getByTestId("viewer-theme-sepia").click();
     await expect(offlinePage.locator("html")).toHaveAttribute("data-theme", "sepia");
+    await expect(autoLightImg).toBeVisible();
+    await expect(autoDarkImg).toBeHidden();
 
     // KaTeX math rendered offline
     await expect(viewer.locator(".katex").first()).toBeVisible();

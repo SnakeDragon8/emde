@@ -20,6 +20,10 @@
   contain: layout style;
 }
 
+.emde-palette-box.is-dual {
+  width: 680px;
+}
+
 /* Keep the glass on a stationary layer, outside the scrolling command list. */
 .emde-palette-box::before {
   content: "";
@@ -42,6 +46,7 @@
 
 .emde-palette-input-row input {
   flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   font-size: 14px;
@@ -57,18 +62,73 @@
   border-radius: 4px;
 }
 
+/* Scope Pill Bar */
+.emde-palette-scopes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 75%, transparent);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 55%, transparent);
+}
+
+.emde-palette-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-palette-scope-pill:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-palette-scope-pill.is-active {
+  background: var(--emde-accent-soft);
+  border-color: color-mix(in srgb, var(--emde-accent) 42%, transparent);
+  color: var(--emde-accent);
+  font-weight: 600;
+}
+
+.emde-palette-scope-pfx {
+  font-family: var(--emde-font-mono);
+  opacity: 0.7;
+}
+
+/* Dual-Pane Split Body */
+.emde-palette-dual-body {
+  display: grid;
+  grid-template-columns: 1.24fr 0.96fr;
+  height: min(370px, calc(100vh - 220px));
+  min-height: 260px;
+}
+
 .emde-palette-list {
-  max-height: min(380px, calc(100vh - 150px));
+  height: 100%;
   overscroll-behavior: contain;
   contain: layout paint;
   overflow-y: auto;
   padding: 6px;
+  min-width: 0;
+  border-right: 1px solid color-mix(in srgb, var(--emde-border) 75%, transparent);
 }
 
 .emde-palette-group {
   padding: 8px 10px 4px;
-  font-size: var(--emde-ui-font-sm);
-  font-weight: 500;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--emde-fg-muted);
   user-select: none;
 }
@@ -85,11 +145,12 @@
   border-radius: 6px;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   cursor: pointer;
   font-size: 13px;
   text-align: left;
   color: var(--emde-fg);
+  min-width: 0;
 }
 
 .emde-palette-item.active {
@@ -98,17 +159,46 @@
 }
 
 .emde-palette-icon {
-  opacity: 0.7;
+  opacity: 0.72;
   display: inline-flex;
+  flex-shrink: 0;
 }
 
 .emde-palette-label {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-palette-label.is-mono {
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+}
+
+.emde-palette-hl {
+  background: color-mix(in srgb, var(--emde-accent) 20%, transparent);
+  color: var(--emde-accent);
+  border-radius: 2px;
+  padding: 0 1px;
+  font-weight: 600;
+}
+
+.emde-palette-item.active .emde-palette-hl {
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .emde-palette-detail {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--emde-fg-muted);
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
 }
 
 .emde-palette-kbd {
@@ -118,6 +208,197 @@
   border: 1px solid var(--emde-border);
   border-radius: 4px;
   color: var(--emde-fg-muted);
+  flex-shrink: 0;
+}
+
+/* Right Preview Column */
+.emde-palette-preview-col {
+  height: 100%;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--emde-bg-subtle) 45%, transparent);
+  display: flex;
+  flex-direction: column;
+}
+
+.emde-palette-preview-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--emde-fg-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.emde-palette-preview-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.emde-palette-prev-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.emde-palette-prev-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--emde-fg);
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+.emde-palette-prev-title.is-mono {
+  font-family: var(--emde-font-mono);
+}
+
+.emde-palette-cat-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.emde-palette-cat-pill.is-svd {
+  background: color-mix(in srgb, var(--emde-accent) 14%, transparent);
+  color: var(--emde-accent);
+}
+
+.emde-palette-cat-pill.is-eda {
+  background: color-mix(in srgb, var(--emde-ok) 14%, transparent);
+  color: var(--emde-ok);
+}
+
+.emde-palette-cat-pill.is-sym {
+  background: color-mix(in srgb, var(--emde-warn) 14%, transparent);
+  color: var(--emde-warn);
+}
+
+.emde-palette-cat-pill.is-file {
+  background: var(--emde-bg-subtle);
+  border: 1px solid var(--emde-border);
+  color: var(--emde-fg-secondary);
+}
+
+.emde-palette-prev-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  font-size: 12px;
+}
+
+.emde-palette-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.emde-palette-kv-k {
+  color: var(--emde-fg-muted);
+  flex-shrink: 0;
+  font-size: 11.5px;
+}
+
+.emde-palette-kv-v {
+  color: var(--emde-fg);
+  font-weight: 500;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-palette-kv-v.is-mono {
+  font-family: var(--emde-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-palette-prev-desc {
+  font-size: 12px;
+  color: var(--emde-fg-secondary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.emde-palette-prev-code {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-code);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.emde-palette-prev-action {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px dashed color-mix(in srgb, var(--emde-border) 80%, transparent);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--emde-accent);
+}
+
+/* Quiet Footer Bar */
+.emde-palette-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--emde-border) 75%, transparent);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 50%, transparent);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-palette-foot-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.emde-palette-foot-keys kbd {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  padding: 0 4px;
+  border: 1px solid var(--emde-border);
+  border-radius: 3px;
+  margin-right: 3px;
+}
+
+@media (max-width: 700px) {
+  .emde-palette-dual-body {
+    grid-template-columns: 1fr;
+  }
+  .emde-palette-list {
+    border-right: none;
+  }
+  .emde-palette-preview-col {
+    display: none;
+  }
 }
 
 /* ==================== Context Menu (Typora-inspired Icon Grid + Cascading Submenus) ==================== */
@@ -250,11 +531,11 @@
 
 .emde-ctx-item:is(:hover, :focus-visible, .is-submenu-open):not(:disabled) {
   background: var(--emde-accent-soft);
-  color: var(--emde-blue);
+  color: var(--emde-accent);
 }
 
 .emde-ctx-item:is(:hover, :focus-visible, .is-submenu-open):not(:disabled) .emde-ctx-chevron {
-  color: var(--emde-blue);
+  color: var(--emde-accent);
 }
 
 .emde-ctx-item:disabled {
@@ -303,6 +584,12 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+}
+
+.emde-toast-msg {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
 }
 
 .emde-toast.tone-success .emde-toast-icon { color: var(--emde-ok); }

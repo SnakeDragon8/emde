@@ -65,6 +65,11 @@ describe("Rainbow Brackets & Dashed Vertical Scope Guides", () => {
     expect(measuredStyle?.backgroundPosition).toBe(
       `${(6 + 0.35 * 8.7).toFixed(2)}px 0, ${(6 + 4.35 * 8.7).toFixed(2)}px 0`
     );
+    expect(measuredStyle?.backgroundSize).toBe("1px 100%, 1px 100%");
+
+    // On soft-wrapped lines, passing maxHeightPx caps the guide to the first visual line height
+    const wrappedStyle = buildDashedGuideStyle(guides, 6, 8.7, 21.4);
+    expect(wrappedStyle?.backgroundSize).toBe("1px 21px, 1px 21px");
   });
 
   it("flags unmatched closing brackets and detects comment/string positions accurately", () => {

@@ -192,7 +192,7 @@
 }
 
 .emde-ctx-val-tag {
-  font-family: var(--emde-font-sans);
+  font-family: var(--emde-font-ui);
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.03em;
@@ -419,7 +419,7 @@
 }
 
 .emde-ctx-code .cm-lineNumbers .cm-gutterElement.is-focus-lno {
-  color: var(--emde-blue);
+  color: var(--emde-accent);
   opacity: 1;
   font-weight: 500;
 }
@@ -462,10 +462,10 @@
 
 html.emde-ctrl-pressed .emde-ctx-sym-link:hover {
   cursor: pointer;
-  color: var(--emde-accent);
+  color: var(--emde-ctrl-hover-fg);
   background: var(--emde-inline-hover-bg);
   text-decoration: underline;
-  text-decoration-color: var(--emde-accent);
+  text-decoration-color: var(--emde-ctrl-hover-fg);
   text-underline-offset: 2px;
 }
 

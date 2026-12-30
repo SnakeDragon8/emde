@@ -6,6 +6,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 0 12px;
   font-size: 12px;
   color: var(--emde-fg-muted);
@@ -13,11 +14,40 @@
   flex-shrink: 0;
 }
 
+.emde-status-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.emde-status-path {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .emde-status-right {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.emde-status-metrics {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.emde-log-msg {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
 }
 
 .emde-status-zoom {

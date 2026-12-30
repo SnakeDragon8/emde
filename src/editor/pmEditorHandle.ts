@@ -52,6 +52,9 @@ export interface ProseMirrorEditorHandle {
   flushPendingChanges: () => void;
   applyMarkdownUndoable: (nextMarkdown: string) => void;
   insertImage: (src: string, alt: string) => void;
+  insertPdfExcerpt: (markdownSrc: string, alt: string) => void;
+  insertMarkdownLink: (label: string, href: string) => void;
+  insertMarkdownBlock: (markdown: string) => void;
   undo: (opts?: { preserveScroll?: boolean }) => boolean;
   redo: (opts?: { preserveScroll?: boolean }) => boolean;
   focus: () => void;
@@ -393,6 +396,62 @@ export function createProseMirrorEditorHandle(opts: {
     insertImage(src: string, alt: string) {
       const imgNode = emdeSchema.nodes.image.create({ src, alt });
       view.dispatch(view.state.tr.replaceSelectionWith(imgNode).scrollIntoView());
+      view.focus();
+    },
+    insertPdfExcerpt(markdownSrc: string, alt: string) {
+      const embedNode = emdeSchema.nodes.diagram_embed.create({
+        alt,
+        src: markdownSrc,
+        emdeFile: markdownSrc,
+        rawId: null,
+      });
+      const { $from } = view.state.selection;
+      const depth = $from.depth;
+      const isEmptyPara =
+        depth >= 1 &&
+        $from.parent.type === emdeSchema.nodes.paragraph &&
+        $from.parent.content.size === 0;
+      let tr = view.state.tr;
+      if (isEmptyPara) {
+        tr = tr.replaceWith($from.before(depth), $from.after(depth), embedNode);
+      } else {
+        const insertAt = depth >= 1 ? $from.after(1) : view.state.doc.content.size;
+        tr = tr.insert(insertAt, embedNode);
+      }
+      view.dispatch(closeHistory(tr.scrollIntoView()));
+      view.focus();
+    },
+    insertMarkdownLink(label: string, href: string) {
+      const linkMark = emdeSchema.marks.link.create({ href });
+      const textNode = emdeSchema.text(label, [linkMark]);
+      const { $from } = view.state.selection;
+      let tr = view.state.tr;
+      if ($from.parent.inlineContent) {
+        tr = tr.replaceSelectionWith(textNode, false);
+      } else {
+        const insertAt = $from.depth >= 1 ? $from.after(1) : view.state.doc.content.size;
+        tr = tr.insert(insertAt, emdeSchema.nodes.paragraph.create(null, [textNode]));
+      }
+      view.dispatch(closeHistory(tr.scrollIntoView()));
+      view.focus();
+    },
+    insertMarkdownBlock(markdown: string) {
+      const { doc: parsed } = parseMarkdownToDoc(markdown);
+      if (parsed.content.size === 0) return;
+      const { $from } = view.state.selection;
+      const depth = $from.depth;
+      const isEmptyPara =
+        depth >= 1 &&
+        $from.parent.type === emdeSchema.nodes.paragraph &&
+        $from.parent.content.size === 0;
+      let tr = view.state.tr;
+      if (isEmptyPara) {
+        tr = tr.replaceWith($from.before(depth), $from.after(depth), parsed.content);
+      } else {
+        const insertAt = depth >= 1 ? $from.after(1) : view.state.doc.content.size;
+        tr = tr.insert(insertAt, parsed.content);
+      }
+      view.dispatch(closeHistory(tr.scrollIntoView()));
       view.focus();
     },
     undo(undoOpts?: { preserveScroll?: boolean }): boolean {

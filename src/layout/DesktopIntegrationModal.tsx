@@ -134,7 +134,7 @@ export const DesktopIntegrationModal: React.FC<DesktopIntegrationModalProps> = (
                   )}
                   <div>
                     <div className="emde-desktop-banner-title">
-                      当前 `.md` 默认打开方式：<strong>{status.defaultMdLabel}</strong>
+                      当前 <code>.md</code> 默认打开方式：<strong>{status.defaultMdLabel}</strong>
                     </div>
                     <div className="emde-desktop-banner-sub">
                       {status.isDefaultMd

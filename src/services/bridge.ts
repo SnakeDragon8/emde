@@ -10,9 +10,16 @@ import type {
   AgentRuleWriteResult,
   AnchorCheckResult,
   AnnotationDocument,
+  CalcBlockResult,
+  CalcOverrideValue,
   ClangdStatus,
   CodeSemanticsResult,
   CreatedAnnotationSidecar,
+  EdaComponentHit,
+  EdaNetHit,
+  EdaProjectOverview,
+  EdaProjectSummary,
+  EdaSearchHit,
   ExportHtmlResult,
   ExtractedDiagram,
   F8HighlightEntry,
@@ -27,6 +34,7 @@ import type {
   InputMethodState,
   LaunchTarget,
   LoadedAnnotationSidecar,
+  MemMapResult,
   ProjectCompileInfo,
   ProofreadIssue,
   RegBlockResult,
@@ -35,6 +43,7 @@ import type {
   SvdChipSummary,
   SvdLookupHit,
   SvdPeripheralSummary,
+  SvdRegisterSearchHit,
   SymbolLocation,
   SymbolLookupResult,
   SymbolSummary,
@@ -126,12 +135,18 @@ export const bridge = {
   },
 
   async openWorkspaceDialog(): Promise<string | null> {
+    if (hasNativeIpc()) {
+      return invokeTauri<string | null>("pick_workspace_dialog");
+    }
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({ directory: true, multiple: false, title: "打开工作区目录" });
     return typeof selected === "string" ? selected : null;
   },
 
   async openImageDialog(): Promise<string | null> {
+    if (hasNativeIpc()) {
+      return invokeTauri<string | null>("pick_image_file_dialog");
+    }
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       directory: false,
@@ -148,6 +163,9 @@ export const bridge = {
   },
 
   async openSvdDialog(): Promise<string | null> {
+    if (hasNativeIpc()) {
+      return invokeTauri<string | null>("pick_svd_file_dialog");
+    }
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       directory: false,
@@ -159,6 +177,9 @@ export const bridge = {
   },
 
   async saveHtmlDialog(defaultName = "document.html"): Promise<string | null> {
+    if (hasNativeIpc()) {
+      return invokeTauri<string | null>("pick_save_html_dialog", { defaultName });
+    }
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
       title: "导出单文件交互式 HTML",
@@ -169,6 +190,9 @@ export const bridge = {
   },
 
   async openFileDialog(): Promise<string[]> {
+    if (hasNativeIpc()) {
+      return invokeTauri<string[]>("pick_open_file_dialog");
+    }
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
       directory: false,
@@ -208,6 +232,9 @@ export const bridge = {
   },
 
   async saveFileDialog(defaultName = "未命名.md"): Promise<string | null> {
+    if (hasNativeIpc()) {
+      return invokeTauri<string | null>("pick_save_file_dialog", { defaultName });
+    }
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
       title: "另存为",
@@ -954,5 +981,74 @@ export const bridge = {
 
   async openWindowsDefaultApps(): Promise<void> {
     await invokeTauri<void>("open_windows_default_apps");
+  },
+
+  /* ==================== Phase 4.1: MemMap & Engineering Calc ==================== */
+
+  async analyzeMemmapBlock(code: string): Promise<MemMapResult> {
+    return invokeTauri<MemMapResult>("analyze_memmap_block", { code });
+  },
+
+  async analyzeCalcBlock(
+    code: string,
+    overrides?: Record<string, CalcOverrideValue>
+  ): Promise<CalcBlockResult> {
+    return invokeTauri<CalcBlockResult>("analyze_calc_block", {
+      code,
+      overrides: overrides ?? null,
+    });
+  },
+
+  /* ==================== Phase 4.3 & 4.4: EasyEDA Netlist & Cross-Search ==================== */
+
+  async ensureEdaIndex(): Promise<EdaProjectSummary[]> {
+    return invokeTauri<EdaProjectSummary[]>("ensure_eda_index");
+  },
+
+  async listEdaProjects(): Promise<EdaProjectSummary[]> {
+    return invokeTauri<EdaProjectSummary[]>("list_eda_projects");
+  },
+
+  async getEdaProjectOverview(projectHint?: string): Promise<EdaProjectOverview | null> {
+    return invokeTauri<EdaProjectOverview | null>("get_eda_project_overview", {
+      projectHint: projectHint ?? null,
+    });
+  },
+
+  async lookupEdaComponent(
+    designator: string,
+    projectHint?: string
+  ): Promise<EdaComponentHit | null> {
+    return invokeTauri<EdaComponentHit | null>("lookup_eda_component", {
+      designator,
+      projectHint: projectHint ?? null,
+    });
+  },
+
+  async lookupEdaNet(netName: string, projectHint?: string): Promise<EdaNetHit | null> {
+    return invokeTauri<EdaNetHit | null>("lookup_eda_net", {
+      netName,
+      projectHint: projectHint ?? null,
+    });
+  },
+
+  async searchEdaSymbols(query: string, limit = 30): Promise<EdaSearchHit[]> {
+    return invokeTauri<EdaSearchHit[]>("search_eda_symbols", { query, limit });
+  },
+
+  async searchSvdRegisters(query: string, limit = 30): Promise<SvdRegisterSearchHit[]> {
+    return invokeTauri<SvdRegisterSearchHit[]>("search_svd_registers", { query, limit });
+  },
+
+  async saveEdaFallbackPng(
+    docPath: string | null,
+    targetPath: string,
+    pngBase64: string
+  ): Promise<string> {
+    return invokeTauri<string>("save_eda_fallback_png", {
+      docPath,
+      targetPath,
+      pngBase64,
+    });
   },
 };

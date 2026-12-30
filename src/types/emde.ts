@@ -489,6 +489,27 @@ export type InspectorSelection =
       onOpenStudio?: () => void;
       onOpenLinkSymbol?: (symbol: string) => void;
       onOpenLinkReg?: (reg: string) => void;
+    }
+  | {
+      kind: "pdf";
+      pos?: number;
+      src: string;
+      docPath: string | null;
+      title?: string;
+      page: number;
+      rect?: [number, number, number, number] | null;
+      autoOpen?: boolean;
+      onUpdateCrop?: (page: number, rect: [number, number, number, number] | null) => void;
+    }
+  | {
+      kind: "eda";
+      designator?: string | null;
+      netName?: string | null;
+      projectHint?: string | null;
+      autoOpen?: boolean;
+      onHighlightInViewer?: (designators: string[]) => void;
+      onTrackSymbol?: (symbolName: string) => void;
+      onFindReferences?: (query: { symbol: string; file?: string }) => void;
     };
 
 export interface ToastItem {
@@ -695,6 +716,7 @@ export interface HexDiffResult {
   mode: HexDiffMode;
   leftLabel: string;
   rightLabel: string;
+  hasCustomLabels?: boolean;
   stats: HexDiffStats;
   rows: HexDiffRow[];
   warnings: string[];
@@ -894,4 +916,220 @@ export interface ExportHtmlResult {
   outputPath: string;
   bytesWritten: number;
   warnings: string[];
+}
+
+/* ==================== Phase 4.1: MemMap & Engineering Calc ==================== */
+
+export interface MemRegionResult {
+  index: number;
+  name: string;
+  start: number;
+  end: number;
+  startHex: string;
+  endHexInclusive: string;
+  offset: number;
+  size: number;
+  sizeLabel: string;
+  used?: number | null;
+  usedLabel?: string | null;
+  usedPct?: number | null;
+  sharePct: number;
+  access?: string | null;
+  note?: string | null;
+  colorSlot: number;
+  hasOverlap: boolean;
+  hasOverflow: boolean;
+  hasUnderflow: boolean;
+  warnings: string[];
+}
+
+export interface MemOverlap {
+  regionA: string;
+  regionB: string;
+  start: number;
+  end: number;
+  startHex: string;
+  endHexInclusive: string;
+  bytes: number;
+  bytesLabel: string;
+}
+
+export interface MemBarSegment {
+  kind: "region" | "gap" | "overlap" | "overflow" | string;
+  label: string;
+  regionIndex?: number | null;
+  colorSlot?: number | null;
+  start: number;
+  end: number;
+  startHex: string;
+  endHexInclusive: string;
+  size: number;
+  sizeLabel: string;
+  sharePct: number;
+  usedPct?: number | null;
+}
+
+export interface MemMapResult {
+  title?: string | null;
+  bank?: string | null;
+  origin: number;
+  originHex: string;
+  total: number;
+  totalLabel: string;
+  endHexInclusive: string;
+  allocatedBytes: number;
+  allocatedLabel: string;
+  freeBytes: number;
+  freeLabel: string;
+  utilizationPct: number;
+  regions: MemRegionResult[];
+  segments: MemBarSegment[];
+  overlaps: MemOverlap[];
+  warnings: string[];
+  errors: string[];
+}
+
+export type CalcOverrideValue = number | string;
+
+export interface CalcRangeHint {
+  min: number;
+  max: number;
+  step: number;
+}
+
+export interface CalcRowResult {
+  line: number;
+  kind: "input" | "derived" | "expr" | "assert" | string;
+  name?: string | null;
+  expression: string;
+  value?: number | null;
+  formatted: string;
+  unit?: string | null;
+  hexValue?: string | null;
+  note?: string | null;
+  range?: CalcRangeHint | null;
+  editable: boolean;
+  overridden: boolean;
+  assertPassed?: boolean | null;
+  assertDetail?: string | null;
+  assertTarget?: string | null;
+  assertCondition?: string | null;
+  error?: string | null;
+}
+
+export interface CalcBlockResult {
+  title?: string | null;
+  rows: CalcRowResult[];
+  assertionsTotal: number;
+  assertionsPassed: number;
+  errors: string[];
+}
+
+/* ==================== Phase 4.3 & 4.4: EasyEDA Netlist & Cross-Search ==================== */
+
+export interface EdaSheetSummary {
+  id: string;
+  title: string;
+  docType: string;
+}
+
+export interface EdaPinConnection {
+  pinNumber: string;
+  pinName: string;
+  netName?: string | null;
+}
+
+export interface EdaComponent {
+  designator: string;
+  value: string;
+  deviceName: string;
+  footprint: string;
+  manufacturerPart?: string | null;
+  supplierPart?: string | null;
+  sheetTitle?: string | null;
+  x?: number | null;
+  y?: number | null;
+  pins: EdaPinConnection[];
+}
+
+export interface EdaNetEndpoint {
+  designator: string;
+  pinNumber: string;
+  pinName: string;
+}
+
+export interface EdaNet {
+  name: string;
+  endpoints: EdaNetEndpoint[];
+}
+
+export interface EdaProjectSummary {
+  id: string;
+  name: string;
+  format: string;
+  relPath: string;
+  sheetCount: number;
+  componentCount: number;
+  netCount: number;
+  active: boolean;
+}
+
+export interface EdaComponentHit {
+  projectId: string;
+  projectName: string;
+  projectRelPath: string;
+  component: EdaComponent;
+}
+
+export interface EdaNetHit {
+  projectId: string;
+  projectName: string;
+  projectRelPath: string;
+  net: EdaNet;
+}
+
+export interface EdaSearchHit {
+  kind: "component" | "net" | string;
+  name: string;
+  detail: string;
+  projectId: string;
+  projectRelPath: string;
+  sheetTitle?: string | null;
+}
+
+export interface EdaComponentSummary {
+  designator: string;
+  value: string;
+  deviceName: string;
+  footprint: string;
+  manufacturerPart?: string | null;
+  sheetTitle?: string | null;
+  pinCount: number;
+}
+
+export interface EdaNetSummary {
+  name: string;
+  endpointCount: number;
+  previewEndpoints: string[];
+}
+
+export interface EdaProjectOverview {
+  id: string;
+  name: string;
+  format: string;
+  relPath: string;
+  sheets: EdaSheetSummary[];
+  components: EdaComponentSummary[];
+  nets: EdaNetSummary[];
+  projects: EdaProjectSummary[];
+}
+
+export interface SvdRegisterSearchHit {
+  chipId: string;
+  chipName: string;
+  peripheral: string;
+  registerName: string;
+  query: string;
+  addressHex: string;
+  description?: string | null;
 }

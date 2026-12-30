@@ -13,6 +13,7 @@ import {
   subscribeMediaDarkAdapt,
   type MediaDarkOverride,
 } from "@/utils/darkMediaAdapt";
+import { isNativeDarkVariantActive } from "@/utils/themeImageVariants";
 
 export interface LightboxSvgDiagram {
   svg: string;
@@ -239,7 +240,8 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ image, theme = "li
   const rawOrSrc = image.rawSrc || image.src;
   const isSvg = !isAscii && !isSvgDiagram && isSvgAssetUrl(rawOrSrc, image.src);
   const currentOverride = image.adaptKey ? getMediaDarkOverride(image.adaptKey) : localOverride;
-  const effectiveMode = resolveImageDarkMode(rawOrSrc, image.src, currentOverride);
+  const hasNativeDark = isNativeDarkVariantActive(image.adaptKey);
+  const effectiveMode = resolveImageDarkMode(rawOrSrc, image.src, currentOverride, hasNativeDark);
   const isInverted = !isAscii && !isSvgDiagram && theme === "dark" && effectiveMode === "invert";
 
   const toggleDarkAdapt = () => {

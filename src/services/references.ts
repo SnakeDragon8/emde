@@ -29,6 +29,7 @@ export interface ReferenceHit {
 export interface ReferenceResults {
   symbol: string;
   hits: ReferenceHit[];
+  state?: "loading" | "ready" | "error";
   status?: string;
 }
 

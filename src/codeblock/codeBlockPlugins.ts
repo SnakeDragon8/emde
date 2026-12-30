@@ -1,9 +1,6 @@
 import type { ContextMenuAction, InspectorSelection, ThemeMode } from "@/types/emde";
 import type { MediaDarkOverride, SandboxDarkMode } from "@/utils/darkMediaAdapt";
 import { mountHtmlSandboxPreview } from "./htmlSandboxPreview";
-import { hexDiffPlugin, hexPlugin } from "./hexPlugin";
-import { regDiffPlugin, regPlugin } from "./regPlugin";
-import { wavedromPlugin } from "./wavedromPlugin";
 import {
   getCachedMermaidDiagram,
   getCachedMermaidSvg,
@@ -66,7 +63,7 @@ export interface PluginSlashItemSpec {
   label: string;
   keywords: string[];
   hint: string;
-  iconKind: "mermaid" | "html" | "hex" | "reg" | "wavedrom";
+  iconKind: "mermaid" | "html" | "hex" | "reg" | "wavedrom" | "memmap" | "calc";
 }
 
 export interface PluginInsertItemSpec {
@@ -359,10 +356,328 @@ const htmlSandboxPlugin: InteractiveCodeBlockSpec = {
   },
 };
 
+/**
+ * Wraps a heavy hardware interactive codeblock plugin so its React/Canvas/SVG viewer bundle
+ * is dynamically `import()`ed only when a document actually renders that block type, keeping
+ * cold-boot `index.js` lean while preserving synchronous metadata for slash/insert/lang menus.
+ */
+function createLazyCodeBlockPlugin(
+  meta: Omit<InteractiveCodeBlockSpec, "mountViewer">,
+  loader: () => Promise<InteractiveCodeBlockSpec>
+): InteractiveCodeBlockSpec {
+  let loadedSpec: InteractiveCodeBlockSpec | null = null;
+  let loadPromise: Promise<InteractiveCodeBlockSpec> | null = null;
+  const ensureLoaded = (): Promise<InteractiveCodeBlockSpec> => {
+    if (loadedSpec) return Promise.resolve(loadedSpec);
+    if (!loadPromise) {
+      loadPromise = loader().then((spec) => {
+        loadedSpec = spec;
+        return spec;
+      });
+    }
+    return loadPromise;
+  };
+
+  return {
+    ...meta,
+    defersVisibilitySwap: true,
+    mountViewer(ctx) {
+      if (loadedSpec) {
+        const mounted = loadedSpec.mountViewer(ctx);
+        if (!mounted.handlesVisibilitySwap && !loadedSpec.defersVisibilitySwap) {
+          ctx.cmContainer.style.display = "none";
+          ctx.previewContainer.style.display = "block";
+        }
+        return mounted;
+      }
+
+      let cancelled = false;
+      let inner: MountedInteractiveViewer | null = null;
+      let latestTheme: ThemeMode = ctx.theme;
+      let latestInViewport: boolean = ctx.inViewport;
+
+      void ensureLoaded()
+        .then((spec) => {
+          if (cancelled || !ctx.isStillActive()) return;
+          const mounted = spec.mountViewer({
+            ...ctx,
+            theme: latestTheme,
+            inViewport: latestInViewport,
+          });
+          if (cancelled || !ctx.isStillActive()) {
+            mounted.destroy();
+            return;
+          }
+          inner = mounted;
+          if (!mounted.handlesVisibilitySwap && !spec.defersVisibilitySwap) {
+            ctx.cmContainer.style.display = "none";
+            ctx.previewContainer.style.display = "block";
+          }
+        })
+        .catch(() => {
+          // leave editor visible on dynamic chunk failure
+        });
+
+      return {
+        handlesVisibilitySwap: true,
+        deactivate() {
+          inner?.deactivate?.();
+        },
+        onViewportChange(inViewport) {
+          latestInViewport = inViewport;
+          inner?.onViewportChange?.(inViewport);
+        },
+        onThemeChange(theme) {
+          latestTheme = theme;
+          inner?.onThemeChange?.(theme);
+        },
+        destroy() {
+          cancelled = true;
+          inner?.destroy();
+          inner = null;
+        },
+      };
+    },
+  };
+}
+
+const lazyHexPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "hex",
+    languages: ["hex", "hexdump"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: true,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    inspectorPayload: () => null,
+    slashItem: {
+      id: "hex",
+      label: "二进制报文 / Hex 视图",
+      keywords: ["hex", "hexdump", "packet", "binary", "crc", "baowen"],
+      hint: "hex",
+      iconKind: "hex",
+    },
+    insertItem: {
+      kind: "hex",
+      label: "二进制报文块 (hex)",
+    },
+    langPresets: [{ info: "hex" }, { info: "hexdump" }],
+    defaultTemplate: {
+      language: "hex",
+      info: "hex",
+      live: false,
+      code: "# fields: u16be head; u8 len; u8 payload[len]; u16le crc;\n# verify: crc16-modbus range=0..-2 target=-2..\nAA 55 04 11 22 33 44 E2 9A",
+    },
+  },
+  () => import("./hexPlugin").then((m) => m.hexPlugin)
+);
+
+const lazyHexDiffPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "hexdiff",
+    languages: ["hexdiff"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: true,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    slashItem: {
+      id: "hexdiff",
+      label: "字节流对比 (hexdiff)",
+      keywords: ["hexdiff", "diff", "binary", "ihex", "db"],
+      hint: "hexdiff",
+      iconKind: "hex",
+    },
+    insertItem: {
+      kind: "hexdiff",
+      label: "字节流对比块 (hexdiff)",
+    },
+    langPresets: [{ info: "hexdiff" }],
+    defaultTemplate: {
+      language: "hexdiff",
+      info: "hexdiff",
+      live: false,
+      code: "AA 55 01 02 03 04 05 06\n---\nAA 55 FF 01 02 03 04 05 06",
+    },
+  },
+  () => import("./hexPlugin").then((m) => m.hexDiffPlugin)
+);
+
+const lazyRegPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "reg",
+    languages: ["reg", "register"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: false,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    slashItem: {
+      id: "reg",
+      label: "寄存器位域视图 (reg)",
+      keywords: ["reg", "svd", "register", "jcq", "bit"],
+      hint: "reg",
+      iconKind: "reg",
+    },
+    insertItem: {
+      kind: "reg",
+      label: "寄存器位域块 (reg)",
+    },
+    langPresets: [{ info: "reg", aliases: ["register"] }],
+    defaultTemplate: {
+      language: "reg",
+      info: "reg",
+      live: false,
+      code: "# svd: auto\nUSART1->CR1 = 0x0000200C",
+    },
+  },
+  () => import("./regPlugin").then((m) => m.regPlugin)
+);
+
+const lazyRegDiffPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "regdiff",
+    languages: ["regdiff"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: false,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    slashItem: {
+      id: "regdiff",
+      label: "寄存器预期/实测对比 (regdiff)",
+      keywords: ["regdiff", "svd", "diff", "register", "jcqdb"],
+      hint: "regdiff",
+      iconKind: "reg",
+    },
+    insertItem: {
+      kind: "regdiff",
+      label: "寄存器对比块 (regdiff)",
+    },
+    langPresets: [{ info: "regdiff" }],
+    defaultTemplate: {
+      language: "regdiff",
+      info: "regdiff",
+      live: false,
+      code: "# svd: auto\nUSART1->CR1\nexpect: 0x0000200C\nactual: 0x0000000C",
+    },
+  },
+  () => import("./regPlugin").then((m) => m.regDiffPlugin)
+);
+
+const lazyWaveDromPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "wavedrom",
+    languages: ["wavedrom", "wavejson"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: false,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    slashItem: {
+      id: "wavedrom",
+      label: "WaveDrom 硬件时序图",
+      keywords: ["wavedrom", "wave", "timing", "spi", "pwm", "shixu"],
+      hint: "wavedrom",
+      iconKind: "wavedrom",
+    },
+    insertItem: {
+      kind: "wavedrom",
+      label: "WaveDrom 时序图",
+    },
+    langPresets: [{ info: "wavedrom", aliases: ["wavejson"] }],
+    defaultTemplate: {
+      language: "wavedrom",
+      info: "wavedrom",
+      live: false,
+      code: `{
+  signal: [
+    { name: "CLK",  wave: "p......." },
+    { name: "CS#",  wave: "10.....1" },
+    { name: "MOSI", wave: "x.3456.x", data: ["CMD", "A1", "A0", "D0"] },
+    { name: "MISO", wave: "x...=.zx", data: ["RESP"] }
+  ],
+  head: { text: "SPI Read Timing", tick: 0 }
+}`,
+    },
+  },
+  () => import("./wavedromPlugin").then((m) => m.wavedromPlugin)
+);
+
+const lazyMemMapPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "memmap",
+    languages: ["memmap"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: false,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    slashItem: {
+      id: "memmap",
+      label: "内存分区图 (Flash / RAM)",
+      keywords: ["memmap", "memory", "flash", "ram", "partition", "neicun", "fenqu"],
+      hint: "memmap",
+      iconKind: "memmap",
+    },
+    insertItem: {
+      kind: "memmap",
+      label: "Flash / RAM 内存分区图",
+    },
+    langPresets: [{ info: "memmap" }],
+    defaultTemplate: {
+      language: "memmap",
+      info: "memmap",
+      live: false,
+      code: `bank: Flash
+origin: 0x08000000
+total: 512K
+regions:
+  - { name: "Bootloader", offset: 0x00000, size: 32K, used: 24K, access: "RX" }
+  - { name: "App_A",      offset: 0x08000, size: 224K, used: 184K, access: "RX" }
+  - { name: "App_B",      offset: 0x40000, size: 224K, access: "RX" }
+  - { name: "Param",      offset: 0x78000, size: 32K, access: "RW" }`,
+    },
+  },
+  () => import("./memmapPlugin").then((m) => m.memmapPlugin)
+);
+
+const lazyCalcPlugin = createLazyCodeBlockPlugin(
+  {
+    id: "calc",
+    languages: ["calc"],
+    defaultPreview: ({ hasContent }) => hasContent,
+    usesScrollPassthrough: false,
+    supportsExtract: false,
+    supportsDarkAdapt: false,
+    slashItem: {
+      id: "calc",
+      label: "工程参数计算块 (PWM / 滤波 / 断言)",
+      keywords: ["calc", "formula", "pwm", "filter", "jisuan", "gongshi"],
+      hint: "calc",
+      iconKind: "calc",
+    },
+    insertItem: {
+      kind: "calc",
+      label: "工程参数计算块 (calc)",
+    },
+    langPresets: [{ info: "calc" }],
+    defaultTemplate: {
+      language: "calc",
+      info: "calc",
+      live: false,
+      code: `# title: TIM1 中心对齐 PWM 与 RC 滤波计算
+f_clk = 168MHz
+psc = 0        # @range(0, 15, 1) 预分频
+arr = 4199     # @range(100, 10000, 1) 自动重装载值
+f_pwm = f_clk / (2 * (psc + 1) * (arr + 1)) # @unit(Hz)
+assert f_pwm == 20kHz +/- 0.5%`,
+    },
+  },
+  () => import("./calcPlugin").then((m) => m.calcPlugin)
+);
+
 registerCodeBlockPlugin(mermaidPlugin);
 registerCodeBlockPlugin(htmlSandboxPlugin);
-registerCodeBlockPlugin(hexPlugin);
-registerCodeBlockPlugin(hexDiffPlugin);
-registerCodeBlockPlugin(regPlugin);
-registerCodeBlockPlugin(regDiffPlugin);
-registerCodeBlockPlugin(wavedromPlugin);
+registerCodeBlockPlugin(lazyHexPlugin);
+registerCodeBlockPlugin(lazyHexDiffPlugin);
+registerCodeBlockPlugin(lazyRegPlugin);
+registerCodeBlockPlugin(lazyRegDiffPlugin);
+registerCodeBlockPlugin(lazyWaveDromPlugin);
+registerCodeBlockPlugin(lazyMemMapPlugin);
+registerCodeBlockPlugin(lazyCalcPlugin);

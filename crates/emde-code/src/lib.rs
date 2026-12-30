@@ -1,3 +1,4 @@
+pub mod c_preprocess;
 pub mod cache;
 pub mod clangd;
 pub mod fold;
@@ -12,7 +13,7 @@ pub mod symbols;
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use tree_sitter::{Language, Parser};
+use tree_sitter::{Language, Parser, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,4 +118,22 @@ pub fn with_parser<T>(lang: SupportedLang, f: impl FnOnce(&mut Parser) -> T) -> 
         }
     });
     Some(result)
+}
+
+/// Parse `code` with Tree-sitter using the byte-preserving C/C++ embedded qualifier view so
+/// CMSIS/HAL qualifiers (`__IO`, `__I`, `__O`, `__IOM`, `__packed`, `__WEAK`, etc.) never
+/// corrupt AST structure while keeping every byte offset 100% aligned with `code`.
+pub fn parse_tree_with_prep<'a>(
+    lang: SupportedLang,
+    code: &'a str,
+) -> Option<(Tree, c_preprocess::PreparedCSource<'a>)> {
+    let prep = c_preprocess::prepare_c_parse_source(lang, code);
+    let tree = with_parser(lang, |parser| parser.parse(prep.parse_str(), None)).flatten()?;
+    Some((tree, prep))
+}
+
+/// Convenience wrapper returning only the parsed Tree-sitter `Tree`.
+pub fn parse_tree(lang: SupportedLang, code: &str) -> Option<Tree> {
+    let prep = c_preprocess::prepare_c_parse_source(lang, code);
+    with_parser(lang, |parser| parser.parse(prep.parse_str(), None)).flatten()
 }

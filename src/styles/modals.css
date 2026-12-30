@@ -1,4 +1,13 @@
 /* ==================== Image Lightbox Viewer ==================== */
+@keyframes emdeBackdropFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .emde-lightbox-backdrop {
   position: fixed;
   inset: 0;
@@ -9,7 +18,7 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  animation: emdePopIn var(--emde-motion-duration) var(--emde-motion-ease);
+  animation: emdeBackdropFadeIn var(--emde-motion-duration) var(--emde-motion-ease);
 }
 
 .emde-lightbox-toolbar {

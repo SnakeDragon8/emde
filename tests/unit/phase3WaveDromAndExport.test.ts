@@ -97,6 +97,48 @@ describe("Phase 3.4 WaveDrom Offline Renderer & Plugin", () => {
     expect(rendered.svg).not.toMatch(/id="emde-wd-hatch-[^"]+-lb"/);
   });
 
+  it("prevents cross-row causal labels from colliding with adjacent same-row dimension callouts", () => {
+    const latchCode = `{
+      signal: [
+        { name: "PC8 (1D)", wave: "1.0....1..", node: ".......c.." },
+        { name: "PD2 (LE)", wave: "0..1.0....", node: "...a.b...." },
+        { name: "1Q (LD1)", wave: "1..0......" }
+      ],
+      edge: [
+        "a-b LE=1开门直通",
+        "b~>c 关门后PC8变高,1Q保持低(亮)"
+      ],
+      head: { text: "74HC573 脉冲刷新并锁定 LD1 时序" }
+    }`;
+    const rendered = renderWaveDromDiagram(latchCode);
+    const dimRect = /<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="15"[^>]*fill="var\(--emde-bg-code\)"/.exec(
+      rendered.svg
+    );
+    const causalRect = /<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="20"[^>]*fill="var\(--emde-wd-dim-pill-bg\)"/.exec(
+      rendered.svg
+    );
+    expect(dimRect).not.toBeNull();
+    expect(causalRect).not.toBeNull();
+
+    const a = {
+      x: Number(dimRect![1]),
+      y: Number(dimRect![2]),
+      w: Number(dimRect![3]),
+      h: 15,
+    };
+    const b = {
+      x: Number(causalRect![1]),
+      y: Number(causalRect![2]),
+      w: Number(causalRect![3]),
+      h: 20,
+    };
+    const xOverlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+    const yOverlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+    expect(xOverlap > 0 && yOverlap > 0).toBe(false);
+    // Label must stay completely inside SVG viewBox width
+    expect(b.x + b.w).toBeLessThanOrEqual(rendered.width);
+  });
+
   it("clamps wide WaveDrom diagrams at readable minimum scale instead of shrinking into ant-text", () => {
     const narrow = computeWaveDromDisplaySize(540, 210, 760);
     expect(narrow).toEqual({ width: 540, height: 210, scale: 1, scrollable: false });

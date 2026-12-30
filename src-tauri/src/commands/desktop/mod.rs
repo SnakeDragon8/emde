@@ -1,5 +1,7 @@
-use crate::state::{current_root, AppState};
-use emde_core::fs::atomic_write;
+use crate::state::{
+    authorize_external_file, current_root, is_external_path_authorized, AppState,
+};
+use emde_core::fs::{atomic_write, resolve_within_workspace};
 use emde_core::workspace::normalize_slashes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -7,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 #[cfg(target_os = "windows")]
 mod win_reg;
@@ -222,9 +225,164 @@ pub fn take_pending_launch_targets(app: AppHandle) -> Vec<LaunchTarget> {
 }
 
 #[tauri::command]
-pub fn inspect_launch_path(path: String) -> Result<LaunchTarget, String> {
-    let p = PathBuf::from(path.trim().trim_matches('"'));
-    build_launch_target(&p).ok_or_else(|| format!("路径不存在或不可访问：{path}"))
+pub async fn inspect_launch_path(app: AppHandle, path: String) -> Result<LaunchTarget, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(path.trim().trim_matches('"'));
+        let state = app.state::<AppState>();
+        if !is_external_path_authorized(&state, &p) {
+            return Err(format!("路径未获授权访问：{path}"));
+        }
+        build_launch_target(&p).ok_or_else(|| format!("路径不存在或不可访问：{path}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ==================== Rust-Mediated Native Dialogs (Auto-Authorize Picked Paths) ==================== */
+
+#[tauri::command]
+pub async fn pick_workspace_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("打开工作区目录")
+            .blocking_pick_folder();
+        Ok(picked
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| normalize_slashes(&p)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_open_file_dialog(app: AppHandle) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("打开文件")
+            .add_filter("Markdown 文档", &["md", "markdown", "mdown", "mkd"])
+            .add_filter(
+                "嵌入式源码与脚本",
+                &[
+                    "c", "h", "cpp", "hpp", "cc", "hh", "s", "S", "asm", "ld", "lds", "sct",
+                    "cmake", "txt", "json", "yaml", "yml",
+                ],
+            )
+            .add_filter("所有文件", &["*"])
+            .blocking_pick_files();
+        let state = app.state::<AppState>();
+        let mut out = Vec::new();
+        if let Some(files) = picked {
+            for fp in files {
+                if let Ok(p) = fp.into_path() {
+                    authorize_external_file(Some(&app), &state, &p);
+                    out.push(normalize_slashes(&p));
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_save_file_dialog(
+    app: AppHandle,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app
+            .dialog()
+            .file()
+            .set_title("另存为")
+            .add_filter("Markdown 文档", &["md", "markdown"])
+            .add_filter("所有文件", &["*"]);
+        if let Some(name) = default_name.filter(|s| !s.trim().is_empty()) {
+            builder = builder.set_file_name(name);
+        }
+        let picked = builder.blocking_save_file();
+        if let Some(p) = picked.and_then(|fp| fp.into_path().ok()) {
+            let state = app.state::<AppState>();
+            authorize_external_file(Some(&app), &state, &p);
+            return Ok(Some(normalize_slashes(&p)));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_image_file_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("选择要插入的图片")
+            .add_filter(
+                "图片文件",
+                &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"],
+            )
+            .blocking_pick_file();
+        if let Some(p) = picked.and_then(|fp| fp.into_path().ok()) {
+            let state = app.state::<AppState>();
+            authorize_external_file(Some(&app), &state, &p);
+            return Ok(Some(normalize_slashes(&p)));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_svd_file_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("选择 CMSIS-SVD 芯片定义文件")
+            .add_filter("CMSIS-SVD", &["svd", "xml"])
+            .blocking_pick_file();
+        if let Some(p) = picked.and_then(|fp| fp.into_path().ok()) {
+            let state = app.state::<AppState>();
+            authorize_external_file(Some(&app), &state, &p);
+            return Ok(Some(normalize_slashes(&p)));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_save_html_dialog(
+    app: AppHandle,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app
+            .dialog()
+            .file()
+            .set_title("导出单文件交互式 HTML")
+            .add_filter("HTML 文档", &["html", "htm"]);
+        if let Some(name) = default_name.filter(|s| !s.trim().is_empty()) {
+            builder = builder.set_file_name(name);
+        }
+        let picked = builder.blocking_save_file();
+        if let Some(p) = picked.and_then(|fp| fp.into_path().ok()) {
+            let state = app.state::<AppState>();
+            authorize_external_file(Some(&app), &state, &p);
+            return Ok(Some(normalize_slashes(&p)));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -424,13 +582,17 @@ pub async fn reveal_in_explorer(app: AppHandle, path: String) -> Result<(), Stri
         if trimmed.is_empty() {
             return Err("路径为空".to_string());
         }
+        let state = app.state::<AppState>();
         let raw = PathBuf::from(trimmed);
         let resolved = if raw.is_absolute() {
+            if !is_external_path_authorized(&state, &raw) {
+                return Err("拒绝访问未授权的外部路径".to_string());
+            }
             raw
         } else {
-            let state = app.state::<AppState>();
             let root = current_root(&state)?;
-            root.join(raw)
+            resolve_within_workspace(&root, trimmed)
+                .map_err(|e| format!("无效的工作区路径：{e}"))?
         };
         if !resolved.exists() {
             return Err(format!("文件或目录不存在：{}", resolved.display()));

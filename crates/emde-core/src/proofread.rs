@@ -290,6 +290,46 @@ fn scan_markdown_proofread_inner(
                         title: format!("失效本地引用：{path_part}"),
                         detail: format!("在第 {line_no} 行引用的目标文件在磁盘中不存在。"),
                     });
+                } else if path_part.to_ascii_lowercase().ends_with(".pdf") {
+                    if let Some(frag) = raw_target.split_once('#').map(|(_, f)| f) {
+                        for seg in frag.split('&') {
+                            if let Some((k, v)) = seg.split_once('=') {
+                                let key = k.trim().to_ascii_lowercase();
+                                let val = v.trim();
+                                if key == "page" {
+                                    if val.parse::<usize>().map(|p| p == 0).unwrap_or(true) {
+                                        issues.push(ProofreadIssue {
+                                            id: format!("pdf-page-{line_no}-{path_part}"),
+                                            severity: "warning".to_string(),
+                                            category: "hw_pdf".to_string(),
+                                            line: line_no,
+                                            title: format!("PDF 页码参数无效：{path_part}"),
+                                            detail: format!("`page={val}` 必须为从 1 开始的正整数。"),
+                                        });
+                                    }
+                                } else if key == "rect" {
+                                    let parts: Vec<f64> = val
+                                        .split(',')
+                                        .filter_map(|p| p.trim().parse::<f64>().ok())
+                                        .collect();
+                                    let valid = parts.len() == 4
+                                        && parts.iter().all(|n| n.is_finite() && *n >= 0.0 && *n <= 1000.0)
+                                        && parts[2] > parts[0]
+                                        && parts[3] > parts[1];
+                                    if !valid {
+                                        issues.push(ProofreadIssue {
+                                            id: format!("pdf-rect-{line_no}-{path_part}"),
+                                            severity: "warning".to_string(),
+                                            category: "hw_pdf".to_string(),
+                                            line: line_no,
+                                            title: format!("PDF 裁剪区域坐标无效：{path_part}"),
+                                            detail: format!("`rect={val}` 应为 0~1000 归一化坐标 `x1,y1,x2,y2` 且满足 x2>x1, y2>y1。"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

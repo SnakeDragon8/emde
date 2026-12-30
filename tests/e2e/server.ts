@@ -32,7 +32,14 @@ function guessMime(filePath: string): string {
     case ".css":
       return "text/css; charset=utf-8";
     case ".json":
+    case ".enet":
       return "application/json; charset=utf-8";
+    case ".pdf":
+      return "application/pdf";
+    case ".epro":
+    case ".epro2":
+    case ".zip":
+      return "application/zip";
     default:
       return "application/octet-stream";
   }

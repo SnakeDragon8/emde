@@ -79,13 +79,46 @@ it.each(["0x01", "0x0001", "0x00000001"])("keeps grid and row identity for %s", 
   expect(document.querySelector(".emde-nh-val.kind-ascii")).toBeNull();
   bit(number.bitWidth - 1).click();
   expect(dec.textContent).toBe(String(2 ** (number.bitWidth - 1) + 1));
-  if (number.bitWidth === 32) {
+  if (number.bitWidth === 8) {
+    expect(document.querySelector(".emde-nh-key.kind-i32")?.textContent).toBe("i8");
+    expect(document.querySelector(".emde-nh-val.kind-i32")?.textContent).toBe("-127");
+  } else if (number.bitWidth === 16) {
+    expect(document.querySelector(".emde-nh-key.kind-i32")?.textContent).toBe("i16");
+    expect(document.querySelector(".emde-nh-val.kind-i32")?.textContent).toBe("-32767");
+  } else if (number.bitWidth === 32) {
+    expect(document.querySelector(".emde-nh-key.kind-i32")?.textContent).toBe("i32");
     expect(document.querySelector(".emde-nh-val.kind-i32")?.textContent).toBe("-2147483647");
   }
   document.querySelector<HTMLButtonElement>(".emde-nh-reset-btn")!.click();
   expect(dec.textContent).toBe("1");
   expect(cells.every(cell => cell.isConnected)).toBe(true);
   expect(document.querySelector(".emde-nh-val.kind-dec")).toBe(dec);
+});
+
+it("uses natural signed 8-bit width for -128 in both Ctrl+Hover peek and interactive dashboard", async () => {
+  vi.useFakeTimers();
+  syncCtrlPressedClass(true);
+  const neg128 = parseNumericLiteral("-128")!;
+  request("neg-128", async () => buildNumericLiteralPeek(neg128));
+  await vi.advanceTimersByTimeAsync(300);
+
+  const card = peek()!;
+  expect(card.querySelector(".emde-ctrl-peek-scope-text")?.textContent).toBe("8-bit");
+  expect(card.querySelector(".emde-nh-val.kind-hex")?.textContent).toBe("80");
+  expect(card.querySelector(".emde-nh-val.kind-dec")?.textContent).toBe("-128");
+  expect(card.querySelector(".emde-nh-key.kind-i32")?.textContent).toBe("u8");
+  expect(card.querySelector(".emde-nh-val.kind-i32")?.textContent).toBe("128");
+
+  openFloatingBitCalculator({ parsed: neg128, anchorBox, pointer: null });
+  const cells = [...document.querySelectorAll<HTMLButtonElement>(".emde-bit-cell")];
+  expect(cells).toHaveLength(8);
+  expect(document.querySelector(".emde-nh-val.kind-dec")?.textContent).toBe("-128");
+  expect(document.querySelector(".emde-nh-key.kind-i32")?.textContent).toBe("u8");
+  expect(document.querySelector(".emde-nh-val.kind-i32")?.textContent).toBe("128");
+  // Flip bit 0: -128 (0x80) -> -127 (0x81, u8=129)
+  cells[7].click();
+  expect(document.querySelector(".emde-nh-val.kind-dec")?.textContent).toBe("-127");
+  expect(document.querySelector(".emde-nh-val.kind-i32")?.textContent).toBe("129");
 });
 
 it("never renders an orphan dot when scopeLabel is absent and renders compact struct field previews", async () => {

@@ -19,20 +19,32 @@ use emde_core::export_html::{
 use emde_core::fs::{atomic_write, normalize_slashes, resolve_within_roots};
 use emde_core::proofread::ProofreadIssue;
 use emde_core::workspace::{merge_frontmatter_overrides, Endianness, WorkspaceConfig};
+use emde_hw::calc::{analyze_calc_block, scan_markdown_calc_proofread};
+use emde_hw::eda::contract::{
+    markdown_has_hw_contract_candidate, verify_markdown_hw_contracts_with_lookup,
+};
+use emde_hw::eda::{
+    discover_eda_files, load_eda_file, EdaComponentHit, EdaNetHit, EdaProjectOverview,
+    EdaProjectSummary, EdaRegistry, EdaSearchHit,
+};
 use emde_hw::hex::convert::HexSelectionInspection;
-use emde_hw::hex::diff::{compute_hex_diff, HexDiffResult, MAX_DIFF_ROWS};
+use emde_hw::hex::diff::{
+    compute_hex_diff, compute_hex_diff_with_labels, HexDiffResult, MAX_DIFF_ROWS,
+};
 use emde_hw::hex::input::{parse_hex_directives_and_body, parse_hex_payload, ParsedHexData};
 use emde_hw::hex::{
     analyze_hex_data, inspect_hex_selection, parse_external_file_bytes,
     scan_markdown_hex_proofread, split_inline_hexdiff_body, HexAnalysisOverrides,
     HexAnalysisResult, HexSourceKind, HexSourceMeta, INLINE_HEX_BYTE_LIMIT,
 };
+use emde_hw::memmap::{analyze_memmap_block, scan_markdown_memmap_proofread};
 use emde_hw::svd::reg::{
     decode_reg_block, decode_reg_diff_block, scan_markdown_reg_proofread, RegBlockResult,
     RegDiffResult,
 };
 use emde_hw::svd::{
-    discover_svd_files, load_svd_file_cached, SvdChipSummary, SvdLookupHit, SvdRegistry,
+    discover_svd_files, load_svd_file_cached, SvdChipSummary, SvdLookupHit, SvdRegisterSearchHit,
+    SvdRegistry,
 };
 use emde_hw::{StructFieldIr, StructLayoutIr};
 use std::collections::{BTreeMap, HashMap};
@@ -435,12 +447,40 @@ pub fn analyze_hex_diff_service(
     let (left_body, right_body) = split_inline_hexdiff_body(&body);
     let left_parsed = parse_hex_payload(&left_body);
     let right_parsed = parse_hex_payload(&right_body);
-    Ok(compute_hex_diff(
+    Ok(compute_hex_diff_with_labels(
         &left_parsed,
         &right_parsed,
         "A".to_string(),
         "B".to_string(),
+        false,
     ))
+}
+
+/// Inspect 1..8 selected bytes from either an inline buffer or an already-resolved `(path, size)`
+/// pair so callers can drop `BinaryBufferStore` mutex guards before performing disk I/O.
+pub fn inspect_hex_selection_resolved(
+    bytes: Option<&[u8]>,
+    resolved_file: Option<(&Path, u64)>,
+    offset: u64,
+    length: usize,
+    endian: Endianness,
+) -> Result<HexSelectionInspection, String> {
+    if let Some(inline) = bytes.filter(|b| !b.is_empty()) {
+        let take_len = length.clamp(1, 8).min(inline.len());
+        return Ok(inspect_hex_selection(
+            &inline[..take_len],
+            offset as usize,
+            endian,
+        ));
+    }
+
+    let (path, size) = resolved_file.ok_or_else(|| "缺少字节数据或二进制句柄".to_string())?;
+    if offset >= size {
+        return Ok(inspect_hex_selection(&[], offset as usize, endian));
+    }
+    let want = length.clamp(1, 8).min((size - offset) as usize);
+    let (slice, _) = read_bounded_slice(path, offset, want)?;
+    Ok(inspect_hex_selection(&slice, offset as usize, endian))
 }
 
 /// Inspect 1..8 selected bytes (inline or fetched from an opened `BinaryBufferStore` handle).
@@ -452,25 +492,22 @@ pub fn inspect_hex_selection_service(
     endian: Endianness,
     binary_store: &mut BinaryBufferStore,
 ) -> Result<HexSelectionInspection, String> {
-    if let Some(inline) = bytes.filter(|b| !b.is_empty()) {
-        let take_len = length.clamp(1, 8).min(inline.len());
-        return Ok(inspect_hex_selection(
-            &inline[..take_len],
-            offset as usize,
-            endian,
-        ));
-    }
-
-    let handle = binary_handle.ok_or_else(|| "缺少字节数据或二进制句柄".to_string())?;
-    let (path, size) = binary_store
-        .get(handle)
-        .ok_or_else(|| format!("无效或已关闭的二进制句柄：{handle}"))?;
-    if offset >= size {
-        return Ok(inspect_hex_selection(&[], offset as usize, endian));
-    }
-    let want = length.clamp(1, 8).min((size - offset) as usize);
-    let (slice, _) = read_bounded_slice(&path, offset, want)?;
-    Ok(inspect_hex_selection(&slice, offset as usize, endian))
+    let resolved = if bytes.is_some_and(|b| !b.is_empty()) {
+        None
+    } else {
+        let handle = binary_handle.ok_or_else(|| "缺少字节数据或二进制句柄".to_string())?;
+        let entry = binary_store
+            .get(handle)
+            .ok_or_else(|| format!("无效或已关闭的二进制句柄：{handle}"))?;
+        Some(entry)
+    };
+    inspect_hex_selection_resolved(
+        bytes,
+        resolved.as_ref().map(|(p, sz)| (p.as_path(), *sz)),
+        offset,
+        length,
+        endian,
+    )
 }
 
 /// Extract concatenated C/C++ fenced code blocks from Markdown for `# bind:` peer struct lookup.
@@ -888,6 +925,323 @@ pub fn lookup_svd_register_rw(
     Ok((reg.lookup(query, chip_hint), loaded_new))
 }
 
+pub fn scan_memmap_and_calc_proofread_issues(markdown: &str) -> Vec<ProofreadIssue> {
+    let mut out = Vec::new();
+    for (i, f) in scan_markdown_memmap_proofread(markdown).into_iter().enumerate() {
+        out.push(ProofreadIssue {
+            id: format!("hw-memmap-{}-{i}", f.line),
+            severity: f.severity,
+            category: "hw_memmap".to_string(),
+            line: f.line,
+            title: f.title,
+            detail: f.detail,
+        });
+    }
+    for (i, f) in scan_markdown_calc_proofread(markdown).into_iter().enumerate() {
+        out.push(ProofreadIssue {
+            id: format!("hw-calc-{}-{i}", f.line),
+            severity: f.severity,
+            category: "hw_calc".to_string(),
+            line: f.line,
+            title: f.title,
+            detail: f.detail,
+        });
+    }
+    out
+}
+
+/* ==================== Phase 4.3 & 4.4: EasyEDA Netlist, Contracts & Cross-Search ==================== */
+
+pub fn ensure_eda_loaded_service(
+    scope: &HwScope<'_>,
+    registry: &mut EdaRegistry,
+    epoch: u64,
+) -> Result<Vec<EdaProjectSummary>, String> {
+    if registry.is_discovered_for(epoch) {
+        return Ok(registry.summaries());
+    }
+    registry.clear();
+    registry.epoch = epoch;
+    let discovered = discover_eda_files(
+        scope.ws_root,
+        scope.project_root,
+        scope.config,
+        scope.allowed_roots,
+    );
+    registry.discovered = discovered.clone();
+    registry.discovered_for_epoch = Some(epoch);
+    for path in discovered {
+        if let Ok(proj) = load_eda_file(&path, scope.ws_root) {
+            registry.upsert_project(proj, false);
+        }
+    }
+    Ok(registry.summaries())
+}
+
+pub fn ensure_eda_loaded_rw(
+    scope: &HwScope<'_>,
+    registry: &RwLock<EdaRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<(Vec<EdaProjectSummary>, bool), String> {
+    {
+        let reg = registry.read().map_err(|e| e.to_string())?;
+        if reg.is_discovered_for(epoch) {
+            return Ok((reg.summaries(), false));
+        }
+    }
+    let _guard = load_lock.lock().map_err(|e| e.to_string())?;
+    {
+        let reg = registry.read().map_err(|e| e.to_string())?;
+        if reg.is_discovered_for(epoch) {
+            return Ok((reg.summaries(), false));
+        }
+    }
+    let discovered = discover_eda_files(
+        scope.ws_root,
+        scope.project_root,
+        scope.config,
+        scope.allowed_roots,
+    );
+    let mut loaded = Vec::with_capacity(discovered.len());
+    for path in &discovered {
+        if let Ok(proj) = load_eda_file(path, scope.ws_root) {
+            loaded.push(proj);
+        }
+    }
+    let mut reg = registry.write().map_err(|e| e.to_string())?;
+    reg.clear();
+    reg.epoch = epoch;
+    reg.discovered = discovered;
+    reg.discovered_for_epoch = Some(epoch);
+    let any_loaded = !loaded.is_empty();
+    for proj in loaded {
+        reg.upsert_project(proj, false);
+    }
+    Ok((reg.summaries(), any_loaded))
+}
+
+pub fn get_eda_project_overview_rw(
+    scope: &HwScope<'_>,
+    project_hint: Option<&str>,
+    registry: &RwLock<EdaRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<Option<EdaProjectOverview>, String> {
+    let _ = ensure_eda_loaded_rw(scope, registry, load_lock, epoch)?;
+    let reg = registry.read().map_err(|e| e.to_string())?;
+    Ok(reg.project_overview(project_hint))
+}
+
+pub fn lookup_eda_component_rw(
+    scope: &HwScope<'_>,
+    designator: &str,
+    project_hint: Option<&str>,
+    registry: &RwLock<EdaRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<Option<EdaComponentHit>, String> {
+    let _ = ensure_eda_loaded_rw(scope, registry, load_lock, epoch)?;
+    let reg = registry.read().map_err(|e| e.to_string())?;
+    Ok(reg.lookup_component(designator, project_hint))
+}
+
+pub fn lookup_eda_net_rw(
+    scope: &HwScope<'_>,
+    net_name: &str,
+    project_hint: Option<&str>,
+    registry: &RwLock<EdaRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<Option<EdaNetHit>, String> {
+    let _ = ensure_eda_loaded_rw(scope, registry, load_lock, epoch)?;
+    let reg = registry.read().map_err(|e| e.to_string())?;
+    Ok(reg.lookup_net(net_name, project_hint))
+}
+
+pub fn search_eda_symbols_rw(
+    scope: &HwScope<'_>,
+    query: &str,
+    limit: usize,
+    registry: &RwLock<EdaRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<Vec<EdaSearchHit>, String> {
+    let _ = ensure_eda_loaded_rw(scope, registry, load_lock, epoch)?;
+    let reg = registry.read().map_err(|e| e.to_string())?;
+    Ok(reg.search_symbols(query, limit))
+}
+
+pub fn search_svd_registers_rw(
+    scope: &HwScope<'_>,
+    query: &str,
+    limit: usize,
+    registry: &RwLock<SvdRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<Vec<SvdRegisterSearchHit>, String> {
+    let _ = ensure_svd_loaded_rw(scope, &[], registry, load_lock, epoch)?;
+    let reg = registry.read().map_err(|e| e.to_string())?;
+    Ok(reg.search_registers(query, limit))
+}
+
+fn load_contract_c_macros_shared(
+    scope: &HwScope<'_>,
+) -> Option<std::sync::Arc<HashMap<String, emde_code::macros::MacroDef>>> {
+    let ws = scope.ws_root.or(scope.project_root)?;
+    Some(emde_code::macros::collect_project_defines_shared(
+        ws,
+        scope.project_root,
+        &[],
+        None,
+    ))
+}
+
+pub fn scan_hw_contract_proofread_issues(
+    scope: &HwScope<'_>,
+    markdown: &str,
+    registry: &mut EdaRegistry,
+    epoch: u64,
+) -> Vec<ProofreadIssue> {
+    let (has_table, has_macro_col) = markdown_has_hw_contract_candidate(markdown);
+    if !has_table {
+        return Vec::new();
+    }
+    let _ = ensure_eda_loaded_service(scope, registry, epoch);
+    if registry.is_empty() {
+        return Vec::new();
+    }
+    let defines = if has_macro_col {
+        load_contract_c_macros_shared(scope)
+    } else {
+        None
+    };
+    let has_macros = defines.as_ref().is_some_and(|d| !d.is_empty());
+    verify_markdown_hw_contracts_with_lookup(markdown, registry, has_macros, |name| {
+        defines.as_ref().is_some_and(|d| d.contains_key(name))
+    })
+    .into_iter()
+    .enumerate()
+    .map(|(i, f)| ProofreadIssue {
+        id: format!("hw-contract-{}-{i}", f.line),
+        severity: f.severity,
+        category: "hw_contract".to_string(),
+        line: f.line,
+        title: f.title,
+        detail: f.detail,
+    })
+    .collect()
+}
+
+pub fn scan_hw_contract_proofread_issues_rw(
+    scope: &HwScope<'_>,
+    markdown: &str,
+    registry: &RwLock<EdaRegistry>,
+    load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Vec<ProofreadIssue> {
+    let (has_table, has_macro_col) = markdown_has_hw_contract_candidate(markdown);
+    if !has_table {
+        return Vec::new();
+    }
+    if ensure_eda_loaded_rw(scope, registry, load_lock, epoch).is_err() {
+        return Vec::new();
+    }
+    // Check emptiness quickly without holding the read lock across project macro collection
+    {
+        let Ok(reg) = registry.read() else {
+            return Vec::new();
+        };
+        if reg.is_empty() {
+            return Vec::new();
+        }
+    }
+    let defines = if has_macro_col {
+        load_contract_c_macros_shared(scope)
+    } else {
+        None
+    };
+    let has_macros = defines.as_ref().is_some_and(|d| !d.is_empty());
+    let Ok(reg) = registry.read() else {
+        return Vec::new();
+    };
+    if reg.is_empty() {
+        return Vec::new();
+    }
+    verify_markdown_hw_contracts_with_lookup(markdown, &reg, has_macros, |name| {
+        defines.as_ref().is_some_and(|d| d.contains_key(name))
+    })
+    .into_iter()
+    .enumerate()
+    .map(|(i, f)| ProofreadIssue {
+        id: format!("hw-contract-{}-{i}", f.line),
+        severity: f.severity,
+        category: "hw_contract".to_string(),
+        line: f.line,
+        title: f.title,
+        detail: f.detail,
+    })
+    .collect()
+}
+
+/// Atomically persist an exported PNG fallback snapshot from `easyeda-viewer` into the authorized
+/// workspace path referenced by `![alt](fallback.png#emde-eda=...)`.
+pub fn save_eda_fallback_png_service(
+    scope: &HwScope<'_>,
+    raw_target_path: &str,
+    png_base64: &str,
+) -> Result<String, String> {
+    let trimmed = raw_target_path.split('#').next().unwrap_or(raw_target_path).trim();
+    if trimmed.is_empty() {
+        return Err("静态降级图目标路径为空".to_string());
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".png") {
+        return Err("静态降级图必须以 .png 结尾".to_string());
+    }
+    if scope.allowed_roots.is_empty() {
+        return Err("当前没有已授权的工作区目录".to_string());
+    }
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else if let Some(doc) = scope.doc_path {
+        let doc_p = Path::new(doc);
+        let full_doc = if doc_p.is_absolute() {
+            doc_p.to_path_buf()
+        } else if let Some(ws) = scope.ws_root {
+            ws.join(doc_p)
+        } else {
+            doc_p.to_path_buf()
+        };
+        full_doc
+            .parent()
+            .map(|p| p.join(trimmed))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if let Some(ws) = scope.ws_root {
+        ws.join(trimmed)
+    } else {
+        return Err("相对路径需要已打开的工作区".to_string());
+    };
+
+    let root_refs: Vec<&Path> = scope.allowed_roots.iter().map(PathBuf::as_path).collect();
+    let safe_path = resolve_within_roots(&root_refs, &candidate)
+        .ok_or_else(|| format!("拒绝写入工作区范围外的路径：{trimmed}"))?;
+    let payload = png_base64
+        .split_once("base64,")
+        .map(|(_, b)| b)
+        .unwrap_or(png_base64)
+        .trim();
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload)
+        .map_err(|e| format!("PNG Base64 解码失败：{e}"))?;
+    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        return Err("PNG 数据为空或超过 16 MiB 上限".to_string());
+    }
+    if let Some(parent) = safe_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    atomic_write(&safe_path, &bytes).map_err(|e| format!("保存静态降级图失败：{e}"))?;
+    Ok(normalize_slashes(&safe_path))
+}
+
 pub fn markdown_has_reg_blocks(markdown: &str) -> bool {
     for line in markdown.lines() {
         let t = line.trim_start();
@@ -1014,6 +1368,95 @@ fn is_external_or_data_url(src: &str) -> bool {
         || lower.starts_with("blob:")
 }
 
+fn should_skip_auto_theme_variant(raw_src: &str) -> bool {
+    let Some((_, frag)) = raw_src.split_once('#') else {
+        return false;
+    };
+    frag.split('&').any(|part| {
+        matches!(
+            part.trim().to_ascii_lowercase().as_str(),
+            "gh-dark-mode-only"
+                | "gh-light-mode-only"
+                | "dark-only"
+                | "light-only"
+                | "no-invert"
+                | "original"
+                | "light"
+                | "invert"
+                | "dark-adapt"
+        )
+    })
+}
+
+/// Mirror of `deriveThemeVariantCandidates` in `src/utils/themeImageNaming.ts`.
+/// Returns sibling dark/light candidate relative paths in priority order.
+fn derive_theme_variant_candidates(clean_path: &str) -> Vec<String> {
+    let clean = clean_path.split('?').next().unwrap_or(clean_path);
+    if clean.is_empty() || is_external_or_data_url(clean) {
+        return Vec::new();
+    }
+    let Some(dot_idx) = clean.rfind('.') else {
+        return Vec::new();
+    };
+    let ext = &clean[dot_idx..];
+    let ext_lower = ext.to_ascii_lowercase();
+    if !matches!(
+        ext_lower.as_str(),
+        ".svg" | ".png" | ".webp" | ".jpg" | ".jpeg" | ".avif" | ".gif"
+    ) {
+        return Vec::new();
+    }
+    let stem = &clean[..dot_idx];
+    if stem.is_empty() || stem.ends_with('/') || stem.ends_with('\\') {
+        return Vec::new();
+    }
+    let slash_idx = stem.rfind(['/', '\\']);
+    let (dir_part, file_stem) = match slash_idx {
+        Some(idx) => (&stem[..=idx], &stem[idx + 1..]),
+        None => ("", stem),
+    };
+    let stem_lower = file_stem.to_ascii_lowercase();
+
+    for sep in ['_', '-', '.'] {
+        let light_suffix = format!("{sep}light");
+        if stem_lower.ends_with(&light_suffix) && file_stem.len() > light_suffix.len() {
+            let prefix = &file_stem[..file_stem.len() - light_suffix.len()];
+            let mut seps = vec![sep];
+            for s in ['_', '-', '.'] {
+                if !seps.contains(&s) {
+                    seps.push(s);
+                }
+            }
+            return seps
+                .into_iter()
+                .map(|s| format!("{dir_part}{prefix}{s}dark{ext}"))
+                .collect();
+        }
+        let dark_suffix = format!("{sep}dark");
+        if stem_lower.ends_with(&dark_suffix) && file_stem.len() > dark_suffix.len() {
+            let prefix = &file_stem[..file_stem.len() - dark_suffix.len()];
+            let mut seps = vec![sep];
+            for s in ['_', '-', '.'] {
+                if !seps.contains(&s) {
+                    seps.push(s);
+                }
+            }
+            let mut out: Vec<String> = seps
+                .into_iter()
+                .map(|s| format!("{dir_part}{prefix}{s}light{ext}"))
+                .collect();
+            out.push(format!("{dir_part}{prefix}{ext}"));
+            return out;
+        }
+    }
+
+    vec![
+        format!("{dir_part}{file_stem}_dark{ext}"),
+        format!("{dir_part}{file_stem}-dark{ext}"),
+        format!("{dir_part}{file_stem}.dark{ext}"),
+    ]
+}
+
 pub struct ExportHtmlRequest<'a> {
     pub markdown: &'a str,
     pub title: &'a str,
@@ -1022,16 +1465,20 @@ pub struct ExportHtmlRequest<'a> {
     pub output_path: &'a Path,
 }
 
-/// Lock-free-I/O wrapper for [`export_interactive_html_service`] used by Tauri production commands:
-/// never holds `binary_buffers` or `svd_registry` locks across image reads, HTML assembly, or disk writes.
-pub fn export_interactive_html_rw(
+fn export_interactive_html_core<FOpen, FTake, FReg, FRegDiff>(
     scope: &HwScope<'_>,
     req: ExportHtmlRequest<'_>,
-    binary_store: &Mutex<BinaryBufferStore>,
-    svd_registry: &RwLock<SvdRegistry>,
-    svd_load_lock: &Mutex<()>,
-    epoch: u64,
-) -> Result<ExportHtmlResult, String> {
+    mut open_binary: FOpen,
+    mut take_binary_path: FTake,
+    mut analyze_reg: FReg,
+    mut analyze_reg_diff: FRegDiff,
+) -> Result<ExportHtmlResult, String>
+where
+    FOpen: FnMut(PathBuf, u64) -> Result<String, String>,
+    FTake: FnMut(&str) -> Option<PathBuf>,
+    FReg: FnMut(&HwScope<'_>, &str) -> Result<RegBlockResult, String>,
+    FRegDiff: FnMut(&HwScope<'_>, &str) -> Result<RegDiffResult, String>,
+{
     validate_html_output_path(req.output_path)?;
 
     let (fm_yaml, body) = extract_frontmatter_and_body(req.markdown);
@@ -1073,6 +1520,8 @@ pub fn export_interactive_html_rw(
     let mut hex_diff_blocks = BTreeMap::new();
     let mut reg_blocks = BTreeMap::new();
     let mut reg_diff_blocks = BTreeMap::new();
+    let mut memmap_blocks = BTreeMap::new();
+    let mut calc_blocks = BTreeMap::new();
     let mut struct_layouts = BTreeMap::new();
     let mut annotations = BTreeMap::new();
     let mut inline_images = BTreeMap::new();
@@ -1118,22 +1567,11 @@ pub fn export_interactive_html_rw(
                         &enriched_scope,
                         &code,
                         None,
-                        |path, full_size| {
-                            let mut store = binary_store.lock().map_err(|e| e.to_string())?;
-                            Ok(store.open(path, full_size))
-                        },
+                        &mut open_binary,
                     ) {
                         Ok(mut res) => {
                             if let Some(handle) = res.binary_handle.take() {
-                                let entry_path = binary_store
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut s| {
-                                        let p = s.get(&handle).map(|(p, _)| p);
-                                        let _ = s.close(&handle);
-                                        p
-                                    });
-                                if let Some(path) = entry_path {
+                                if let Some(path) = take_binary_path(&handle) {
                                     if res.total_bytes <= MAX_EXPORT_INLINE_BINARY_BYTES as u64 {
                                         if let Ok((slice, _)) = read_bounded_slice(
                                             &path,
@@ -1173,36 +1611,32 @@ pub fn export_interactive_html_rw(
                     }
                     Err(err) => warnings.push(format!("hexdiff 块 #{key} 冻结失败：{err}")),
                 },
-                "reg" | "register" => {
-                    match analyze_reg_block_rw(
-                        &enriched_scope,
-                        &code,
-                        svd_registry,
-                        svd_load_lock,
-                        epoch,
-                    ) {
-                        Ok(res) => {
-                            if let Ok(val) = serde_json::to_value(res) {
-                                reg_blocks.insert(key, val);
-                            }
+                "reg" | "register" => match analyze_reg(&enriched_scope, &code) {
+                    Ok(res) => {
+                        if let Ok(val) = serde_json::to_value(res) {
+                            reg_blocks.insert(key, val);
                         }
-                        Err(err) => warnings.push(format!("reg 块 #{key} 冻结失败：{err}")),
+                    }
+                    Err(err) => warnings.push(format!("reg 块 #{key} 冻结失败：{err}")),
+                },
+                "regdiff" => match analyze_reg_diff(&enriched_scope, &code) {
+                    Ok(res) => {
+                        if let Ok(val) = serde_json::to_value(res) {
+                            reg_diff_blocks.insert(key, val);
+                        }
+                    }
+                    Err(err) => warnings.push(format!("regdiff 块 #{key} 冻结失败：{err}")),
+                },
+                "memmap" => {
+                    let res = analyze_memmap_block(&code);
+                    if let Ok(val) = serde_json::to_value(res) {
+                        memmap_blocks.insert(key, val);
                     }
                 }
-                "regdiff" => {
-                    match analyze_reg_diff_rw(
-                        &enriched_scope,
-                        &code,
-                        svd_registry,
-                        svd_load_lock,
-                        epoch,
-                    ) {
-                        Ok(res) => {
-                            if let Ok(val) = serde_json::to_value(res) {
-                                reg_diff_blocks.insert(key, val);
-                            }
-                        }
-                        Err(err) => warnings.push(format!("regdiff 块 #{key} 冻结失败：{err}")),
+                "calc" => {
+                    let res = analyze_calc_block(&code, None);
+                    if let Ok(val) = serde_json::to_value(res) {
+                        calc_blocks.insert(key, val);
                     }
                 }
                 "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" => {
@@ -1275,7 +1709,7 @@ pub fn export_interactive_html_rw(
             }
         }
 
-        // Inline local images in prose
+        // Inline local images in prose (skip `.pdf` slices so full multi-MB PDFs are never embedded as broken `<img>` data URLs)
         for raw_src in collect_inline_image_srcs(line) {
             if is_external_or_data_url(&raw_src)
                 || raw_src.contains("#emde=")
@@ -1283,22 +1717,52 @@ pub fn export_interactive_html_rw(
             {
                 continue;
             }
-            let clean = raw_src.split('#').next().unwrap_or(&raw_src);
-            if inline_images.contains_key(clean) {
+            let clean_no_hash = raw_src.split('#').next().unwrap_or(&raw_src);
+            let clean = clean_no_hash.split('?').next().unwrap_or(clean_no_hash);
+            if clean.to_ascii_lowercase().ends_with(".pdf") {
+                warnings.push(format!("PDF 切片暂不支持离线内联，将保留路径引用：{clean}"));
                 continue;
             }
-            if let Ok(resolved) = resolve_scoped_file(&enriched_scope, clean) {
-                if let Ok(meta) = std::fs::metadata(&resolved) {
-                    if meta.len() <= MAX_EXPORT_IMAGE_BYTES as u64 {
-                        if let Ok(bytes) = std::fs::read(&resolved) {
-                            let data_url = encode_image_data_url(&resolved, &bytes);
-                            inline_images.insert(clean.to_string(), data_url.clone());
-                            if clean != raw_src {
-                                inline_images.insert(raw_src, data_url);
+            if !inline_images.contains_key(clean) {
+                if let Ok(resolved) = resolve_scoped_file(&enriched_scope, clean) {
+                    if let Ok(meta) = std::fs::metadata(&resolved) {
+                        if meta.len() <= MAX_EXPORT_IMAGE_BYTES as u64 {
+                            if let Ok(bytes) = std::fs::read(&resolved) {
+                                let data_url = encode_image_data_url(&resolved, &bytes);
+                                inline_images.insert(clean.to_string(), data_url.clone());
+                                if clean != raw_src {
+                                    inline_images.insert(raw_src.clone(), data_url);
+                                }
+                            }
+                        } else {
+                            warnings.push(format!("图片超过 8 MiB，未内联：{clean}"));
+                        }
+                    }
+                }
+            } else if clean != raw_src && !inline_images.contains_key(&raw_src) {
+                if let Some(existing) = inline_images.get(clean).cloned() {
+                    inline_images.insert(raw_src.clone(), existing);
+                }
+            }
+
+            if !should_skip_auto_theme_variant(&raw_src) {
+                for cand in derive_theme_variant_candidates(clean) {
+                    if inline_images.contains_key(&cand) {
+                        break;
+                    }
+                    if let Ok(resolved) = resolve_scoped_file(&enriched_scope, &cand) {
+                        if let Ok(meta) = std::fs::metadata(&resolved) {
+                            if meta.len() <= MAX_EXPORT_IMAGE_BYTES as u64 {
+                                if let Ok(bytes) = std::fs::read(&resolved) {
+                                    let data_url = encode_image_data_url(&resolved, &bytes);
+                                    inline_images.insert(cand, data_url);
+                                    break;
+                                }
+                            } else {
+                                warnings.push(format!("主题配对图片超过 8 MiB，未内联：{cand}"));
+                                break;
                             }
                         }
-                    } else {
-                        warnings.push(format!("图片超过 8 MiB，未内联：{clean}"));
                     }
                 }
             }
@@ -1316,6 +1780,8 @@ pub fn export_interactive_html_rw(
         hex_diff_blocks,
         reg_blocks,
         reg_diff_blocks,
+        memmap_blocks,
+        calc_blocks,
         struct_layouts,
         annotations,
         inline_images,
@@ -1335,9 +1801,41 @@ pub fn export_interactive_html_rw(
     })
 }
 
-/// Freeze a Markdown document and all Rust-computed engineering blocks (`hex`, `hexdiff`, `reg`,
-/// `regdiff`, C `struct` layouts, `#emde-ann=` layered annotations, `#emde=` diagrams, local images,
-/// and pre-rendered Mermaid SVGs) into a strictly offline single-file `.html` artifact.
+/// Lock-free-I/O wrapper for [`export_interactive_html_core`] used by Tauri production commands:
+/// never holds `binary_buffers` or `svd_registry` locks across image reads, HTML assembly, or disk writes.
+pub fn export_interactive_html_rw(
+    scope: &HwScope<'_>,
+    req: ExportHtmlRequest<'_>,
+    binary_store: &Mutex<BinaryBufferStore>,
+    svd_registry: &RwLock<SvdRegistry>,
+    svd_load_lock: &Mutex<()>,
+    epoch: u64,
+) -> Result<ExportHtmlResult, String> {
+    export_interactive_html_core(
+        scope,
+        req,
+        |path, full_size| {
+            let mut store = binary_store.lock().map_err(|e| e.to_string())?;
+            Ok(store.open(path, full_size))
+        },
+        |handle| {
+            binary_store.lock().ok().and_then(|mut s| {
+                let p = s.get(handle).map(|(p, _)| p);
+                let _ = s.close(handle);
+                p
+            })
+        },
+        |sc, code| {
+            analyze_reg_block_rw(sc, code, svd_registry, svd_load_lock, epoch).map(|(r, _)| r)
+        },
+        |sc, code| {
+            analyze_reg_diff_rw(sc, code, svd_registry, svd_load_lock, epoch).map(|(r, _)| r)
+        },
+    )
+}
+
+/// Freeze a Markdown document and all Rust-computed engineering blocks into a strictly offline
+/// single-file `.html` artifact (used by single-threaded E2E bridge).
 pub fn export_interactive_html_service(
     scope: &HwScope<'_>,
     req: ExportHtmlRequest<'_>,
@@ -1345,278 +1843,147 @@ pub fn export_interactive_html_service(
     svd_registry: &mut SvdRegistry,
     epoch: u64,
 ) -> Result<ExportHtmlResult, String> {
-    validate_html_output_path(req.output_path)?;
-
-    let (fm_yaml, body) = extract_frontmatter_and_body(req.markdown);
-    let merged_cfg = match fm_yaml {
-        Some(yaml) if !yaml.trim().is_empty() => merge_frontmatter_overrides(scope.config, yaml),
-        _ => scope.config.clone(),
-    };
-    let peer_code = extract_peer_c_code_from_markdown(req.markdown);
-    let enriched_scope = HwScope {
-        ws_root: scope.ws_root,
-        project_root: scope.project_root,
-        config: &merged_cfg,
-        allowed_roots: scope.allowed_roots,
-        doc_path: scope.doc_path,
-        peer_code: if peer_code.is_empty() {
-            scope.peer_code
-        } else {
-            Some(peer_code.as_str())
+    let store_cell = std::cell::RefCell::new(binary_store);
+    let svd_cell = std::cell::RefCell::new(svd_registry);
+    export_interactive_html_core(
+        scope,
+        req,
+        |path, full_size| Ok(store_cell.borrow_mut().open(path, full_size)),
+        |handle| {
+            let mut s = store_cell.borrow_mut();
+            let p = s.get(handle).map(|(p, _)| p);
+            let _ = s.close(handle);
+            p
         },
-    };
+        |sc, code| analyze_reg_block_service(sc, code, *svd_cell.borrow_mut(), epoch),
+        |sc, code| analyze_reg_diff_service(sc, code, *svd_cell.borrow_mut(), epoch),
+    )
+}
 
-    let hw_abi = merged_cfg
-        .hardware
-        .as_ref()
-        .and_then(|h| h.default_abi.as_ref());
-    let abi = AbiSpec {
-        pointer_bits: hw_abi.map(|a| a.pointer_bits).unwrap_or(32),
-        endian: hw_abi
-            .map(|a| a.endian.as_str().to_string())
-            .unwrap_or_else(|| "little".to_string()),
-        pack: None,
-    };
-    let mut peer_defines = HashMap::new();
-    if !peer_code.is_empty() {
-        parse_defines_from_source(&peer_code, None, &mut peer_defines);
+#[cfg(test)]
+mod theme_image_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn derives_theme_variant_candidates_for_all_suffix_conventions() {
+        assert_eq!(
+            derive_theme_variant_candidates("assets/arch.svg"),
+            vec![
+                "assets/arch_dark.svg",
+                "assets/arch-dark.svg",
+                "assets/arch.dark.svg",
+            ]
+        );
+        assert_eq!(
+            derive_theme_variant_candidates("../img/bus-light.png"),
+            vec![
+                "../img/bus-dark.png",
+                "../img/bus_dark.png",
+                "../img/bus.dark.png",
+            ]
+        );
+        assert_eq!(
+            derive_theme_variant_candidates("img/bus.dark.SVG"),
+            vec![
+                "img/bus.light.SVG",
+                "img/bus_light.SVG",
+                "img/bus-light.SVG",
+                "img/bus.SVG",
+            ]
+        );
+        assert!(derive_theme_variant_candidates("docs/manual.pdf").is_empty());
+        assert!(derive_theme_variant_candidates("https://example.com/a.svg").is_empty());
+
+        assert!(!should_skip_auto_theme_variant("assets/arch.svg"));
+        assert!(should_skip_auto_theme_variant("assets/arch.svg#gh-light-mode-only"));
+        assert!(should_skip_auto_theme_variant("assets/arch.svg#gh-dark-mode-only"));
+        assert!(should_skip_auto_theme_variant("assets/arch.svg#dark-only"));
+        assert!(should_skip_auto_theme_variant("assets/arch.svg#no-invert"));
     }
 
-    let mut hex_blocks = BTreeMap::new();
-    let mut hex_diff_blocks = BTreeMap::new();
-    let mut reg_blocks = BTreeMap::new();
-    let mut reg_diff_blocks = BTreeMap::new();
-    let mut struct_layouts = BTreeMap::new();
-    let mut annotations = BTreeMap::new();
-    let mut inline_images = BTreeMap::new();
-    let mut diagrams = BTreeMap::new();
-    let mut warnings: Vec<String> = Vec::new();
+    #[test]
+    fn export_html_inlines_sibling_dark_companion_and_gh_mode_images() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("emde_theme_img_export_{nonce}"));
+        let assets = ws.join("assets");
+        let docs = ws.join("docs");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
 
-    let lines: Vec<&str> = body.lines().collect();
-    let mut i = 0usize;
-    let mut fence_index = 0usize;
+        std::fs::write(
+            assets.join("arch.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><text>LIGHT_ARCH</text></svg>"##,
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("arch_dark.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><text>DARK_ARCH</text></svg>"##,
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("gh_light.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><text>GH_LIGHT</text></svg>"##,
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("gh_dark.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><text>GH_DARK</text></svg>"##,
+        )
+        .unwrap();
 
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim_start();
+        let md = [
+            "# Dual-Theme Export",
+            "",
+            "![Auto](../assets/arch.svg)",
+            "",
+            "![Explicit Light](../assets/gh_light.svg#gh-light-mode-only)",
+            "",
+            "![Explicit Dark](../assets/gh_dark.svg#gh-dark-mode-only)",
+            "",
+        ]
+        .join("\n");
 
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence_ch = trimmed.chars().next().unwrap_or('`');
-            let fence_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
-            let info = trimmed[fence_len..].trim();
-            let lang = info
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            i += 1;
-            let mut body_lines = Vec::new();
-            while i < lines.len() {
-                let l_trim = lines[i].trim_start();
-                let close_len = l_trim.chars().take_while(|&c| c == fence_ch).count();
-                if close_len >= fence_len && l_trim[close_len..].trim().is_empty() {
-                    i += 1;
-                    break;
-                }
-                body_lines.push(lines[i]);
-                i += 1;
-            }
-            let code = body_lines.join("\n");
-            let key = fence_index.to_string();
-            fence_index += 1;
+        let out_path = ws.join("out.html");
+        let cfg = WorkspaceConfig::default();
+        let allowed = vec![ws.clone()];
+        let scope = HwScope {
+            ws_root: Some(&ws),
+            project_root: None,
+            config: &cfg,
+            allowed_roots: &allowed,
+            doc_path: Some("docs/guide.md"),
+            peer_code: None,
+        };
+        let mut store = BinaryBufferStore::default();
+        let mut svd = SvdRegistry::default();
+        let res = export_interactive_html_service(
+            &scope,
+            ExportHtmlRequest {
+                markdown: &md,
+                title: "Dual-Theme Export",
+                theme: "light",
+                mermaid_svgs: BTreeMap::new(),
+                output_path: &out_path,
+            },
+            &mut store,
+            &mut svd,
+            1,
+        )
+        .expect("export should succeed");
 
-            match lang.as_str() {
-                "hex" | "hexdump" => {
-                    match analyze_hex_block_service(&enriched_scope, &code, None, binary_store) {
-                        Ok(mut res) => {
-                            if let Some(handle) = res.binary_handle.take() {
-                                if let Some((path, _)) = binary_store.get(&handle) {
-                                    if res.total_bytes <= MAX_EXPORT_INLINE_BINARY_BYTES as u64 {
-                                        if let Ok((slice, _)) = read_bounded_slice(
-                                            &path,
-                                            res.file_offset,
-                                            res.total_bytes as usize,
-                                        ) {
-                                            res.inline_bytes = Some(slice);
-                                        }
-                                    } else {
-                                        if let Ok((slice, _)) = read_bounded_slice(
-                                            &path,
-                                            res.file_offset,
-                                            MAX_EXTERNAL_UNPACK_BYTES,
-                                        ) {
-                                            res.total_bytes = slice.len() as u64;
-                                            res.inline_bytes = Some(slice);
-                                        }
-                                        let msg = "外部二进制超过 2 MiB，导出的离线 HTML 仅内联前 256 KiB 预览"
-                                            .to_string();
-                                        res.warnings.push(msg.clone());
-                                        warnings.push(msg);
-                                    }
-                                }
-                                let _ = binary_store.close(&handle);
-                            }
-                            if let Ok(val) = serde_json::to_value(res) {
-                                hex_blocks.insert(key, val);
-                            }
-                        }
-                        Err(err) => warnings.push(format!("hex 块 #{key} 冻结失败：{err}")),
-                    }
-                }
-                "hexdiff" => match analyze_hex_diff_service(&enriched_scope, &code) {
-                    Ok(res) => {
-                        if let Ok(val) = serde_json::to_value(res) {
-                            hex_diff_blocks.insert(key, val);
-                        }
-                    }
-                    Err(err) => warnings.push(format!("hexdiff 块 #{key} 冻结失败：{err}")),
-                },
-                "reg" | "register" => {
-                    match analyze_reg_block_service(&enriched_scope, &code, svd_registry, epoch) {
-                        Ok(res) => {
-                            if let Ok(val) = serde_json::to_value(res) {
-                                reg_blocks.insert(key, val);
-                            }
-                        }
-                        Err(err) => warnings.push(format!("reg 块 #{key} 冻结失败：{err}")),
-                    }
-                }
-                "regdiff" => {
-                    match analyze_reg_diff_service(&enriched_scope, &code, svd_registry, epoch) {
-                        Ok(res) => {
-                            if let Ok(val) = serde_json::to_value(res) {
-                                reg_diff_blocks.insert(key, val);
-                            }
-                        }
-                        Err(err) => warnings.push(format!("regdiff 块 #{key} 冻结失败：{err}")),
-                    }
-                }
-                "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" => {
-                    let layouts = compute_struct_layouts(&code, &abi, &peer_defines);
-                    if !layouts.is_empty() {
-                        if let Ok(val) = serde_json::to_value(layouts) {
-                            struct_layouts.insert(key, val);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
+        assert!(res.bytes_written > 1000);
+        let html = std::fs::read_to_string(&out_path).unwrap();
+        let inline_idx = html.find("\"inlineImages\":").expect("inlineImages JSON section");
+        let inline_section = &html[inline_idx..];
+        assert!(inline_section.contains("\"../assets/arch.svg\":\"data:image/svg+xml;base64,"));
+        assert!(inline_section.contains("\"../assets/arch_dark.svg\":\"data:image/svg+xml;base64,"));
+        assert!(inline_section.contains("\"../assets/gh_light.svg#gh-light-mode-only\":\"data:image/svg+xml;base64,"));
+        assert!(inline_section.contains("\"../assets/gh_dark.svg#gh-dark-mode-only\":\"data:image/svg+xml;base64,"));
 
-        // Standalone sidecar annotation / diagram embed
-        if let Some((_alt, raw_src)) = parse_standalone_markdown_image(trimmed) {
-            if let Some(ann_file) = extract_fragment_param(raw_src, "emde-ann") {
-                if let Some(ws_root) = enriched_scope.ws_root {
-                    match load_annotation_sidecar(ws_root, enriched_scope.doc_path, raw_src, &ann_file)
-                    {
-                        Ok(loaded) => {
-                            let img_path = Path::new(&loaded.base_image_abs_path);
-                            match std::fs::metadata(img_path) {
-                                Ok(meta) if meta.len() <= MAX_EXPORT_IMAGE_BYTES as u64 => {
-                                    match std::fs::read(img_path) {
-                                        Ok(bytes) => {
-                                            let data_url = encode_image_data_url(img_path, &bytes);
-                                            annotations.insert(
-                                                ann_file,
-                                                FrozenAnnotationPayload {
-                                                    doc: loaded.doc,
-                                                    base_image_data_url: data_url,
-                                                },
-                                            );
-                                        }
-                                        Err(e) => warnings.push(format!(
-                                            "读取标注底图失败（{ann_file}）：{e}"
-                                        )),
-                                    }
-                                }
-                                Ok(_) => warnings.push(format!(
-                                    "标注底图超过 8 MiB，跳过内联：{ann_file}"
-                                )),
-                                Err(e) => warnings.push(format!(
-                                    "标注底图不可读（{ann_file}）：{e}"
-                                )),
-                            }
-                        }
-                        Err(e) => warnings.push(format!("加载标注 sidecar 失败（{ann_file}）：{e}")),
-                    }
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(emde_file) = extract_fragment_param(raw_src, "emde") {
-                if let Some(ws_root) = enriched_scope.ws_root {
-                    match read_diagram_source(ws_root, enriched_scope.doc_path, raw_src, &emde_file)
-                    {
-                        Ok(html_src) => {
-                            diagrams.insert(emde_file, html_src);
-                        }
-                        Err(e) => {
-                            warnings.push(format!("加载交互图表失败（{emde_file}）：{e}"));
-                        }
-                    }
-                }
-                i += 1;
-                continue;
-            }
-        }
-
-        // Inline local images in prose
-        for raw_src in collect_inline_image_srcs(line) {
-            if is_external_or_data_url(&raw_src)
-                || raw_src.contains("#emde=")
-                || raw_src.contains("#emde-ann=")
-            {
-                continue;
-            }
-            let clean = raw_src.split('#').next().unwrap_or(&raw_src);
-            if inline_images.contains_key(clean) {
-                continue;
-            }
-            if let Ok(resolved) = resolve_scoped_file(&enriched_scope, clean) {
-                if let Ok(meta) = std::fs::metadata(&resolved) {
-                    if meta.len() <= MAX_EXPORT_IMAGE_BYTES as u64 {
-                        if let Ok(bytes) = std::fs::read(&resolved) {
-                            let data_url = encode_image_data_url(&resolved, &bytes);
-                            inline_images.insert(clean.to_string(), data_url.clone());
-                            if clean != raw_src {
-                                inline_images.insert(raw_src, data_url);
-                            }
-                        }
-                    } else {
-                        warnings.push(format!("图片超过 8 MiB，未内联：{clean}"));
-                    }
-                }
-            }
-        }
-
-        i += 1;
+        let _ = std::fs::remove_dir_all(&ws);
     }
-
-    let payload = FrozenExportPayload {
-        title: req.title.to_string(),
-        markdown: req.markdown.to_string(),
-        theme: req.theme.to_string(),
-        exported_at: now_exported_timestamp(),
-        hex_blocks,
-        hex_diff_blocks,
-        reg_blocks,
-        reg_diff_blocks,
-        struct_layouts,
-        annotations,
-        inline_images,
-        diagrams,
-        mermaid_svgs: req.mermaid_svgs,
-        warnings: warnings.clone(),
-    };
-
-    let html = build_self_contained_html(&payload);
-    atomic_write(req.output_path, html.as_bytes())
-        .map_err(|e| format!("写入导出 HTML 失败：{e}"))?;
-
-    Ok(ExportHtmlResult {
-        output_path: normalize_slashes(req.output_path),
-        bytes_written: html.len(),
-        warnings,
-    })
 }

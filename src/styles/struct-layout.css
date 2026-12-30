@@ -151,13 +151,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.emde-struct-abi-tag {
-  font-family: var(--emde-font-mono);
-  font-size: 12px;
-  color: var(--emde-fg-muted);
-  margin: 3px 0 9px;
-}
-
 /* C Struct Memory Layout (Scheme A: calm neutral alternating tones by default, accent on hover/focus) */
 .struct-tone-0,
 .struct-tone-2,

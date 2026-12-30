@@ -881,12 +881,12 @@ function renderCard(info: SymbolPeekInfo, rect: CtrlPeekAnchorRect): void {
           ]
         : [
             ["HEX", "hex", radices.hex],
-            ["DEC", "dec", radices.decUnsigned],
+            ["DEC", "dec", radices.decPrimary],
             ...(radices.scientific
               ? ([["SCI", "sci", radices.scientific]] as [string, RadixKind, string][])
               : []),
-            ...(radices.decSigned32
-              ? ([["i32", "i32", radices.decSigned32]] as [string, RadixKind, string][])
+            ...(radices.altIntLabel && radices.altIntValue
+              ? ([[radices.altIntLabel, "i32", radices.altIntValue]] as [string, RadixKind, string][])
               : []),
             ["BIN", "bin", radices.binGrouped],
             ...(radices.ascii

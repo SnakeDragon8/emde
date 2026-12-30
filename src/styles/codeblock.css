@@ -7,6 +7,7 @@
   border-radius: var(--emde-radius-md);
   background: var(--emde-bg-code);
   overflow: visible;
+  contain: style;
   transition: border-color 0.14s;
 }
 
@@ -91,17 +92,6 @@
 .emde-code-collapsed-bar:hover {
   background: var(--emde-bg-hover);
   color: var(--emde-fg);
-}
-
-.emde-tb-lang-input {
-  font-family: var(--emde-font-mono);
-  font-size: 12px;
-  width: 86px;
-  padding: 1px 4px;
-  border: 1px solid var(--emde-accent);
-  border-radius: 4px;
-  background: var(--emde-bg);
-  outline: none;
 }
 
 .emde-tb-csp {
@@ -379,9 +369,9 @@
 .emde-source-editor .cm-line span.emde-ctrl-link-hover,
 .emde-source-editor .cm-line span.emde-ctrl-link-hover span {
   text-decoration: underline;
-  text-decoration-color: var(--emde-accent);
+  text-decoration-color: var(--emde-ctrl-hover-fg);
   text-underline-offset: 2px;
-  color: var(--emde-accent);
+  color: var(--emde-ctrl-hover-fg);
   cursor: pointer;
 }
 
@@ -404,7 +394,7 @@
 }
 
 .emde-codeblock-wrapper.is-drifted {
-  border-color: rgba(217, 119, 6, 0.45);
+  border-color: color-mix(in srgb, var(--emde-warn) 48%, transparent);
 }
 
 .emde-codeblock-wrapper.is-drifted .emde-tb-actions {
@@ -413,12 +403,12 @@
 
 .emde-tb-btn.emde-tb-drift {
   color: var(--emde-warn);
-  background: rgba(217, 119, 6, 0.1);
+  background: color-mix(in srgb, var(--emde-warn) 12%, transparent);
   font-weight: 500;
 }
 
 .emde-tb-btn.emde-tb-drift:hover {
-  background: rgba(217, 119, 6, 0.18);
+  background: color-mix(in srgb, var(--emde-warn) 20%, transparent);
   color: var(--emde-warn);
 }
 
@@ -532,11 +522,11 @@
 }
 
 .emde-diff-line.is-insert {
-  background: rgba(16, 185, 129, 0.13);
+  background: color-mix(in srgb, var(--emde-ok) 13%, transparent);
 }
 
 .emde-diff-line.is-delete {
-  background: rgba(239, 68, 68, 0.12);
+  background: color-mix(in srgb, var(--emde-danger) 12%, transparent);
 }
 
 .emde-diff-gutter {

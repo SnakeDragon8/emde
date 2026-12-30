@@ -19,11 +19,14 @@ describe("mermaidPreview", () => {
     expect(dark.theme).toBe("base");
     expect(dark.elk?.cycleBreakingStrategy).toBe("DEPTH_FIRST");
     expect(dark.elk?.nodePlacementStrategy).toBe("NETWORK_SIMPLEX");
-    expect(dark.markdownAutoWrap).toBe(false);
+    expect(dark.markdownAutoWrap).toBe(true);
+    expect(dark.flowchart?.wrappingWidth).toBeLessThanOrEqual(220);
     expect(dark.themeVariables?.background).toBe("#151517");
     expect(dark.themeVariables?.specialStateColor).toBe("#e4e4e7");
     expect(dark.themeCSS).toContain("opacity: 1 !important");
     expect(dark.themeCSS).toContain("border: none !important");
+    expect(dark.themeCSS).toContain("letter-spacing: 0 !important");
+    expect(dark.themeCSS).toContain("overflow: visible !important");
 
     expect(light.themeVariables?.background).toBe("#ffffff");
     expect(light.themeVariables?.specialStateColor).toBe("#3a3a3c");

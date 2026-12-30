@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { FilePlus2, FileText, FolderOpen, MonitorCog } from "lucide-react";
 import { fileLanguage, markdownPath } from "@/services/fileLanguage";
 import { resolveMarkdownLinkTarget } from "@/utils/linkTarget";
+import { parseImageFragment } from "@/editor/markdownRoundtrip";
 import type {
   ClangdStatus,
   ContextMenuEntry,
   ContextMenuState,
+  EdaSearchHit,
   InspectorSelection,
   OpenTab,
   OutlineItem,
@@ -451,6 +453,7 @@ export const App: React.FC = () => {
     paletteOpen,
     hunkReview,
     lightboxImage,
+    annotationStudio,
     desktopModalOpen,
     closeConfirm,
     contextMenu,
@@ -506,6 +509,52 @@ export const App: React.FC = () => {
       setFindActiveIdx(0);
     }
   }, [findOpen, findQuery, findActiveIdx, editorMode, activeTab?.relPath]);
+
+  const handleChangeFindQuery = useCallback((q: string) => {
+    setFindQuery(q);
+    setFindActiveIdx(0);
+  }, []);
+
+  const handleToggleFindReplace = useCallback(() => {
+    setFindShowReplace((v) => !v);
+  }, []);
+
+  const handleFindPrev = useCallback(() => {
+    setFindActiveIdx((i) =>
+      findMatchCount > 0 ? (i - 1 + findMatchCount) % findMatchCount : 0
+    );
+  }, [findMatchCount]);
+
+  const handleFindNext = useCallback(() => {
+    setFindActiveIdx((i) => (findMatchCount > 0 ? (i + 1) % findMatchCount : 0));
+  }, [findMatchCount]);
+
+  const handleReplaceOne = useCallback(() => {
+    if (!findQuery.trim()) return;
+    const remaining =
+      editorMode === "wysiwyg"
+        ? editorHandleRef.current?.replaceCurrent(replaceText) ?? 0
+        : sourceHandleRef.current?.replaceCurrent(findQuery, findActiveIdx, replaceText) ?? 0;
+    setFindMatchCount(remaining);
+  }, [editorMode, findActiveIdx, findQuery, replaceText]);
+
+  const handleReplaceAll = useCallback(() => {
+    if (!findQuery.trim()) return;
+    const count =
+      editorMode === "wysiwyg"
+        ? editorHandleRef.current?.replaceAll(replaceText) ?? 0
+        : sourceHandleRef.current?.replaceAll(findQuery, replaceText) ?? 0;
+    setFindMatchCount(0);
+    if (count > 0) {
+      pushToast(`已替换 ${count} 处`, { tone: "success", ms: 2000 });
+    }
+  }, [editorMode, findQuery, pushToast, replaceText]);
+
+  const handleCloseFind = useCallback(() => {
+    setFindOpen(false);
+    setFindShowReplace(false);
+    setFindQuery("");
+  }, []);
 
   const handleJumpOutline = useCallback(
     (pos: number) => {
@@ -842,7 +891,50 @@ export const App: React.FC = () => {
   );
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
-  const handleOpenFileStable = useCallback((p: string) => void openFile(p), [openFile]);
+  const handleSelectPaletteEda = useCallback(
+    (hit: EdaSearchHit) => {
+      handleSelectInspector({
+        kind: "eda",
+        designator: hit.kind === "component" ? hit.name : null,
+        netName: hit.kind === "net" ? hit.name : null,
+        projectHint: hit.projectId,
+        autoOpen: true,
+        onTrackSymbol: handleTrackSymbolStable,
+        onFindReferences: findReferences,
+      });
+    },
+    [handleSelectInspector, handleTrackSymbolStable, findReferences]
+  );
+
+  const handleOpenFileStable = useCallback(
+    (p: string) => {
+      const lower = p.toLowerCase();
+      if (lower.endsWith(".pdf")) {
+        handleSelectInspector({
+          kind: "pdf",
+          src: p,
+          docPath: null,
+          title: p.split("/").pop() || p,
+          page: 1,
+          rect: null,
+          autoOpen: true,
+        });
+        return;
+      }
+      if (lower.endsWith(".epro2") || lower.endsWith(".epro") || lower.endsWith(".enet")) {
+        handleSelectInspector({
+          kind: "eda",
+          projectHint: p,
+          autoOpen: true,
+          onTrackSymbol: handleTrackSymbolStable,
+          onFindReferences: findReferences,
+        });
+        return;
+      }
+      void openFile(p);
+    },
+    [openFile, handleSelectInspector, handleTrackSymbolStable, findReferences]
+  );
   const handleCreateFileStable = useCallback(
     (p: string) => void handleCreateFile(p),
     [handleCreateFile]
@@ -945,6 +1037,21 @@ export const App: React.FC = () => {
         }
         return;
       }
+      if (resolved.relPath.toLowerCase().endsWith(".pdf")) {
+        const parsed = parseImageFragment(rawHref);
+        const page = parsed.kind === "pdf_crop" ? parsed.page : 1;
+        const rect = parsed.kind === "pdf_crop" ? parsed.rect ?? null : null;
+        handleSelectInspector({
+          kind: "pdf",
+          src: resolved.relPath,
+          docPath: null,
+          title: resolved.relPath.split("/").pop() || resolved.relPath,
+          page,
+          rect,
+          autoOpen: true,
+        });
+        return;
+      }
       if (resolved.relPath === currentRelPath) {
         if (resolved.fragment) {
           const ok = editorHandleRef.current?.scrollToHeading(resolved.fragment);
@@ -972,7 +1079,7 @@ export const App: React.FC = () => {
         await openFile(resolved.relPath);
       })();
     },
-    [activeTabRef, openFile, pushToast, tabsRef]
+    [activeTabRef, handleSelectInspector, openFile, pushToast, tabsRef]
   );
 
   const handleAnchorSynced = useCallback(
@@ -1106,13 +1213,94 @@ export const App: React.FC = () => {
   }, [showRightInspector, rightInspectorMounted]);
   const shouldMountRightInspector = showRightInspector || rightInspectorMounted;
 
+  const handleInsertPdfExcerpt = useCallback(
+    (markdownSrc: string, alt: string) => {
+      const curTab = activeTabRef.current;
+      if (!curTab || !markdownPath.test(curTab.relPath)) {
+        pushToast("请先打开一个 Markdown 文档再插入切片", { tone: "info" });
+        return;
+      }
+      if (editorMode === "wysiwyg" && editorHandleRef.current) {
+        editorHandleRef.current.insertPdfExcerpt(markdownSrc, alt);
+      } else if (sourceHandleRef.current) {
+        sourceHandleRef.current.insertTextAtCursor(`\n![${alt}](${markdownSrc})\n`);
+      } else {
+        return;
+      }
+      pushToast(`已插入手册切片「${alt}」`, { tone: "success", ms: 2000 });
+    },
+    [activeTabRef, editorMode, pushToast]
+  );
+
+  const handleInsertMarkdownLink = useCallback(
+    (label: string, href: string) => {
+      const curTab = activeTabRef.current;
+      if (!curTab || !markdownPath.test(curTab.relPath)) {
+        pushToast("请先打开一个 Markdown 文档再插入链接", { tone: "info" });
+        return;
+      }
+      if (editorMode === "wysiwyg" && editorHandleRef.current) {
+        editorHandleRef.current.insertMarkdownLink(label, href);
+      } else if (sourceHandleRef.current) {
+        sourceHandleRef.current.insertTextAtCursor(`[${label}](${href})`);
+      } else {
+        return;
+      }
+      pushToast(`已插入链接「${label}」`, { tone: "success", ms: 1800 });
+    },
+    [activeTabRef, editorMode, pushToast]
+  );
+
+  const handleInsertEdaEmbed = useCallback(
+    (markdownSrc: string, alt: string) => {
+      const curTab = activeTabRef.current;
+      if (!curTab || !markdownPath.test(curTab.relPath)) {
+        pushToast("请先打开一个 Markdown 文档再插入原理图", { tone: "info" });
+        return;
+      }
+      if (editorMode === "wysiwyg" && editorHandleRef.current) {
+        editorHandleRef.current.insertPdfExcerpt(markdownSrc, alt);
+      } else if (sourceHandleRef.current) {
+        sourceHandleRef.current.insertTextAtCursor(`\n![${alt}](${markdownSrc})\n`);
+      } else {
+        return;
+      }
+      pushToast(`已插入原理图「${alt}」`, { tone: "success", ms: 2000 });
+    },
+    [activeTabRef, editorMode, pushToast]
+  );
+
+  const handleInsertMarkdownBlock = useCallback(
+    (markdown: string, toastLabel?: string) => {
+      const curTab = activeTabRef.current;
+      if (!curTab || !markdownPath.test(curTab.relPath)) {
+        pushToast("请先打开一个 Markdown 文档再插入内容", { tone: "info" });
+        return;
+      }
+      if (editorMode === "wysiwyg" && editorHandleRef.current) {
+        editorHandleRef.current.insertMarkdownBlock(markdown);
+      } else if (sourceHandleRef.current) {
+        sourceHandleRef.current.insertTextAtCursor(`\n${markdown}\n`);
+      } else {
+        return;
+      }
+      pushToast(toastLabel || "已插入内容到文档", { tone: "success", ms: 2000 });
+    },
+    [activeTabRef, editorMode, pushToast]
+  );
+
   const activeDocKey = activeTab ? (activeTab.isUntitled ? activeTab.id : activeTab.relPath) : "";
+  const activeMarkdownDocPath =
+    activeTab && !activeTab.isUntitled && markdownPath.test(activeTab.relPath)
+      ? activeTab.relPath
+      : null;
   const inspectorShell = useMemo<InspectorShellProps>(
     () => ({
       open: rightSidebarOpen,
       width: rightWidth,
       isExpandedWidth: isRightExpandedWidth,
       docKey: activeDocKey,
+      activeDocPath: activeMarkdownDocPath,
       theme,
       viewMode,
       f8Highlights,
@@ -1124,6 +1312,7 @@ export const App: React.FC = () => {
       rightWidth,
       isRightExpandedWidth,
       activeDocKey,
+      activeMarkdownDocPath,
       theme,
       viewMode,
       f8Highlights,
@@ -1166,6 +1355,10 @@ export const App: React.FC = () => {
       onChangeAbi: setActiveAbi,
       onOpenLightbox: handleOpenLightbox,
       onOpenLink: handleOpenMarkdownLink,
+      onInsertPdfExcerpt: handleInsertPdfExcerpt,
+      onInsertEdaEmbed: handleInsertEdaEmbed,
+      onInsertMarkdownLink: handleInsertMarkdownLink,
+      onInsertMarkdownBlock: handleInsertMarkdownBlock,
       onToggleF8Term: handleToggleF8Term,
       onClearAllF8: handleClearAllF8,
       onFindReferences: findReferences,
@@ -1188,6 +1381,10 @@ export const App: React.FC = () => {
       setActiveAbi,
       handleOpenLightbox,
       handleOpenMarkdownLink,
+      handleInsertPdfExcerpt,
+      handleInsertEdaEmbed,
+      handleInsertMarkdownLink,
+      handleInsertMarkdownBlock,
       handleToggleF8Term,
       handleClearAllF8,
       findReferences,
@@ -1310,45 +1507,14 @@ export const App: React.FC = () => {
             }
             showReplace={findShowReplace}
             replaceText={replaceText}
-            onChangeQuery={(q) => {
-              setFindQuery(q);
-              setFindActiveIdx(0);
-            }}
+            onChangeQuery={handleChangeFindQuery}
             onChangeReplaceText={setReplaceText}
-            onToggleReplace={() => setFindShowReplace((v) => !v)}
-            onPrev={() =>
-              setFindActiveIdx((i) =>
-                findMatchCount > 0 ? (i - 1 + findMatchCount) % findMatchCount : 0
-              )
-            }
-            onNext={() =>
-              setFindActiveIdx((i) => (findMatchCount > 0 ? (i + 1) % findMatchCount : 0))
-            }
-            onReplaceOne={() => {
-              if (!findQuery.trim()) return;
-              const remaining =
-                editorMode === "wysiwyg"
-                  ? editorHandleRef.current?.replaceCurrent(replaceText) ?? 0
-                  : sourceHandleRef.current?.replaceCurrent(findQuery, findActiveIdx, replaceText) ??
-                    0;
-              setFindMatchCount(remaining);
-            }}
-            onReplaceAll={() => {
-              if (!findQuery.trim()) return;
-              const count =
-                editorMode === "wysiwyg"
-                  ? editorHandleRef.current?.replaceAll(replaceText) ?? 0
-                  : sourceHandleRef.current?.replaceAll(findQuery, replaceText) ?? 0;
-              setFindMatchCount(0);
-              if (count > 0) {
-                pushToast(`已替换 ${count} 处`, { tone: "success", ms: 2000 });
-              }
-            }}
-            onClose={() => {
-              setFindOpen(false);
-              setFindShowReplace(false);
-              setFindQuery("");
-            }}
+            onToggleReplace={handleToggleFindReplace}
+            onPrev={handleFindPrev}
+            onNext={handleFindNext}
+            onReplaceOne={handleReplaceOne}
+            onReplaceAll={handleReplaceAll}
+            onClose={handleCloseFind}
           />
           {!activeTab ? (
             <div className="emde-welcome">
@@ -1566,6 +1732,8 @@ export const App: React.FC = () => {
         onJumpOutline={handleJumpPaletteOutline}
         onOpenFile={handleOpenFileStable}
         onSelectSymbol={handleSelectPaletteSymbol}
+        onSelectSvdRegister={handleInspectSvdRegister}
+        onSelectEdaHit={handleSelectPaletteEda}
       />
 
       {hunkReview && (

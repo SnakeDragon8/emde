@@ -1,5 +1,6 @@
+use crate::c_preprocess::PreparedCSource;
 use crate::macros::{eval_c_const_expr, expand_macro_expr, MacroLookup};
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree_with_prep, SupportedLang};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -355,9 +356,23 @@ fn node_has_packed_attribute(node: Node, body: Node, bytes: &[u8]) -> bool {
     false
 }
 
+fn has_packed_in_prep(prep: &PreparedCSource<'_>, node: Node, body: Node, bytes: &[u8]) -> bool {
+    if prep.has_packed_in_range(node.start_byte(), node.end_byte(), body.byte_range()) {
+        return true;
+    }
+    // Also catch leading `__packed struct Foo { ... };` immediately before `node`
+    let ns = node.start_byte();
+    prep.masked().iter().any(|m| {
+        m.is_packed
+            && m.end_byte <= ns
+            && bytes[m.end_byte..ns].iter().all(|b| b.is_ascii_whitespace())
+    })
+}
+
 fn collect_structs<L: MacroLookup + ?Sized>(
     node: Node,
     code: &str,
+    prep: &PreparedCSource<'_>,
     pragma_timeline: &[(usize, Option<usize>)],
     defines: &L,
     out: &mut Vec<ParsedStruct>,
@@ -375,7 +390,8 @@ fn collect_structs<L: MacroLookup + ?Sized>(
                                 .map(|n| node_text(n, bytes).trim().to_string())
                         })
                         .unwrap_or_else(|| "AnonymousStruct".to_string());
-                    let packed = node_has_packed_attribute(node, body, bytes);
+                    let packed = node_has_packed_attribute(node, body, bytes)
+                        || has_packed_in_prep(prep, node, body, bytes);
                     let pragma_pack = lookup_pragma_pack(pragma_timeline, node.start_position().row + 1);
                     let fields = parse_struct_body(body, bytes, defines);
                     if !fields.is_empty() {
@@ -393,7 +409,8 @@ fn collect_structs<L: MacroLookup + ?Sized>(
     } else if node.kind() == "struct_specifier" {
         if let Some(body) = node.child_by_field_name("body") {
             if let Some(name_node) = node.child_by_field_name("name") {
-                let packed = node_has_packed_attribute(node, body, bytes);
+                let packed = node_has_packed_attribute(node, body, bytes)
+                    || has_packed_in_prep(prep, node, body, bytes);
                 let pragma_pack = lookup_pragma_pack(pragma_timeline, node.start_position().row + 1);
                 let fields = parse_struct_body(body, bytes, defines);
                 if !fields.is_empty() {
@@ -411,7 +428,7 @@ fn collect_structs<L: MacroLookup + ?Sized>(
 
     let mut cur = node.walk();
     for ch in node.children(&mut cur) {
-        collect_structs(ch, code, pragma_timeline, defines, out);
+        collect_structs(ch, code, prep, pragma_timeline, defines, out);
     }
 }
 
@@ -489,7 +506,7 @@ pub fn compute_struct_layouts_with_known<L: MacroLookup + ?Sized>(
     if !code.contains("struct") {
         return Vec::new();
     }
-    let Some(tree) = with_parser(SupportedLang::C, |parser| parser.parse(code, None)).flatten() else {
+    let Some((tree, prep)) = parse_tree_with_prep(SupportedLang::C, code) else {
         return Vec::new();
     };
 
@@ -497,7 +514,7 @@ pub fn compute_struct_layouts_with_known<L: MacroLookup + ?Sized>(
     let mut typedef_aliases = HashMap::new();
     collect_typedef_aliases(tree.root_node(), code.as_bytes(), &mut typedef_aliases);
     let mut parsed_structs = Vec::new();
-    collect_structs(tree.root_node(), code, &pragma_timeline, defines, &mut parsed_structs);
+    collect_structs(tree.root_node(), code, &prep, &pragma_timeline, defines, &mut parsed_structs);
 
     let mut known: HashMap<String, (usize, usize)> = external_known.cloned().unwrap_or_default();
     let mut layouts = Vec::new();
@@ -787,5 +804,77 @@ typedef struct {
         assert_eq!(payload.size, 0);
         assert_eq!(payload.array_len, Some(0));
         assert_eq!(payload.type_name, "uint8_t[]");
+    }
+
+    #[test]
+    fn parses_cmsis_io_qualified_register_structs_with_exact_names_types_and_offsets() {
+        let code = r#"
+typedef struct
+{
+  __IO uint32_t MODER;       /*!< GPIO port mode register,               Address offset: 0x00      */
+  __IO uint32_t OTYPER;      /*!< GPIO port output type register,        Address offset: 0x04      */
+  __IO uint32_t OSPEEDR;     /*!< GPIO port output speed register,       Address offset: 0x08      */
+  __IO uint32_t PUPDR;       /*!< GPIO port pull-up/pull-down register,  Address offset: 0x0C      */
+  __I  uint32_t IDR;         /*!< GPIO port input data register,         Address offset: 0x10      */
+  __IO uint32_t ODR;         /*!< GPIO port output data register,        Address offset: 0x14      */
+  __O  uint32_t BSRR;        /*!< GPIO port bit set/reset register,      Address offset: 0x18      */
+  __IO uint32_t LCKR;        /*!< GPIO port configuration lock register, Address offset: 0x1C      */
+  __IO uint32_t AFR[2];      /*!< GPIO alternate function registers,     Address offset: 0x20-0x24 */
+  __IO uint32_t BRR;         /*!< GPIO Bit Reset register,               Address offset: 0x28      */
+} GPIO_TypeDef;
+
+typedef struct {
+  __IO uint16_t CR1;
+       uint16_t RESERVED0;
+  __IO uint8_t  FLAG;
+  __IO uint8_t  CTRL;
+  __IO uint16_t SR;
+} SPI_Compact_TypeDef;
+
+typedef __packed struct {
+  __IO uint8_t  tag;
+  __IO uint32_t addr;
+} PackedCmsis_t;
+"#;
+        let defs = HashMap::new();
+        let layouts = compute_struct_layouts(code, &AbiSpec::default(), &defs);
+        let gpio = layouts.iter().find(|s| s.name == "GPIO_TypeDef").unwrap();
+        assert_eq!(gpio.total_size, 44);
+        assert_eq!(gpio.padding_bytes, 0);
+        let names: Vec<&str> = gpio.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["MODER", "OTYPER", "OSPEEDR", "PUPDR", "IDR", "ODR", "BSRR", "LCKR", "AFR", "BRR"]
+        );
+        assert_eq!(gpio.fields[0].type_name, "uint32_t");
+        assert_eq!(gpio.fields[0].offset, 0x00);
+        assert_eq!(gpio.fields[6].name, "BSRR");
+        assert_eq!(gpio.fields[6].offset, 0x18);
+        assert_eq!(gpio.fields[8].name, "AFR");
+        assert_eq!(gpio.fields[8].type_name, "uint32_t[2]");
+        assert_eq!(gpio.fields[8].offset, 0x20);
+        assert_eq!(gpio.fields[8].size, 8);
+        assert_eq!(gpio.fields[9].name, "BRR");
+        assert_eq!(gpio.fields[9].offset, 0x28);
+
+        let spi = layouts.iter().find(|s| s.name == "SPI_Compact_TypeDef").unwrap();
+        assert_eq!(spi.total_size, 8);
+        assert_eq!(spi.fields[0].name, "CR1");
+        assert_eq!(spi.fields[0].size, 2);
+        assert_eq!(spi.fields[1].offset, 2);
+        assert_eq!(spi.fields[2].name, "FLAG");
+        assert_eq!(spi.fields[2].size, 1);
+        assert_eq!(spi.fields[2].offset, 4);
+        assert_eq!(spi.fields[3].name, "CTRL");
+        assert_eq!(spi.fields[3].offset, 5);
+        assert_eq!(spi.fields[4].name, "SR");
+        assert_eq!(spi.fields[4].offset, 6);
+
+        let packed = layouts.iter().find(|s| s.name == "PackedCmsis_t").unwrap();
+        assert!(packed.packed_detected);
+        assert_eq!(packed.total_size, 5);
+        assert_eq!(packed.fields[0].name, "tag");
+        assert_eq!(packed.fields[1].name, "addr");
+        assert_eq!(packed.fields[1].offset, 1);
     }
 }

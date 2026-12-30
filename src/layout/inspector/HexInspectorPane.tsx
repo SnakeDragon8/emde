@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, CheckCircle2, FileCode2, RotateCcw, XCircle } from "lucide-react";
+import { Check, CheckCircle2, FileCode2, Info, RotateCcw, XCircle } from "lucide-react";
 import type {
   EndiannessMode,
   HexAnalysisOverrides,
@@ -232,7 +232,13 @@ export const HexInspectorPane: React.FC<HexInspectorPaneProps> = ({
           <div className="emde-hex-insp-verify-list">
             {analysis.verifications.map((v, idx) => (
               <div key={idx} className={`emde-hex-insp-verify is-${v.status}`}>
-                {v.status === "pass" ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                {v.status === "pass" ? (
+                  <CheckCircle2 size={13} />
+                ) : v.status === "computedOnly" ? (
+                  <Info size={13} />
+                ) : (
+                  <XCircle size={13} />
+                )}
                 <span>
                   {v.algorithm.toUpperCase()} {v.computedHex}
                   {v.expectedHex && v.status === "fail" ? ` ≠ ${v.expectedHex}` : ""}

@@ -15,7 +15,7 @@ interface CloseConfirmModalProps {
   onCancel: () => void;
 }
 
-export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ state, onCancel }) => {
+export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(({ state, onCancel }) => {
   useEffect(() => {
     if (!state) return;
     return registerBlockingOverlay("close-confirm-modal", { onEscape: onCancel });
@@ -73,4 +73,4 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = ({ state, onC
       </div>
     </div>
   );
-};
+});

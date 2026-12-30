@@ -84,7 +84,7 @@
 }
 
 .emde-ctrl-peek-meta.tone-accent {
-  color: var(--emde-blue);
+  color: var(--emde-accent);
 }
 
 .emde-ctrl-peek-meta.tone-warn {

@@ -4,9 +4,37 @@ import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
 
+const MERMAID_ELK_DEAD_STUB = "\0emde-mermaid-elk-dead-stub";
+
 export default defineConfig({
   plugins: [
     react(),
+    {
+      // `@mermaid-js/layout-elk@0.2.3` accidentally inlines a duplicate copy of `mermaid.core.mjs`'s
+      // lazy diagram/KaTeX/dagre/cose-bilkent registry inside `mermaid-layout-elk.core/`.
+      // The real `mermaid` package owns all diagram & layout loaders; ELK only invokes `render-*.mjs`.
+      // Stubbing those unreachable duplicate dynamic imports removes ~4-5 MB of duplicated chunks.
+      name: "emde-dedupe-mermaid-elk",
+      enforce: "pre",
+      resolveId(source, importer) {
+        if (
+          importer &&
+          /[\\/]@mermaid-js[\\/]layout-elk[\\/]dist[\\/]chunks[\\/]mermaid-layout-elk\.core[\\/]/.test(
+            importer
+          ) &&
+          /^\.\/(?!render-|chunk-|sizeCapture-).+\.mjs$/.test(source)
+        ) {
+          return MERMAID_ELK_DEAD_STUB;
+        }
+        return null;
+      },
+      load(id) {
+        if (id === MERMAID_ELK_DEAD_STUB) {
+          return "export const diagram = {}; export const render = () => {}; export default {};";
+        }
+        return null;
+      },
+    },
     {
       name: "emde-woff2",
       enforce: "pre",

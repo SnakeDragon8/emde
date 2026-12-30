@@ -38,7 +38,7 @@ use crate::cache::{
 use emde_core::fs::normalize_path as strip_verbatim_prefix;
 #[cfg(test)]
 use crate::make_parser;
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree, SupportedLang};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -307,7 +307,7 @@ pub fn extract_symbol_source(
     }
 
     let lang = SupportedLang::from_alias(language).unwrap_or(SupportedLang::C);
-    let tree = with_parser(lang, |parser| parser.parse(source, None)).flatten()?;
+    let tree = parse_tree(lang, source)?;
     let bytes = source.as_bytes();
 
     if let Some(node) = find_symbol_node(tree.root_node(), bytes, symbol_name) {
@@ -846,7 +846,7 @@ fn find_symbol_in_snippet(
         return None;
     }
     let lang = SupportedLang::from_alias(current_lang).unwrap_or(SupportedLang::C);
-    if let Some(tree) = with_parser(lang, |p| p.parse(code, None)).flatten() {
+    if let Some(tree) = parse_tree(lang, code) {
         if let Some(node) = find_symbol_node(tree.root_node(), code.as_bytes(), symbol_name) {
             let kind = symbol_kind_for_target(node, code.as_bytes(), symbol_name)
                 .or_else(|| symbol_name_and_kind(node, code.as_bytes()).map(|(_, k)| k))
@@ -1779,7 +1779,7 @@ fn lookup_struct_field(
         if let Some(code) = snippet_opt {
             if code.contains(symbol_name) && code.contains("struct") {
                 let lang = SupportedLang::from_alias(current_lang).unwrap_or(SupportedLang::C);
-                if let Some(tree) = with_parser(lang, |p| p.parse(code, None)).flatten() {
+                if let Some(tree) = parse_tree(lang, code) {
                     if let Some((struct_name, line_no, sig)) = find_struct_field_in_tree(
                         tree.root_node(),
                         code.as_bytes(),

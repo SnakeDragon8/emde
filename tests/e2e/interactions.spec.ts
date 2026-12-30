@@ -1110,3 +1110,109 @@ test("exits trailing tables cleanly, relocates caret on Ctrl+Enter, and avoids s
   await page.keyboard.press("Enter");
   await expect(page.locator(".ProseMirror > p")).toHaveCount(1);
 });
+
+test("Dual-theme images support GitHub fragments, auto suffix pairing, and light-only print from Dark mode", async ({
+  page,
+  workspace,
+}) => {
+  const lightSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><rect width="200" height="60" fill="#ffffff"/><text x="12" y="36" fill="#0f172a">LIGHT_VARIANT</text></svg>';
+  const darkSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><rect width="200" height="60" fill="#141820"/><text x="12" y="36" fill="#f1f5f9">DARK_VARIANT</text></svg>';
+
+  await workspace.writeFile("assets/block_light.svg", lightSvg);
+  await workspace.writeFile("assets/block_dark.svg", darkSvg);
+  await workspace.writeFile("assets/auto_arch.svg", lightSvg);
+  await workspace.writeFile("assets/auto_arch_dark.svg", darkSvg);
+  await workspace.writeFile("assets/badge_dark.svg", darkSvg);
+
+  await workspace.writeFile(
+    "docs/dual_theme_images.md",
+    [
+      "# 双主题图片验收",
+      "",
+      "![显式浅色图](../assets/block_light.svg#gh-light-mode-only)",
+      "",
+      "![显式深色图](../assets/block_dark.svg#gh-dark-mode-only)",
+      "",
+      "同行文字说明 ![深色徽章](../assets/badge_dark.svg#gh-dark-mode-only) 必须保留可见。",
+      "",
+      "![自动双主题框图](../assets/auto_arch.svg)",
+      "",
+    ].join("\n")
+  );
+  await workspace.setSession([{ path: "docs/dual_theme_images.md" }], "docs/dual_theme_images.md");
+  await page.goto("/");
+  await expect(page.locator(".emde-tab.active")).toContainText("dual_theme_images.md");
+
+  const ghLight = page.locator('img.emde-inline-image[alt="显式浅色图"]');
+  const ghDark = page.locator('img.emde-inline-image[alt="显式深色图"]');
+  const inlineBadge = page.locator('img.emde-inline-image[alt="深色徽章"]');
+  const inlineProseP = page.locator(".ProseMirror p", { hasText: "同行文字说明" });
+  const autoArch = page.locator('img.emde-inline-image[alt="自动双主题框图"]');
+
+  const switchTheme = async (theme: "light" | "sepia" | "dark") => {
+    await page.getByTestId("topbar-more-btn").click();
+    await page.locator(".emde-more-seg-btn").nth(["light", "sepia", "dark"].indexOf(theme)).click();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+  };
+
+  // 1. Light theme: gh-light visible, gh-dark & its standalone paragraph collapsed, inline prose preserved, auto_arch uses light file
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(ghLight).toBeVisible();
+  await expect(ghDark).toBeHidden();
+  await expect(page.locator('.ProseMirror p[data-theme-only-block="dark"]')).toHaveCSS("display", "none");
+  await expect(inlineProseP).toBeVisible();
+  await expect(inlineBadge).toBeHidden();
+  await expect(autoArch).toBeVisible();
+  await expect(autoArch).toHaveAttribute("src", /assets\/auto_arch\.svg$/);
+
+  // 2. Dark theme: gh-dark visible with original (no invert), gh-light collapsed, auto_arch swaps to auto_arch_dark.svg un-inverted
+  await switchTheme("dark");
+  await expect(ghLight).toBeHidden();
+  await expect(page.locator('.ProseMirror p[data-theme-only-block="light"]')).toHaveCSS("display", "none");
+  await expect(ghDark).toBeVisible();
+  await expect(ghDark).toHaveAttribute("data-dark-adapt", "original");
+  await expect(ghDark).toHaveCSS("filter", "none");
+  await expect(inlineBadge).toBeVisible();
+
+  await expect(autoArch).toHaveAttribute("src", /assets\/auto_arch_dark\.svg$/);
+  await expect(autoArch).toHaveAttribute("data-dark-adapt", "original");
+  await expect(autoArch).toHaveAttribute("data-dark-native", "true");
+  await expect(autoArch).toHaveCSS("filter", "none");
+
+  // Double-clicking paired image in Dark opens Lightbox with dark native SVG and zero invert filter
+  await autoArch.dblclick();
+  const lightbox = page.getByTestId("image-lightbox");
+  await expect(lightbox).toBeVisible();
+  const lbImg = lightbox.locator("img");
+  await expect(lbImg).toHaveAttribute("src", /assets\/auto_arch_dark\.svg$/);
+  await expect(lbImg).toHaveAttribute("data-dark-adapt", "original");
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
+
+  // 3. Sepia theme: behaves like Light paper (shows light variants)
+  await switchTheme("sepia");
+  await expect(ghLight).toBeVisible();
+  await expect(ghDark).toBeHidden();
+  await expect(autoArch).toHaveAttribute("src", /assets\/auto_arch\.svg$/);
+
+  // 4. Printing from Dark theme forces light assets (both #gh-light-mode-only and suffix-paired auto_arch.svg)
+  await switchTheme("dark");
+  await expect(autoArch).toHaveAttribute("src", /assets\/auto_arch_dark\.svg$/);
+
+  await page.emulateMedia({ media: "print" });
+  await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
+  await expect(ghLight).toBeVisible();
+  await expect(ghDark).toBeHidden();
+  await expect(autoArch).toHaveAttribute("src", /assets\/auto_arch\.svg$/);
+  await expect(autoArch).toHaveCSS("filter", "none");
+
+  // Restoring screen media + afterprint returns cleanly to Dark native assets
+  await page.evaluate(() => window.dispatchEvent(new Event("afterprint")));
+  await page.emulateMedia({ media: "screen" });
+  await expect(ghDark).toBeVisible();
+  await expect(ghLight).toBeHidden();
+  await expect(autoArch).toHaveAttribute("src", /assets\/auto_arch_dark\.svg$/);
+});

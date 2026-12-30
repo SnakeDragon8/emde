@@ -20,7 +20,7 @@ interface FindBarProps {
   onClose: () => void;
 }
 
-export const FindBar: React.FC<FindBarProps> = ({
+export const FindBar: React.FC<FindBarProps> = React.memo(({
   open,
   query,
   matchCount,
@@ -188,4 +188,4 @@ export const FindBar: React.FC<FindBarProps> = ({
       )}
     </div>
   );
-};
+});

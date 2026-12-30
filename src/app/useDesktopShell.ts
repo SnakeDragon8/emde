@@ -1,6 +1,10 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { preparePrintSemantics, preparePrintSources } from "@/codeblock/CodeBlockNodeView";
+import {
+  preparePrintThemeImages,
+  setThemeImagesPrintMode,
+} from "@/utils/themeImageVariants";
 import { ensureCtrlHoverGlobalTracking, hideCtrlHoverPeek } from "@/codeblock/ctrlHoverPeek";
 import type { ProseMirrorEditorHandle } from "@/editor/ProseMirrorEditor";
 import type { SourceEditorHandle } from "@/editor/SourceEditor";
@@ -38,6 +42,7 @@ export interface UseDesktopShellOptions {
   paletteOpen: boolean;
   hunkReview: HunkReviewMode;
   lightboxImage: LightboxImage | null;
+  annotationStudio?: unknown;
   desktopModalOpen: boolean;
   closeConfirm: CloseConfirmState | null;
   contextMenu: ContextMenuState | null;
@@ -88,6 +93,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
     paletteOpen,
     hunkReview,
     lightboxImage,
+    annotationStudio,
     desktopModalOpen,
     closeConfirm,
     contextMenu,
@@ -134,10 +140,15 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
   const handlePrint = useCallback(async () => {
     const tab = activeTabRef.current;
     if (!tab) return;
-    await Promise.all([preparePrintSemantics(), sourceHandleRef.current?.preparePrint()]);
+    await Promise.all([
+      preparePrintSemantics(),
+      preparePrintThemeImages(),
+      sourceHandleRef.current?.preparePrint(),
+    ]);
     if (activeTabRef.current?.id !== tab.id) return;
     pushLog("export", "打印 / PDF");
     preparePrintSources(true);
+    setThemeImagesPrintMode(true);
     sourceHandleRef.current?.setPrint(true);
     requestAnimationFrame(() => {
       window.print();
@@ -170,10 +181,12 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
     const media = window.matchMedia("print");
     const before = () => {
       preparePrintSources(true);
+      setThemeImagesPrintMode(true);
       sourceHandleRef.current?.setPrint(true);
     };
     const after = () => {
       preparePrintSources(false);
+      setThemeImagesPrintMode(false);
       sourceHandleRef.current?.setPrint(false);
     };
     const change = () => (media.matches ? before() : after());
@@ -491,7 +504,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
       if (!(e.ctrlKey || e.metaKey)) return;
       const key = e.key.toLowerCase();
       const hasBlockingModal = Boolean(
-        hunkReview || lightboxImage || desktopModalOpen || closeConfirm || contextMenu
+        hunkReview || lightboxImage || annotationStudio || desktopModalOpen || closeConfirm || contextMenu
       );
       if (key === "k" && !e.shiftKey && !e.altKey && !hasBlockingModal) {
         e.preventDefault();
@@ -625,6 +638,7 @@ export function useDesktopShell(opts: UseDesktopShellOptions) {
     paletteOpen,
     hunkReview,
     lightboxImage,
+    annotationStudio,
     desktopModalOpen,
     closeConfirm,
     contextMenu,

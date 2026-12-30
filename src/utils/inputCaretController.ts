@@ -140,6 +140,8 @@ class InputCaretController {
 
     if (hasNativeIpc()) {
       void this.syncNativeIme();
+      // Event-driven sync handles focus/key/composition edges immediately; slow fallback poll
+      // catches external OS tray IME toggles without burning 100 Win32 IPCs/min while idle.
       this.pollTimer = window.setInterval(() => {
         if (document.visibilityState !== "visible" || !document.hasFocus()) return;
         const active = document.activeElement as HTMLElement | null;
@@ -150,11 +152,12 @@ class InputCaretController {
                 active.isContentEditable ||
                 active.closest(".cm-editor")))
         );
-        const minInterval = isEditing ? 600 : 2000;
-        if (performance.now() - this.lastImeQuery >= minInterval) {
+        if (!isEditing) return;
+        const now = performance.now();
+        if (now - this.lastImeQuery >= 2400) {
           void this.syncNativeIme();
         }
-      }, 600);
+      }, 2400);
     }
 
     return () => {

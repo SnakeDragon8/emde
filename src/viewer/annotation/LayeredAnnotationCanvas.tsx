@@ -1,7 +1,8 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Code2, Cpu } from "lucide-react";
 import type { AnnotationDocument, AnnotationItem } from "@/types/emde";
 import { clampAnnCoord } from "./annotationComposite";
+import { computeAnnotationLayouts, findCollidingAnnotationIds } from "./annotationLayout";
 
 export interface LayeredAnnotationCanvasProps {
   baseImageUrl: string;
@@ -33,8 +34,31 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
   onOpenLinkReg,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const baseImgRef = useRef<HTMLImageElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const dragRef = useRef<DragMode | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 760, h: 420 });
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const sync = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 20 && rect.height > 20) {
+        setStageSize((prev) =>
+          Math.abs(prev.w - rect.width) >= 2 || Math.abs(prev.h - rect.height) >= 2
+            ? { w: rect.width, h: rect.height }
+            : prev
+        );
+      }
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [baseImageUrl]);
 
   const clientToNorm = (clientX: number, clientY: number): [number, number] | null => {
     const el = stageRef.current;
@@ -115,30 +139,202 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
     dragRef.current = null;
   };
 
-  const activeNoteItem =
-    doc.annotations.find((a) => a.id === (selectedItemId || hoveredId)) ?? null;
+  const selectedItem = selectedItemId
+    ? doc.annotations.find((a) => a.id === selectedItemId) ?? null
+    : null;
+  const hoveredItem =
+    hoveredId && hoveredId !== selectedItemId
+      ? doc.annotations.find((a) => a.id === hoveredId) ?? null
+      : null;
+  const activeNoteItem = selectedItem ?? hoveredItem ?? null;
+
+  const stageLayout = useMemo(
+    () => computeAnnotationLayouts(doc.annotations, stageSize.w, stageSize.h),
+    [doc.annotations, stageSize.w, stageSize.h]
+  );
+  const focusId = selectedItemId ?? hoveredId;
+  const collisionHiddenIds = useMemo(
+    () => findCollidingAnnotationIds(focusId, stageLayout),
+    [focusId, stageLayout]
+  );
+
+  const renderTopOverlayShape = (it: AnnotationItem, variant: "hover" | "selected") => {
+    const color = it.color || "#e5484d";
+    const isSel = variant === "selected";
+
+    if ((it.type === "box" || it.type === "highlight") && it.rect) {
+      const [x1, y1, x2, y2] = it.rect;
+      const w = Math.max(2, x2 - x1);
+      const h = Math.max(2, y2 - y1);
+      return (
+        <g key={`top-${variant}-${it.id}`} className={`emde-ann-top-layer is-${variant}`}>
+          {isSel && (
+            <rect
+              x={x1}
+              y={y1}
+              width={w}
+              height={h}
+              rx={6}
+              fill="none"
+              stroke="#ffffff"
+              strokeOpacity={0.85}
+              strokeWidth={7}
+              vectorEffect="non-scaling-stroke"
+              pointerEvents="none"
+            />
+          )}
+          <rect
+            x={x1}
+            y={y1}
+            width={w}
+            height={h}
+            rx={6}
+            fill="none"
+            stroke={color}
+            strokeWidth={isSel ? 4.5 : 3.8}
+            vectorEffect="non-scaling-stroke"
+            pointerEvents="none"
+          />
+          {editable &&
+            isSel &&
+            (
+              [
+                ["nw", x1, y1],
+                ["ne", x2, y1],
+                ["sw", x1, y2],
+                ["se", x2, y2],
+              ] as const
+            ).map(([corner, hx, hy]) => (
+              <circle
+                key={corner}
+                cx={hx}
+                cy={hy}
+                r={8}
+                fill="#ffffff"
+                stroke={color}
+                strokeWidth={2.5}
+                vectorEffect="non-scaling-stroke"
+                className="emde-ann-handle"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  (e.currentTarget as Element).setPointerCapture(e.pointerId);
+                  dragRef.current = {
+                    kind: "resize-rect",
+                    itemId: it.id,
+                    corner,
+                    orig: [x1, y1, x2, y2],
+                  };
+                }}
+              />
+            ))}
+        </g>
+      );
+    }
+
+    if (it.type === "arrow" && it.from && it.to) {
+      return (
+        <g key={`top-${variant}-${it.id}`} className={`emde-ann-top-layer is-${variant}`}>
+          {isSel && (
+            <line
+              x1={it.from[0]}
+              y1={it.from[1]}
+              x2={it.to[0]}
+              y2={it.to[1]}
+              stroke="#ffffff"
+              strokeOpacity={0.85}
+              strokeWidth={7}
+              vectorEffect="non-scaling-stroke"
+              pointerEvents="none"
+            />
+          )}
+          <line
+            x1={it.from[0]}
+            y1={it.from[1]}
+            x2={it.to[0]}
+            y2={it.to[1]}
+            stroke={color}
+            strokeWidth={isSel ? 4.5 : 3.8}
+            vectorEffect="non-scaling-stroke"
+            markerEnd={`url(#ann-arrow-${it.id})`}
+            pointerEvents="none"
+          />
+          {editable && isSel && (
+            <>
+              <circle
+                cx={it.from[0]}
+                cy={it.from[1]}
+                r={8}
+                fill="#ffffff"
+                stroke={color}
+                strokeWidth={2.5}
+                vectorEffect="non-scaling-stroke"
+                className="emde-ann-handle"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  (e.currentTarget as Element).setPointerCapture(e.pointerId);
+                  dragRef.current = { kind: "move-arrow-end", itemId: it.id, end: "from" };
+                }}
+              />
+              <circle
+                cx={it.to[0]}
+                cy={it.to[1]}
+                r={8}
+                fill="#ffffff"
+                stroke={color}
+                strokeWidth={2.5}
+                vectorEffect="non-scaling-stroke"
+                className="emde-ann-handle"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  (e.currentTarget as Element).setPointerCapture(e.pointerId);
+                  dragRef.current = { kind: "move-arrow-end", itemId: it.id, end: "to" };
+                }}
+              />
+            </>
+          )}
+        </g>
+      );
+    }
+
+    return null;
+  };
 
   return (
     <div className="emde-ann-canvas-wrap" data-testid="emde-annotation-canvas">
       <div
         ref={stageRef}
-        className="emde-ann-stage"
+        className={`emde-ann-stage${selectedItem ? " has-selection" : ""}`}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onClick={(e) => {
-          if (e.target === stageRef.current || (e.target as HTMLElement).tagName === "IMG") {
+          if (
+            e.target === stageRef.current ||
+            e.target === svgRef.current ||
+            e.target === baseImgRef.current
+          ) {
             onSelectItem?.(null);
           }
         }}
       >
         <img
+          ref={baseImgRef}
           src={baseImageUrl}
           alt={alt || "标注底图"}
           className="emde-ann-base-img"
           draggable={false}
+          onLoad={() => {
+            const rect = stageRef.current?.getBoundingClientRect();
+            if (rect && rect.width > 20 && rect.height > 20) {
+              setStageSize({ w: rect.width, h: rect.height });
+            }
+          }}
         />
 
         <svg
+          ref={svgRef}
           className="emde-ann-svg"
           viewBox="0 0 1000 1000"
           preserveAspectRatio="none"
@@ -159,8 +355,10 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
             ))}
           </defs>
 
+          {/* Base interactive shapes stay in stable DOM order to preserve pointer capture & hover stability */}
           {doc.annotations.map((it) => {
             const isSel = it.id === selectedItemId;
+            const isHovered = it.id === hoveredId;
             const color = it.color || "#e5484d";
 
             if ((it.type === "box" || it.type === "highlight") && it.rect) {
@@ -168,7 +366,7 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
               const w = Math.max(2, x2 - x1);
               const h = Math.max(2, y2 - y1);
               return (
-                <g key={it.id}>
+                <g key={it.id} data-ann-id={it.id}>
                   <rect
                     x={x1}
                     y={y1}
@@ -179,9 +377,10 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
                     stroke={color}
                     strokeWidth={isSel ? 4.5 : 3}
                     vectorEffect="non-scaling-stroke"
-                    className={`emde-ann-shape${editable ? " is-editable" : ""}${isSel ? " is-selected" : ""}`}
+                    className={`emde-ann-shape${editable ? " is-editable" : ""}${isSel ? " is-selected" : ""}${isHovered ? " is-hovered" : ""}`}
                     onMouseEnter={() => setHoveredId(it.id)}
                     onMouseLeave={() => setHoveredId((prev) => (prev === it.id ? null : prev))}
+                    onClick={(e) => e.stopPropagation()}
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       onSelectItem?.(it.id);
@@ -198,45 +397,13 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
                       };
                     }}
                   />
-                  {editable &&
-                    isSel &&
-                    (
-                      [
-                        ["nw", x1, y1],
-                        ["ne", x2, y1],
-                        ["sw", x1, y2],
-                        ["se", x2, y2],
-                      ] as const
-                    ).map(([corner, hx, hy]) => (
-                      <circle
-                        key={corner}
-                        cx={hx}
-                        cy={hy}
-                        r={8}
-                        fill="#ffffff"
-                        stroke={color}
-                        strokeWidth={2.5}
-                        vectorEffect="non-scaling-stroke"
-                        className="emde-ann-handle"
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          (e.currentTarget as Element).setPointerCapture(e.pointerId);
-                          dragRef.current = {
-                            kind: "resize-rect",
-                            itemId: it.id,
-                            corner,
-                            orig: [x1, y1, x2, y2],
-                          };
-                        }}
-                      />
-                    ))}
                 </g>
               );
             }
 
             if (it.type === "arrow" && it.from && it.to) {
               return (
-                <g key={it.id}>
+                <g key={it.id} data-ann-id={it.id}>
                   <line
                     x1={it.from[0]}
                     y1={it.from[1]}
@@ -246,7 +413,7 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
                     strokeWidth={isSel ? 4.5 : 3}
                     vectorEffect="non-scaling-stroke"
                     markerEnd={`url(#ann-arrow-${it.id})`}
-                    className={`emde-ann-shape${editable ? " is-editable" : ""}`}
+                    className={`emde-ann-shape${editable ? " is-editable" : ""}${isSel ? " is-selected" : ""}${isHovered ? " is-hovered" : ""}`}
                     onMouseEnter={() => setHoveredId(it.id)}
                     onMouseLeave={() => setHoveredId((prev) => (prev === it.id ? null : prev))}
                     onClick={(e) => {
@@ -254,46 +421,41 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
                       onSelectItem?.(it.id);
                     }}
                   />
-                  {editable && isSel && (
-                    <>
-                      <circle
-                        cx={it.from[0]}
-                        cy={it.from[1]}
-                        r={8}
-                        fill="#ffffff"
-                        stroke={color}
-                        strokeWidth={2.5}
-                        vectorEffect="non-scaling-stroke"
-                        className="emde-ann-handle"
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          (e.currentTarget as Element).setPointerCapture(e.pointerId);
-                          dragRef.current = { kind: "move-arrow-end", itemId: it.id, end: "from" };
-                        }}
-                      />
-                      <circle
-                        cx={it.to[0]}
-                        cy={it.to[1]}
-                        r={8}
-                        fill="#ffffff"
-                        stroke={color}
-                        strokeWidth={2.5}
-                        vectorEffect="non-scaling-stroke"
-                        className="emde-ann-handle"
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          (e.currentTarget as Element).setPointerCapture(e.pointerId);
-                          dragRef.current = { kind: "move-arrow-end", itemId: it.id, end: "to" };
-                        }}
-                      />
-                    </>
-                  )}
                 </g>
               );
             }
 
             return null;
           })}
+
+          {/* Thin leader lines for annotations shifted to avoid crowding */}
+          {doc.annotations.map((it) => {
+            const laid = stageLayout.labels.get(it.id);
+            if (!laid?.leader) return null;
+            const isHidden = collisionHiddenIds.has(it.id);
+            const isSel = it.id === selectedItemId;
+            const isHovered = it.id === hoveredId;
+            const color = it.color || "#e5484d";
+            return (
+              <line
+                key={`ldr-${it.id}`}
+                x1={laid.leader.x1}
+                y1={laid.leader.y1}
+                x2={laid.leader.x2}
+                y2={laid.leader.y2}
+                stroke={color}
+                strokeWidth={isSel ? 1.8 : 1.3}
+                strokeDasharray="3 2"
+                vectorEffect="non-scaling-stroke"
+                pointerEvents="none"
+                className={`emde-ann-leader${isSel ? " is-selected" : ""}${isHovered ? " is-hovered" : ""}${isHidden ? " is-collision-hidden" : ""}`}
+              />
+            );
+          })}
+
+          {/* Elevated paint-order overlay so hovered/selected strokes and resize handles always sit on top */}
+          {hoveredItem && renderTopOverlayShape(hoveredItem, "hover")}
+          {selectedItem && renderTopOverlayShape(selectedItem, "selected")}
         </svg>
 
         {/* Crisp HTML labels & callout pins (never distorted by non-square image aspect ratio) */}
@@ -301,13 +463,16 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
           {doc.annotations.map((it, idx) => {
             const color = it.color || "#e5484d";
             const isSel = it.id === selectedItemId;
+            const isHovered = it.id === hoveredId;
+            const isHidden = collisionHiddenIds.has(it.id);
 
             if (it.type === "callout" && it.point) {
               return (
                 <button
                   key={it.id}
                   type="button"
-                  className={`emde-ann-callout-pin${isSel ? " is-selected" : ""}`}
+                  data-ann-id={it.id}
+                  className={`emde-ann-callout-pin${isSel ? " is-selected" : ""}${isHovered ? " is-hovered" : ""}${isHidden ? " is-collision-hidden" : ""}`}
                   style={{
                     left: `${it.point[0] / 10}%`,
                     top: `${it.point[1] / 10}%`,
@@ -315,6 +480,7 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
                   }}
                   onMouseEnter={() => setHoveredId(it.id)}
                   onMouseLeave={() => setHoveredId((prev) => (prev === it.id ? null : prev))}
+                  onClick={(e) => e.stopPropagation()}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     onSelectItem?.(it.id);
@@ -329,31 +495,21 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
             }
 
             if (!it.label) return null;
-            let leftPct = 0;
-            let topPct = 0;
-            if ((it.type === "box" || it.type === "highlight") && it.rect) {
-              leftPct = it.rect[0] / 10;
-              topPct = Math.max(0, it.rect[1] / 10);
-            } else if (it.type === "arrow" && it.from && it.to) {
-              leftPct = (it.from[0] + it.to[0]) / 20;
-              topPct = Math.min(it.from[1], it.to[1]) / 10;
-            } else {
-              return null;
-            }
+            const laid = stageLayout.labels.get(it.id);
+            if (!laid) return null;
 
-            const flipInsideTop = topPct < 7;
-            const shiftRightEdge = leftPct > 76;
-            const transform = `${shiftRightEdge ? "translateX(-100%) " : ""}${flipInsideTop ? "translateY(4px)" : "translateY(-100%)"}`;
+            const leftPct = (laid.x / stageLayout.width) * 100;
+            const topPct = (laid.y / stageLayout.height) * 100;
 
             return (
               <button
                 key={`lbl-${it.id}`}
                 type="button"
-                className={`emde-ann-label-pill${isSel ? " is-selected" : ""}`}
+                data-ann-id={it.id}
+                className={`emde-ann-label-pill${isSel ? " is-selected" : ""}${isHovered ? " is-hovered" : ""}${isHidden ? " is-collision-hidden" : ""}`}
                 style={{
                   left: `${leftPct}%`,
                   top: `${topPct}%`,
-                  transform,
                   backgroundColor: color,
                 }}
                 onMouseEnter={() => setHoveredId(it.id)}
@@ -375,7 +531,7 @@ export const LayeredAnnotationCanvas: React.FC<LayeredAnnotationCanvasProps> = (
         <div className="emde-ann-note-bar" data-testid="emde-ann-note-bar">
           <div className="emde-ann-note-main">
             <span
-              className="emde-hex-field-dot"
+              className="emde-ann-dot"
               style={{ backgroundColor: activeNoteItem.color || "#e5484d" }}
             />
             <span className="emde-ann-note-title">{activeNoteItem.label || activeNoteItem.id}</span>

@@ -3,7 +3,7 @@ use crate::cache::{
     scan_project_files, CachedEnumFileIndex, CachedEnumerator, CachedFile, CachedMacroDef,
 };
 use crate::symbols::{cached_enums_index, SymbolOrigin};
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree, SupportedLang};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -706,7 +706,7 @@ fn extract_raw_enums_from_source(source: &str) -> CachedEnumFileIndex {
     if !source.contains("enum") {
         return CachedEnumFileIndex { groups, names };
     }
-    let Some(tree) = with_parser(SupportedLang::C, |parser| parser.parse(source, None)).flatten() else {
+    let Some(tree) = parse_tree(SupportedLang::C, source) else {
         return CachedEnumFileIndex { groups, names };
     };
     let bytes = source.as_bytes();

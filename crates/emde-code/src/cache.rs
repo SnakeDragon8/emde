@@ -14,7 +14,7 @@ const MAX_PROJECT_CACHE_ENTRIES: usize = 64;
 const MAX_SCAN_CACHE_ENTRIES: usize = 32;
 /// Safety ceiling on cached project directory scans when a filesystem watcher is active.
 /// Proactive `invalidate_paths` / `invalidate_workspace` evicts entries immediately on change.
-const WATCHED_SCAN_TTL_NS: u128 = 2_000_000_000; // 2.0 s
+const WATCHED_SCAN_TTL_NS: u128 = 30_000_000_000; // 30 s
 /// Safety ceiling preventing pathological accidental scans (e.g. opening `C:\`),
 /// while never truncating real embedded firmware repositories.
 pub(crate) const MAX_SCAN_FILES: usize = 16_384;

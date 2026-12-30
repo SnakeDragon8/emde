@@ -75,13 +75,18 @@
 }
 
 .emde-find-match {
-  background: rgba(250, 204, 21, 0.35);
+  background: color-mix(in srgb, var(--emde-warn) 32%, transparent);
   border-radius: 2px;
 }
 
 .emde-find-match.active {
-  background: rgba(249, 115, 22, 0.55);
-  outline: 1px solid rgba(234, 88, 12, 0.75);
+  background: color-mix(in srgb, var(--emde-warn) 52%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--emde-warn) 78%, transparent);
+}
+
+:root[data-theme="dark"] .emde-find-match.active {
+  background: color-mix(in srgb, var(--emde-warn) 38%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--emde-warn) 82%, transparent);
 }
 
 /* ==================== Floating Selection Quick Bar ==================== */
@@ -140,7 +145,7 @@
 }
 
 .emde-bubble-btn.danger:hover {
-  background: rgba(217, 45, 32, 0.1);
+  background: color-mix(in srgb, var(--emde-danger) 12%, transparent);
   color: var(--emde-danger);
 }
 
@@ -454,10 +459,4 @@
 .emde-lang-option.active {
   background: var(--emde-accent-soft);
   color: var(--emde-accent);
-}
-
-.emde-lang-option-tag {
-  font-family: var(--emde-font-ui);
-  font-size: 11.5px;
-  color: var(--emde-fg-muted);
 }

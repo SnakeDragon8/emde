@@ -391,21 +391,34 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
       const cs = getComputedStyle(canvas);
       pal = {
         theme,
-        bg: cs.getPropertyValue("--emde-bg-code").trim() || (theme === "dark" ? "#151517" : "#ffffff"),
+        bg:
+          cs.getPropertyValue("--emde-bg-code").trim() ||
+          (theme === "dark" ? "#151517" : theme === "sepia" ? "#f7f5eb" : "#ffffff"),
         headerBg:
           cs.getPropertyValue("--emde-bg-subtle").trim() ||
-          (theme === "dark" ? "#242427" : "#f5f5f7"),
-        fg: cs.getPropertyValue("--emde-fg").trim() || (theme === "dark" ? "#f5f5f7" : "#1d1d1f"),
+          (theme === "dark" ? "#242427" : theme === "sepia" ? "#f2f0e5" : "#f5f5f7"),
+        fg:
+          cs.getPropertyValue("--emde-fg").trim() ||
+          (theme === "dark" ? "#f5f5f7" : theme === "sepia" ? "#100f0f" : "#1d1d1f"),
         muted:
-          cs.getPropertyValue("--emde-fg-muted").trim() || (theme === "dark" ? "#86868b" : "#6e6e73"),
+          cs.getPropertyValue("--emde-fg-muted").trim() ||
+          (theme === "dark" ? "#86868b" : theme === "sepia" ? "#6f6e69" : "#6e6e73"),
         border:
           cs.getPropertyValue("--emde-border").trim() ||
-          (theme === "dark" ? "#38383d" : "#d2d2d7"),
-        accent: cs.getPropertyValue("--emde-accent").trim() || "#2997ff",
+          (theme === "dark" ? "#38383d" : theme === "sepia" ? "#e6e4d9" : "#d2d2d7"),
+        accent:
+          cs.getPropertyValue("--emde-accent").trim() ||
+          (theme === "dark" ? "#2997ff" : theme === "sepia" ? "#24837b" : "#0066cc"),
         accentSoft:
           cs.getPropertyValue("--emde-accent-soft").trim() ||
-          (theme === "dark" ? "rgba(41, 151, 255, 0.16)" : "rgba(0, 102, 204, 0.10)"),
-        onAccent: cs.getPropertyValue("--emde-on-accent").trim() || "#ffffff",
+          (theme === "dark"
+            ? "rgba(41, 151, 255, 0.16)"
+            : theme === "sepia"
+            ? "rgba(36, 131, 123, 0.11)"
+            : "rgba(0, 102, 204, 0.10)"),
+        onAccent:
+          cs.getPropertyValue("--emde-on-accent").trim() ||
+          (theme === "dark" ? "#0c121a" : theme === "sepia" ? "#fffcf0" : "#ffffff"),
         fontFamily:
           cs.getPropertyValue("--emde-font-mono").trim() || '"JetBrains Mono", Consolas, monospace',
       };
@@ -415,13 +428,29 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
 
     // Two subtle neutral bands for adjacent fields so boundaries read cleanly with zero rainbow clutter
     const neutralEven =
-      theme === "dark" ? "rgba(255, 255, 255, 0.068)" : "rgba(15, 23, 42, 0.055)";
+      theme === "dark"
+        ? "rgba(255, 255, 255, 0.068)"
+        : theme === "sepia"
+        ? "rgba(16, 15, 15, 0.052)"
+        : "rgba(15, 23, 42, 0.055)";
     const neutralOdd =
-      theme === "dark" ? "rgba(255, 255, 255, 0.026)" : "rgba(15, 23, 42, 0.018)";
+      theme === "dark"
+        ? "rgba(255, 255, 255, 0.026)"
+        : theme === "sepia"
+        ? "rgba(16, 15, 15, 0.018)"
+        : "rgba(15, 23, 42, 0.018)";
     const neutralBorder =
-      theme === "dark" ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.09)";
+      theme === "dark"
+        ? "rgba(255, 255, 255, 0.10)"
+        : theme === "sepia"
+        ? "rgba(16, 15, 15, 0.09)"
+        : "rgba(15, 23, 42, 0.09)";
     const fieldHoverTint =
-      theme === "dark" ? "rgba(255, 255, 255, 0.095)" : "rgba(15, 23, 42, 0.08)";
+      theme === "dark"
+        ? "rgba(255, 255, 255, 0.095)"
+        : theme === "sepia"
+        ? "rgba(16, 15, 15, 0.075)"
+        : "rgba(15, 23, 42, 0.08)";
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
@@ -450,6 +479,13 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
     ctx.font = `500 12.5px ${fontFamily}`;
     ctx.textBaseline = "middle";
 
+    // Linear cursor across sorted `spans` replaces ~720 binary searches per paint with O(1) stepping
+    let spanCursor = 0;
+    const firstByte = firstRow * BYTES_PER_ROW;
+    while (spanCursor < spans.length && spans[spanCursor].end <= firstByte) {
+      spanCursor += 1;
+    }
+
     for (let row = firstRow; row <= lastRow; row++) {
       const yTop = HEADER_HEIGHT + row * ROW_HEIGHT - scrollTop + 4;
       const yMid = yTop + ROW_HEIGHT / 2 + 0.5;
@@ -458,7 +494,12 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
       if (yTop + ROW_HEIGHT < HEADER_HEIGHT || yTop > h) continue;
 
       if (row % 2 === 1) {
-        ctx.fillStyle = theme === "dark" ? "rgba(255,255,255,0.016)" : "rgba(15,23,42,0.016)";
+        ctx.fillStyle =
+          theme === "dark"
+            ? "rgba(255,255,255,0.016)"
+            : theme === "sepia"
+            ? "rgba(16,15,15,0.016)"
+            : "rgba(15,23,42,0.016)";
         ctx.fillRect(0, yTop, w, ROW_HEIGHT);
       }
 
@@ -477,7 +518,11 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
         if (off >= totalBytes) break;
 
         const cx = byteColX(col);
-        const span = findSpanForByte(off);
+        while (spanCursor < spans.length && spans[spanCursor].end <= off) {
+          spanCursor += 1;
+        }
+        const candSpan = spanCursor < spans.length ? spans[spanCursor] : null;
+        const span = candSpan && off >= candSpan.start && off < candSpan.end ? candSpan : null;
         const isSelected =
           selectedStart !== null &&
           selectedEnd !== null &&
@@ -495,13 +540,8 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
 
         // 1. Calm neutral field grouping band (contiguous across same field)
         if (span && !isSelected) {
-          const sameLeft =
-            col > 0 && col !== 8 && findSpanForByte(off - 1)?.fieldId === span.fieldId;
-          const sameRight =
-            col < BYTES_PER_ROW - 1 &&
-            col !== 7 &&
-            off + 1 < totalBytes &&
-            findSpanForByte(off + 1)?.fieldId === span.fieldId;
+          const sameLeft = col > 0 && col !== 8 && off > span.start;
+          const sameRight = col < BYTES_PER_ROW - 1 && col !== 7 && off + 1 < span.end;
           const bx = sameLeft ? cx : cx + 1.5;
           const bw = layout.cellW - (sameLeft ? 0 : 1.5) - (sameRight ? 0 : 1.5);
           const rl = sameLeft ? 0 : 4;
@@ -788,15 +828,29 @@ export const HexMatrixCanvas: React.FC<HexMatrixCanvasProps> = ({
     onLeaveInspect?.(e);
   };
 
+  const scrollRafRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
   return (
     <div
       ref={scrollRef}
       className="emde-hex-canvas-scroll"
       style={{ height: `${visibleHeight}px` }}
       onScroll={(e) => {
-        const nextTop = e.currentTarget.scrollTop;
-        scrollTopRef.current = nextTop;
-        setScrollTop(nextTop);
+        scrollTopRef.current = e.currentTarget.scrollTop;
+        if (scrollRafRef.current === null) {
+          scrollRafRef.current = window.requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            setScrollTop(scrollTopRef.current);
+          });
+        }
       }}
     >
       <div

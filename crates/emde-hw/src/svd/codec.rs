@@ -296,3 +296,78 @@ pub(super) fn decode_svd_cache(
         peripherals,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_chip() -> SvdChipIndex {
+        let shared_regs = Arc::new(vec![SvdRegisterTemplate {
+            name: "CR1".to_string(),
+            description: Some("Control register 1".to_string()),
+            address_offset: 0x00,
+            size_bits: 32,
+            reset_value: 0x0000_0001,
+            access: SvdAccess::ReadWrite,
+            fields: vec![SvdField {
+                name: "EN".to_string(),
+                bit_offset: 0,
+                bit_width: 1,
+                description: Some("Enable".to_string()),
+                access: Some(SvdAccess::ReadWrite),
+                enumerated_values: vec![
+                    SvdEnumValue {
+                        name: "Disabled".to_string(),
+                        value: 0,
+                        description: None,
+                    },
+                    SvdEnumValue {
+                        name: "Enabled".to_string(),
+                        value: 1,
+                        description: Some("Peripheral enabled".to_string()),
+                    },
+                ],
+            }],
+        }]);
+        SvdChipIndex {
+            chip_name: "STM32F407".to_string(),
+            description: Some("Test MCU".to_string()),
+            cpu_name: Some("CM4".to_string()),
+            peripherals: vec![
+                SvdPeripheral {
+                    name: "TIM1".to_string(),
+                    group_name: Some("TIM".to_string()),
+                    description: None,
+                    base_address: 0x4001_0000,
+                    registers: Arc::clone(&shared_regs),
+                },
+                SvdPeripheral {
+                    name: "TIM8".to_string(),
+                    group_name: Some("TIM".to_string()),
+                    description: None,
+                    base_address: 0x4001_0400,
+                    registers: shared_regs,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn roundtrips_svd_cache_and_deduplicates_shared_templates() {
+        let chip = sample_chip();
+        let bytes = encode_svd_cache(123_456_789, 4096, &chip);
+        let decoded = decode_svd_cache(&bytes, 123_456_789, 4096).expect("valid cache decodes");
+        assert_eq!(decoded.chip_name, "STM32F407");
+        assert_eq!(decoded.peripherals.len(), 2);
+        assert!(Arc::ptr_eq(
+            &decoded.peripherals[0].registers,
+            &decoded.peripherals[1].registers
+        ));
+        assert_eq!(decoded.peripherals[0].registers[0].fields[0].enumerated_values.len(), 2);
+
+        // Reject stale mtime, stale file size, and truncated payloads safely
+        assert!(decode_svd_cache(&bytes, 999, 4096).is_none());
+        assert!(decode_svd_cache(&bytes, 123_456_789, 2048).is_none());
+        assert!(decode_svd_cache(&bytes[..bytes.len() - 3], 123_456_789, 4096).is_none());
+    }
+}

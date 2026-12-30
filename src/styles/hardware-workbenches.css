@@ -1,0 +1,1867 @@
+/* ============================================================================
+ * Desktop-Only Hardware Workbenches & Inspector Controls
+ * Excluded from offline single-file HTML viewer bundle (packages/viewer).
+ * ============================================================================ */
+
+/* RightInspector Hardware Controls (strictly prefixed .emde-hw-seg-* to avoid TopBar .emde-seg-btn collision!) */
+.emde-hex-ctrl-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.emde-hex-ctrl-row {
+  display: grid;
+  grid-template-columns: 58px 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--emde-ui-font-sm);
+  color: var(--emde-fg-muted);
+}
+
+.emde-hex-ctrl-input,
+.emde-hex-ctrl-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--emde-radius-sm);
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+}
+
+.emde-hex-ctrl-input:focus,
+.emde-hex-ctrl-select:focus {
+  border-color: var(--emde-accent);
+}
+
+.emde-hw-seg {
+  display: inline-flex;
+  border-radius: var(--emde-radius-sm);
+  border: 1px solid var(--emde-border);
+  overflow: hidden;
+  background: var(--emde-bg-subtle);
+}
+
+.emde-hw-seg-btn {
+  flex: 1;
+  height: 26px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  font-size: var(--emde-ui-font-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.emde-hw-seg-btn.is-active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-weight: 500;
+}
+
+.emde-hex-insp-verify-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.emde-hex-insp-verify {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--emde-radius-sm);
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  font-weight: 500;
+}
+
+.emde-hex-insp-verify.is-pass {
+  background: color-mix(in srgb, var(--emde-ok) 14%, transparent);
+  color: var(--emde-ok);
+}
+
+.emde-hex-insp-verify.is-fail,
+.emde-hex-insp-verify.is-error {
+  background: color-mix(in srgb, var(--emde-danger) 14%, transparent);
+  color: var(--emde-danger);
+}
+
+.emde-hex-insp-verify.is-computedOnly {
+  background: var(--emde-bg-subtle);
+  color: var(--emde-fg-secondary);
+  border: 1px solid var(--emde-border);
+}
+
+.emde-hex-ctrl-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.emde-hex-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--emde-radius-sm);
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-size: var(--emde-ui-font-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.emde-hex-action-btn:hover:not(:disabled) {
+  background: var(--emde-bg-hover);
+}
+
+.emde-hex-action-btn.is-primary {
+  flex: 1;
+  border-color: var(--emde-accent);
+  background: var(--emde-accent);
+  color: var(--emde-on-accent);
+}
+
+.emde-hex-action-btn.is-primary:hover:not(:disabled) {
+  background: var(--emde-accent);
+  opacity: 0.9;
+}
+
+.emde-hex-action-btn.is-primary:disabled {
+  border-color: var(--emde-border);
+  background: var(--emde-bg-subtle);
+  color: var(--emde-fg-muted);
+  opacity: 0.72;
+}
+
+.emde-hex-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.emde-hex-conv-card {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-prop-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.emde-prop-kv-key {
+  color: var(--emde-fg-muted);
+  flex-shrink: 0;
+}
+
+.emde-prop-kv-val {
+  color: var(--emde-fg);
+  font-weight: 500;
+  text-align: right;
+  word-break: break-all;
+}
+
+
+/* SVD Inspector Pane & Ctrl+Hover Peek SVD Strip */
+.emde-svd-chip-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emde-svd-desc {
+  margin-top: 6px;
+  color: var(--emde-fg-muted);
+  font-size: var(--emde-ui-font-sm);
+  line-height: 1.5;
+}
+
+.emde-svd-reg-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.emde-svd-field-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emde-svd-field-card {
+  padding: 7px 9px;
+  border-radius: var(--emde-radius-sm);
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+}
+
+.emde-svd-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.emde-svd-field-name {
+  font-family: var(--emde-font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--emde-fg);
+}
+
+.emde-svd-field-desc {
+  margin-top: 3px;
+  color: var(--emde-fg-muted);
+  font-size: var(--emde-ui-font-sm);
+}
+
+.emde-svd-enum-list {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--emde-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.emde-svd-enum-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--emde-ui-font-sm);
+}
+
+.emde-svd-enum-val {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  font-weight: 500;
+  color: var(--emde-chip-hex);
+}
+
+.emde-svd-enum-name {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  font-weight: 500;
+  color: var(--emde-fg);
+}
+
+.emde-svd-enum-desc {
+  color: var(--emde-fg-muted);
+}
+
+.emde-ctrl-peek-svd {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--emde-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.emde-ctrl-peek-svd-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.emde-ctrl-peek-svd-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  font-weight: 500;
+}
+
+.emde-ctrl-peek-svd-addr {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  color: var(--emde-fg);
+}
+
+.emde-ctrl-peek-svd-desc {
+  color: var(--emde-fg-muted);
+  font-size: var(--emde-ui-font-sm);
+}
+
+.emde-ctrl-peek-svd-bits {
+  font-family: var(--emde-font-mono);
+  font-size: var(--emde-ui-mono-sm);
+  color: var(--emde-fg-muted);
+}
+
+
+/* Full-Viewport Annotation Studio Modal */
+.emde-ann-studio-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--emde-z-modal);
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 18px;
+}
+
+.emde-ann-studio-shell {
+  width: 100%;
+  max-width: 1400px;
+  display: flex;
+  flex-direction: column;
+  background: var(--emde-bg);
+  color: var(--emde-fg);
+  border: 1px solid var(--emde-border);
+  border-radius: var(--emde-radius-lg);
+  overflow: hidden;
+  box-shadow: var(--emde-shadow-popover);
+}
+
+.emde-ann-studio-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--emde-bg-subtle);
+  border-bottom: 1px solid var(--emde-border);
+}
+
+.emde-ann-studio-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.emde-ann-studio-tools,
+.emde-ann-studio-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.emde-ann-studio-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 296px;
+}
+
+.emde-ann-studio-viewport {
+  overflow: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 20px;
+  background: var(--emde-bg-code);
+}
+
+.emde-ann-studio-viewport.is-drawing {
+  cursor: crosshair;
+}
+
+.emde-ann-studio-zoom-box {
+  margin: auto;
+}
+
+.emde-ann-studio-side {
+  border-left: 1px solid var(--emde-border);
+  background: var(--emde-bg);
+  padding: 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+
+/* ==================== Phase 4.2: Datasheet PDF Figure Card & Workbench ==================== */
+
+.emde-pdf-embed {
+  overflow: hidden;
+  border-radius: var(--emde-radius-md);
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-code);
+}
+
+.emde-pdf-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 14px;
+  background: var(--emde-bg-code);
+  cursor: pointer;
+}
+
+.emde-pdf-float-tools {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--emde-border-strong) 82%, transparent);
+  background: color-mix(in srgb, var(--emde-bg-elevated) 95%, transparent);
+  box-shadow: var(--emde-shadow-sm);
+  opacity: 0;
+  transform: translateY(-2px);
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.emde-pdf-embed:hover .emde-pdf-float-tools,
+.emde-pdf-embed:focus-within .emde-pdf-float-tools,
+.emde-eda-embed:hover .emde-pdf-float-tools,
+.emde-eda-embed:focus-within .emde-pdf-float-tools {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  backdrop-filter: blur(8px);
+}
+
+.emde-pdf-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-pdf-tool-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-pdf-tool-btn.is-primary {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-weight: 600;
+}
+
+.emde-pdf-tool-btn.is-primary:hover {
+  background: color-mix(in srgb, var(--emde-accent) 22%, transparent);
+}
+
+:root:not([data-theme="dark"]) .emde-pdf-dark-only {
+  display: none;
+}
+
+.emde-pdf-crop-canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--emde-border) 72%, transparent);
+  box-shadow: var(--emde-shadow-sm);
+}
+
+:root[data-theme="dark"] .emde-pdf-embed[data-pdf-invert="auto"] .emde-pdf-crop-canvas {
+  filter: invert(0.89) hue-rotate(180deg) contrast(0.95);
+}
+
+.emde-pdf-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--emde-border) 72%, transparent);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 52%, var(--emde-bg-code));
+}
+
+.emde-pdf-cap-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--emde-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-pdf-cap-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 48%;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.emde-pdf-cap-src-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-pdf-cap-src:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-accent);
+}
+
+.emde-pdf-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--emde-danger) 14%, transparent);
+  color: var(--emde-danger);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.emde-pdf-crop-status {
+  padding: 16px 12px;
+  color: var(--emde-fg-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.emde-pdf-crop-status.is-error {
+  color: var(--emde-danger);
+}
+
+/* Right Sidebar Datasheet Workbench */
+.emde-pdf-inspector {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--emde-bg);
+  border: 1px solid var(--emde-border);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: var(--emde-shadow-sm);
+  outline: none;
+}
+
+.emde-pdf-wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 68%, transparent);
+  background: var(--emde-bg-subtle);
+  flex-shrink: 0;
+}
+
+.emde-pdf-wb-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--emde-border);
+  background: var(--emde-bg);
+  flex-shrink: 0;
+}
+
+.emde-pdf-insp-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--emde-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-pdf-insp-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.emde-pdf-insp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-pdf-insp-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.emde-pdf-insp-btn:not(:disabled):hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-pdf-insp-btn.is-active {
+  border-color: var(--emde-accent);
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-weight: 600;
+}
+
+.emde-pdf-zoom-readout {
+  height: 24px;
+  padding: 0 5px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.emde-pdf-zoom-readout:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-pdf-page-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.emde-pdf-page-input {
+  width: 38px;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.emde-pdf-page-input:focus {
+  outline: none;
+  border-color: var(--emde-accent);
+}
+
+.emde-pdf-page-total {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Search Panel */
+.emde-pdf-search-panel {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--emde-border);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 65%, var(--emde-bg));
+  flex-shrink: 0;
+}
+
+.emde-pdf-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+}
+
+.emde-pdf-search-ico {
+  color: var(--emde-fg-muted);
+  flex-shrink: 0;
+}
+
+.emde-pdf-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  outline: none;
+}
+
+.emde-pdf-search-input:focus {
+  border-color: var(--emde-accent);
+}
+
+.emde-pdf-search-meta {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.emde-pdf-search-hits {
+  max-height: 156px;
+  overflow-y: auto;
+  border-top: 1px solid color-mix(in srgb, var(--emde-border) 65%, transparent);
+}
+
+.emde-pdf-hit-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 42%, transparent);
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.emde-pdf-hit-row:last-child {
+  border-bottom: none;
+}
+
+.emde-pdf-hit-row:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-pdf-hit-row.is-active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-fg);
+}
+
+.emde-pdf-hit-page {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--emde-accent);
+  flex-shrink: 0;
+}
+
+.emde-pdf-hit-snip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-pdf-hit-mark {
+  background: color-mix(in srgb, var(--emde-warn) 32%, transparent);
+  color: var(--emde-fg);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+/* Outline / TOC Drawer */
+.emde-pdf-outline-panel {
+  max-height: 200px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--emde-border);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 58%, var(--emde-bg));
+  flex-shrink: 0;
+}
+
+.emde-pdf-outline-empty {
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-pdf-outline-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+}
+
+.emde-pdf-outline-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.emde-pdf-outline-row:not(:disabled):hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-pdf-outline-row.is-active {
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-weight: 600;
+}
+
+.emde-pdf-outline-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-pdf-outline-page {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+/* Page Stage + Selectable TextLayer + Spotlight Overlay + Floating Action Dock */
+.emde-pdf-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.emde-pdf-insp-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: color-mix(in srgb, var(--emde-bg-subtle) 42%, var(--emde-bg));
+}
+
+.emde-pdf-insp-stage.has-dock {
+  padding-bottom: 56px;
+}
+
+.emde-pdf-page-shell {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  box-shadow: var(--emde-shadow-md);
+  border: 1px solid var(--emde-border);
+}
+
+.emde-pdf-page-shell.is-cropping {
+  cursor: crosshair;
+  user-select: none;
+}
+
+.emde-pdf-full-canvas {
+  display: block;
+}
+
+:root[data-theme="dark"] .emde-pdf-page-shell[data-pdf-invert="auto"] .emde-pdf-full-canvas {
+  filter: invert(0.89) hue-rotate(180deg) contrast(0.95);
+}
+
+/* Selectable PDF.js TextLayer (aligned 1:1 with canvas viewport) */
+.emde-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  transform-origin: 0 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.emde-pdf-text-layer.is-disabled {
+  pointer-events: none;
+  user-select: none;
+}
+
+.emde-pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.emde-pdf-text-layer > :not(.markedContent),
+.emde-pdf-text-layer .markedContent span:not(.markedContent) {
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.emde-pdf-text-layer .markedContent {
+  display: contents;
+}
+
+.emde-pdf-text-layer ::selection {
+  background: color-mix(in srgb, var(--emde-accent) 34%, transparent);
+}
+
+.emde-pdf-text-hit {
+  background: color-mix(in srgb, var(--emde-warn) 44%, transparent);
+  color: transparent;
+  border-radius: 2px;
+}
+
+/* Lightweight 4-panel spotlight scrim (avoids 9999px box-shadow GPU rasterization) */
+.emde-pdf-scrim {
+  position: absolute;
+  z-index: 3;
+  background: rgba(10, 14, 22, 0.34);
+  pointer-events: none;
+}
+
+:root[data-theme="dark"] .emde-pdf-scrim {
+  background: rgba(5, 8, 14, 0.56);
+}
+
+.emde-pdf-rect-overlay {
+  position: absolute;
+  z-index: 3;
+  border: 1.5px solid var(--emde-accent);
+  border-radius: 2px;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+/* Floating Bottom Action Pill */
+.emde-pdf-float-dock {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: calc(100% - 20px);
+  padding: 5px 8px 5px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--emde-border-strong);
+  background: color-mix(in srgb, var(--emde-bg-elevated) 95%, transparent);
+  box-shadow: var(--emde-shadow-md);
+  backdrop-filter: blur(10px);
+}
+
+.emde-pdf-dock-label {
+  font-size: 11.5px;
+  color: var(--emde-fg-secondary);
+}
+
+.emde-pdf-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.emde-pdf-dock-btn:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-pdf-dock-btn.is-primary {
+  border-color: var(--emde-accent);
+  background: var(--emde-accent);
+  color: var(--emde-on-accent);
+  font-weight: 600;
+}
+
+.emde-pdf-dock-btn.is-primary:hover {
+  filter: brightness(1.06);
+}
+
+.emde-pdf-dock-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  cursor: pointer;
+}
+
+.emde-pdf-dock-icon:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+/* ==================== Phase 4.3: EasyEDA Figure Card & Netlist Workbench ==================== */
+
+.emde-eda-embed {
+  overflow: hidden;
+  border-radius: var(--emde-radius-md);
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-code);
+}
+
+.emde-eda-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--emde-border);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 65%, var(--emde-bg-code));
+}
+
+.emde-eda-live-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.emde-eda-sheet-select {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+}
+
+.emde-eda-sheet-select:focus {
+  border-color: var(--emde-accent);
+}
+
+.emde-eda-live-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.emde-eda-live-btn:hover:not(:disabled) {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-eda-live-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.emde-eda-live-btn.is-primary {
+  border-color: var(--emde-accent);
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-weight: 600;
+}
+
+.emde-eda-stage {
+  position: relative;
+  background: var(--emde-bg-code);
+}
+
+.emde-eda-embed:hover .emde-pdf-float-tools,
+.emde-eda-embed:focus-within .emde-pdf-float-tools {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.emde-eda-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 14px;
+  cursor: pointer;
+}
+
+.emde-eda-fallback-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--emde-border) 72%, transparent);
+  box-shadow: var(--emde-shadow-sm);
+}
+
+:root[data-theme="dark"] .emde-eda-embed[data-eda-invert="auto"] .emde-eda-fallback-img {
+  filter: invert(0.89) hue-rotate(180deg) contrast(0.95);
+}
+
+.emde-eda-iframe-shell {
+  position: relative;
+  width: 100%;
+  height: 460px;
+  background: var(--emde-bg);
+}
+
+.emde-eda-iframe-shell > .emde-scroll-passthrough {
+  width: 100%;
+  height: 100%;
+}
+
+.emde-eda-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+}
+
+.emde-eda-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--emde-border) 72%, transparent);
+  background: color-mix(in srgb, var(--emde-bg-subtle) 52%, var(--emde-bg-code));
+}
+
+.emde-eda-cap-left {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.emde-eda-cap-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--emde-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-eda-focus-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.emde-eda-chip {
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--emde-accent) 42%, var(--emde-border));
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.emde-eda-chip:hover {
+  background: color-mix(in srgb, var(--emde-accent) 22%, transparent);
+  border-color: var(--emde-accent);
+}
+
+.emde-eda-tag {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--emde-ok) 15%, transparent);
+  color: var(--emde-ok);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.emde-eda-status {
+  padding: 12px 14px;
+  font-size: 12px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-eda-status.is-error {
+  color: var(--emde-danger);
+}
+
+/* Right Sidebar Netlist Workbench */
+.emde-eda-inspector {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--emde-bg);
+  border: 1px solid var(--emde-border);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: var(--emde-shadow-sm);
+  font-family: var(--emde-font-ui);
+  font-size: var(--emde-ui-font-sm);
+}
+
+.emde-eda-wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 68%, transparent);
+  background: var(--emde-bg-subtle);
+  flex-shrink: 0;
+}
+
+.emde-eda-wb-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--emde-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-eda-proj-select {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.emde-eda-proj-select:focus {
+  border-color: var(--emde-accent);
+}
+
+.emde-eda-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.emde-eda-back-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-eda-back-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-eda-wb-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.emde-eda-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.emde-eda-act-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-eda-act-btn.is-primary {
+  border-color: var(--emde-accent);
+  background: var(--emde-accent);
+  color: var(--emde-on-accent);
+  font-weight: 600;
+}
+
+.emde-eda-act-btn.is-primary:hover {
+  filter: brightness(1.06);
+  color: var(--emde-on-accent);
+}
+
+.emde-eda-wb-search-wrap {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--emde-border);
+  background: var(--emde-bg);
+  flex-shrink: 0;
+}
+
+.emde-eda-insp-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-muted);
+}
+
+.emde-eda-insp-search:focus-within {
+  border-color: var(--emde-accent);
+}
+
+.emde-eda-insp-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--emde-fg);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  outline: none;
+}
+
+.emde-eda-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  cursor: pointer;
+}
+
+.emde-eda-clear-btn:hover {
+  background: var(--emde-bg-hover);
+  color: var(--emde-fg);
+}
+
+.emde-eda-wb-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.emde-eda-search-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.emde-eda-search-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--emde-border);
+  border-radius: 6px;
+  overflow: hidden;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.emde-eda-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 55%, transparent);
+  background: var(--emde-bg);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.emde-eda-search-row:last-child {
+  border-bottom: none;
+}
+
+.emde-eda-search-row:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-eda-kind-tag {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.emde-eda-kind-tag.is-component {
+  background: color-mix(in srgb, var(--emde-accent) 14%, transparent);
+  color: var(--emde-accent);
+}
+
+.emde-eda-kind-tag.is-net {
+  background: color-mix(in srgb, var(--emde-ok) 14%, transparent);
+  color: var(--emde-ok);
+}
+
+.emde-eda-search-name {
+  font-family: var(--emde-font-mono);
+  font-weight: 600;
+}
+
+.emde-eda-search-detail {
+  color: var(--emde-fg-muted);
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Overview: Sheets + Segmented Components/Nets Browser */
+.emde-eda-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.emde-eda-sheets-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.emde-eda-sheet-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.emde-eda-sheet-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+}
+
+.emde-eda-sheet-name {
+  color: var(--emde-fg);
+  font-weight: 500;
+}
+
+.emde-eda-sheet-ins {
+  padding: 1px 6px;
+  border: none;
+  border-radius: 3px;
+  background: var(--emde-accent-soft);
+  color: var(--emde-accent);
+  font-family: var(--emde-font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.emde-eda-sheet-ins:hover {
+  background: color-mix(in srgb, var(--emde-accent) 24%, transparent);
+}
+
+.emde-eda-seg-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 6px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+}
+
+.emde-eda-seg-btn {
+  height: 24px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--emde-fg-muted);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.emde-eda-seg-btn.is-active {
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
+  font-weight: 600;
+  box-shadow: var(--emde-shadow-sm);
+}
+
+.emde-eda-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--emde-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.emde-eda-list-row {
+  display: grid;
+  grid-template-columns: minmax(48px, auto) 1fr auto;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 9px;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 50%, transparent);
+  background: var(--emde-bg);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-ui);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.emde-eda-list-row:last-child {
+  border-bottom: none;
+}
+
+.emde-eda-list-row:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-eda-list-key {
+  font-family: var(--emde-font-mono);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.emde-eda-list-key.is-comp {
+  color: var(--emde-accent);
+}
+
+.emde-eda-list-key.is-net {
+  color: var(--emde-ok);
+}
+
+.emde-eda-list-sub {
+  color: var(--emde-fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.emde-eda-list-meta {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.emde-eda-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.emde-eda-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.emde-eda-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.emde-eda-head-ico {
+  color: var(--emde-accent);
+  flex-shrink: 0;
+}
+
+.emde-eda-head-ico.is-net {
+  color: var(--emde-ok);
+}
+
+.emde-eda-card-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.emde-eda-des {
+  font-family: var(--emde-font-mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--emde-fg);
+}
+
+.emde-eda-val {
+  font-size: 12px;
+  color: var(--emde-fg-secondary);
+}
+
+.emde-eda-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-subtle);
+}
+
+.emde-eda-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.emde-eda-k {
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-eda-v {
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  color: var(--emde-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emde-eda-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--emde-fg-muted);
+}
+
+.emde-eda-pin-table-wrap {
+  border: 1px solid var(--emde-border);
+  border-radius: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.emde-eda-pin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.emde-eda-pin-table th {
+  text-align: left;
+  padding: 5px 8px;
+  background: var(--emde-bg-subtle);
+  color: var(--emde-fg-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--emde-border);
+}
+
+.emde-eda-pin-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 55%, transparent);
+}
+
+.emde-eda-pin-table tr:last-child td {
+  border-bottom: none;
+}
+
+.emde-eda-mono {
+  font-family: var(--emde-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.emde-eda-net-link {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--emde-ok) 35%, transparent);
+  background: color-mix(in srgb, var(--emde-ok) 10%, transparent);
+  color: var(--emde-ok);
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.emde-eda-net-link:hover {
+  background: color-mix(in srgb, var(--emde-ok) 18%, transparent);
+}
+
+.emde-eda-nc {
+  font-family: var(--emde-font-mono);
+  font-size: 11.5px;
+  color: var(--emde-fg-muted);
+}
+
+.emde-eda-code-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid var(--emde-border);
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg-secondary);
+  cursor: pointer;
+}
+
+.emde-eda-code-link:hover {
+  color: var(--emde-accent);
+  border-color: var(--emde-accent);
+}
+
+.emde-eda-endpoint-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--emde-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.emde-eda-endpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--emde-border) 55%, transparent);
+  background: var(--emde-bg);
+  color: var(--emde-fg);
+  font-family: var(--emde-font-mono);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.emde-eda-endpoint-row:last-child {
+  border-bottom: none;
+}
+
+.emde-eda-endpoint-row:hover {
+  background: var(--emde-bg-hover);
+}
+
+.emde-eda-ep-des {
+  font-weight: 600;
+  color: var(--emde-accent);
+}
+
+.emde-eda-ep-pin {
+  color: var(--emde-fg-secondary);
+}
+

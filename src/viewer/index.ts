@@ -67,6 +67,9 @@ export {
   renderWaveDromSvg,
   type WaveDromDoc,
 } from "./wavedrom/renderWaveDrom";
+export { MemMapViewer, type MemMapViewerProps } from "./memmap/MemMapViewer";
+export { CalcViewer, type CalcViewerProps } from "./calc/CalcViewer";
+export { rewriteCalcSourceOverrides } from "./calc/calcRewrite";
 
 export {
   buildNumericLiteralPeek,

@@ -28,8 +28,41 @@ describe("Number Hover & Sandbox Security Utils", () => {
     const ascii = parseNumericLiteral("0x41");
     expect(ascii!.ascii).toBe("'A'");
 
-    const neg = parseNumericLiteral("-1");
-    expect(neg!.hex).toBe("0xFFFFFFFF");
+    const neg1 = parseNumericLiteral("-1")!;
+    expect(neg1.bitWidth).toBe(8);
+    expect(neg1.hex).toBe("0xFF");
+    expect(neg1.decPrimary).toBe("-1");
+    expect(neg1.altIntLabel).toBe("u8");
+    expect(neg1.altIntValue).toBe("255");
+    expect(neg1.binGrouped).toBe("0b1111 1111");
+
+    const neg128 = parseNumericLiteral("-128")!;
+    expect(neg128.bitWidth).toBe(8);
+    expect(neg128.hex).toBe("0x80");
+    expect(neg128.decPrimary).toBe("-128");
+    expect(neg128.altIntLabel).toBe("u8");
+    expect(neg128.altIntValue).toBe("128");
+    expect(neg128.binGrouped).toBe("0b1000 0000");
+
+    const neg16 = parseNumericLiteral("-32,768")!;
+    expect(neg16.bitWidth).toBe(16);
+    expect(neg16.hex).toBe("0x8000");
+    expect(neg16.decPrimary).toBe("-32768");
+    expect(neg16.altIntLabel).toBe("u16");
+    expect(neg16.altIntValue).toBe("32768");
+
+    const neg32 = parseNumericLiteral("-2,147,483,648")!;
+    expect(neg32.bitWidth).toBe(32);
+    expect(neg32.hex).toBe("0x80000000");
+    expect(neg32.decPrimary).toBe("-2147483648");
+    expect(neg32.altIntLabel).toBe("u32");
+    expect(neg32.altIntValue).toBe("2147483648");
+
+    const msb8 = parseNumericLiteral("0x80")!;
+    expect(msb8.bitWidth).toBe(8);
+    expect(msb8.decPrimary).toBe("128");
+    expect(msb8.altIntLabel).toBe("i8");
+    expect(msb8.altIntValue).toBe("-128");
   });
 
   it("builds unified Ctrl+Hover numeric peeks and resolves padded macro radices without duplication", () => {

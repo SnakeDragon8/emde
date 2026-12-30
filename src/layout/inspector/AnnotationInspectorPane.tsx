@@ -101,11 +101,19 @@ export const AnnotationInspectorPane: React.FC<AnnotationInspectorPaneProps> = (
                   onClick={() => onSelectItem?.(it.id)}
                 >
                   <span
-                    className="emde-hex-field-dot"
+                    className="emde-ann-dot"
                     style={{ backgroundColor: it.color || "#e5484d" }}
                   />
                   <span className="emde-ann-item-label">{it.label || it.id}</span>
-                  <span className="emde-hex-stat">{it.type}</span>
+                  <span className="emde-hex-stat">
+                    {it.type === "box"
+                      ? "框选"
+                      : it.type === "arrow"
+                      ? "箭头"
+                      : it.type === "highlight"
+                      ? "高亮"
+                      : "序号"}
+                  </span>
                 </button>
               );
             })}

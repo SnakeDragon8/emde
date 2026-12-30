@@ -8,6 +8,7 @@
 export type MediaDarkOverride = "invert" | "original";
 export type ImageDarkMode = "invert" | "dim" | "original";
 export type SandboxDarkMode = "native" | "invert" | "original";
+export type ImageThemeVisibility = "dark-only" | "light-only" | null;
 
 const overrides = new Map<string, MediaDarkOverride>();
 const listeners = new Set<(key: string) => void>();
@@ -59,20 +60,47 @@ export function isSvgAssetUrl(rawSrc: string, resolvedSrc?: string): boolean {
   return false;
 }
 
-/** Resolve explicit URL hash override hints such as `#no-invert`, `#original`, `#invert`. */
-function hashDarkHint(rawSrc: string): MediaDarkOverride | null {
+function parseFragmentTokens(rawSrc: string): string[] {
   const hashIdx = rawSrc.indexOf("#");
-  if (hashIdx < 0) return null;
-  const frag = rawSrc.slice(hashIdx + 1).trim().toLowerCase();
+  if (hashIdx < 0) return [];
+  const raw = rawSrc.slice(hashIdx + 1).trim().toLowerCase();
+  if (!raw) return [];
+  return raw
+    .split("&")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Resolve GitHub-compatible theme-visibility URL fragments:
+ * - `#gh-dark-mode-only` / `#dark-only`  -> shown only in Dark theme (hidden in Light/Sepia/Print)
+ * - `#gh-light-mode-only` / `#light-only` -> shown in Light/Sepia and Print PDF (hidden in Dark)
+ */
+export function resolveImageThemeVisibility(rawSrc: string): ImageThemeVisibility {
+  const tokens = parseFragmentTokens(rawSrc);
+  if (tokens.includes("gh-dark-mode-only") || tokens.includes("dark-only")) {
+    return "dark-only";
+  }
+  if (tokens.includes("gh-light-mode-only") || tokens.includes("light-only")) {
+    return "light-only";
+  }
+  return null;
+}
+
+/** Resolve explicit URL hash override hints such as `#no-invert`, `#original`, `#invert`. */
+export function hashDarkHint(rawSrc: string): MediaDarkOverride | null {
+  const tokens = parseFragmentTokens(rawSrc);
+  if (tokens.length === 0) return null;
   if (
-    frag === "no-invert" ||
-    frag === "original" ||
-    frag === "light" ||
-    frag === "gh-dark-mode-only"
+    tokens.includes("no-invert") ||
+    tokens.includes("original") ||
+    tokens.includes("light") ||
+    tokens.includes("gh-dark-mode-only") ||
+    tokens.includes("dark-only")
   ) {
     return "original";
   }
-  if (frag === "invert" || frag === "dark-adapt") {
+  if (tokens.includes("invert") || tokens.includes("dark-adapt")) {
     return "invert";
   }
   return null;
@@ -82,9 +110,11 @@ function hashDarkHint(rawSrc: string): MediaDarkOverride | null {
 export function resolveImageDarkMode(
   rawSrc: string,
   resolvedSrc?: string,
-  override?: MediaDarkOverride
+  override?: MediaDarkOverride,
+  hasNativeDarkVariant = false
 ): ImageDarkMode {
   if (override) return override;
+  if (hasNativeDarkVariant) return "original";
   const hint = hashDarkHint(rawSrc);
   if (hint) return hint;
   return isSvgAssetUrl(rawSrc, resolvedSrc) ? "invert" : "dim";

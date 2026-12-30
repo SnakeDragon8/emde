@@ -9,10 +9,11 @@ function shortDiffLabel(raw: string): string {
   return parts.length > 0 ? parts[parts.length - 1] : raw;
 }
 
-function isGenericDiffPair(left: string, right: string): boolean {
-  const l = shortDiffLabel(left);
-  const r = shortDiffLabel(right);
-  return (l === "A" && r === "B") || (l === "基准" && r === "对比");
+function isGenericDiffPair(diff: HexDiffResult): boolean {
+  if (typeof diff.hasCustomLabels === "boolean") return !diff.hasCustomLabels;
+  const l = shortDiffLabel(diff.leftLabel);
+  const r = shortDiffLabel(diff.rightLabel);
+  return l === "A" && r === "B";
 }
 
 function cellClass(cell: HexDiffCell, side: "left" | "right", idx: number): string {
@@ -70,9 +71,9 @@ export const HexDiffViewer: React.FC<HexDiffViewerProps> = ({ diff, maxHeight = 
     [diff.rows, onlyDiffs]
   );
 
-  const leftName = shortDiffLabel(diff.leftLabel) === "基准" ? "A" : shortDiffLabel(diff.leftLabel);
-  const rightName = shortDiffLabel(diff.rightLabel) === "对比" ? "B" : shortDiffLabel(diff.rightLabel);
-  const genericPair = isGenericDiffPair(diff.leftLabel, diff.rightLabel);
+  const genericPair = isGenericDiffPair(diff);
+  const leftName = genericPair ? "A" : shortDiffLabel(diff.leftLabel);
+  const rightName = genericPair ? "B" : shortDiffLabel(diff.rightLabel);
 
   // Only show address headers when comparing multi-row buffers or address-aligned Intel HEX files;
   // single-row inline frames starting at 0x0000 stay clutter-free with zero `OFFSET 0000` noise.

@@ -1,0 +1,50 @@
+{
+  "version": "2.0.0",
+  "project": "STM32F407_FOC_Power",
+  "components": {
+    "U1": {
+      "props": {
+        "Designator": "U1",
+        "DeviceName": "STM32F407VGT6",
+        "Manufacturer Part": "STM32F407VGT6",
+        "Footprint": "LQFP-100",
+        "Value": "STM32F407VGT6",
+        "Sheet": "SCH_Power"
+      },
+      "pins": {
+        "67": { "name": "PA8", "net": "PWM_UH" },
+        "51": { "name": "PB12", "net": "FOC_BKIN" },
+        "23": { "name": "PA0", "net": "IA_SENSE" }
+      }
+    },
+    "U2": {
+      "props": {
+        "Designator": "U2",
+        "DeviceName": "DRV8301DCAR",
+        "Manufacturer Part": "DRV8301DCAR",
+        "Footprint": "HTSSOP-56",
+        "Value": "DRV8301",
+        "Sheet": "SCH_Power"
+      },
+      "pins": {
+        "12": { "name": "INH_A", "net": "PWM_UH" },
+        "20": { "name": "nFAULT", "net": "FOC_BKIN" },
+        "28": { "name": "SO1", "net": "IA_SENSE" }
+      }
+    },
+    "R1": {
+      "props": {
+        "Designator": "R1",
+        "DeviceName": "WSL25125L000FEA",
+        "Manufacturer Part": "WSL25125L000FEA",
+        "Footprint": "R2512",
+        "Value": "5mOhm",
+        "Sheet": "SCH_Power"
+      },
+      "pins": {
+        "1": { "name": "IN+", "net": "PHASE_U_SHUNT" },
+        "2": { "name": "GND", "net": "GND" }
+      }
+    }
+  }
+}

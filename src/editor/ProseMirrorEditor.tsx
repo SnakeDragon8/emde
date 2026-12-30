@@ -79,7 +79,7 @@ import {
   type ProseMirrorEditorHandle,
 } from "./pmEditorHandle";
 import { createFocusHighlightPlugin } from "./pmLineFocus";
-import { createEmdeNodeViews } from "./pmNodeViews";
+import { createEmdeNodeViews, createThemeImageBlockPlugin } from "./pmNodeViews";
 import { handleProseContextMenu } from "./pmContextMenu";
 import { handleProseEditorMouseDown } from "./pmMouseDown";
 import {
@@ -473,6 +473,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
       let pendingEmitMarkdown = false;
       let pendingEmitOutline = false;
       const LARGE_DOC_DEBOUNCE_THRESHOLD = 24_000;
+      const NORMAL_DOC_DEBOUNCE_MS = 85;
 
       let createdEntry!: KeptEditorEntry;
 
@@ -524,6 +525,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
             ? [
                 createSearchPlugin(),
                 createFocusHighlightPlugin(),
+                createThemeImageBlockPlugin(),
                 createChipSelectionPlugin(),
                 createSelectionOverlayPlugin(wrapperEl),
               ]
@@ -531,6 +533,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
                 createImeGuardPlugin(),
                 createSearchPlugin(),
                 createFocusHighlightPlugin(),
+                createThemeImageBlockPlugin(),
                 createChipSelectionPlugin(),
                 createSelectionOverlayPlugin(wrapperEl),
               keymap({
@@ -691,6 +694,7 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
         onExtractDiagram: (pos, lang, code, png) =>
           callbacksRef.current.onExtractDiagram(pos, lang, code, png),
         onOpenContextMenu: (x, y, items) => callbacksRef.current.onOpenContextMenu(x, y, items),
+        onOpenLightboxImage: (src, alt) => callbacksRef.current.onOpenLightbox?.(src, alt),
         onOpenAsciiDiagram: (code, title) =>
           callbacksRef.current.onOpenLightbox?.("", title || "字符图预览", undefined, undefined, {
             code,
@@ -868,16 +872,17 @@ export const ProseMirrorEditor: React.FC<ProseMirrorEditorProps> = React.memo(({
           const isExternal = Boolean(tr.getMeta("emdeExternalSync"));
           if (isExternal) {
             pendingEmitMarkdown = false;
-          }
-          if (nextState.doc.content.size >= LARGE_DOC_DEBOUNCE_THRESHOLD) {
-            if (!isExternal) pendingEmitMarkdown = true;
-            pendingEmitOutline = true;
-            if (pendingEmitTimer !== null) window.clearTimeout(pendingEmitTimer);
-            pendingEmitTimer = window.setTimeout(flushPendingChanges, LARGE_DOC_DEBOUNCE_MS);
-          } else {
-            if (!isExternal) pendingEmitMarkdown = true;
             pendingEmitOutline = true;
             flushPendingChanges();
+          } else {
+            pendingEmitMarkdown = true;
+            pendingEmitOutline = true;
+            if (pendingEmitTimer !== null) window.clearTimeout(pendingEmitTimer);
+            const delay =
+              nextState.doc.content.size >= LARGE_DOC_DEBOUNCE_THRESHOLD
+                ? LARGE_DOC_DEBOUNCE_MS
+                : NORMAL_DOC_DEBOUNCE_MS;
+            pendingEmitTimer = window.setTimeout(flushPendingChanges, delay);
           }
         }
 

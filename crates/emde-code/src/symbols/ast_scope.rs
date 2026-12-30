@@ -2,7 +2,7 @@ use super::{
     extract_declarator_ident, is_function_declarator, node_line_range, node_text,
     symbol_kind_for_target, symbol_name_and_kind,
 };
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree, SupportedLang};
 use tree_sitter::Node;
 
 /// Convert a 1-based UTF-16 code-unit column (frontend CodeMirror / LSP convention) on
@@ -54,7 +54,7 @@ pub fn enrich_definition_span(
         line_1based,
     );
     let lang = SupportedLang::from_alias(language).unwrap_or(SupportedLang::C);
-    let Some(tree) = with_parser(lang, |parser| parser.parse(source, None)).flatten() else {
+    let Some(tree) = parse_tree(lang, source) else {
         return default;
     };
     let bytes = source.as_bytes();
@@ -442,7 +442,7 @@ pub(crate) fn find_file_scope_var_type(
         return None;
     }
     let lang = SupportedLang::from_alias(lang_alias).unwrap_or(SupportedLang::C);
-    let tree = with_parser(lang, |parser| parser.parse(source, None)).flatten()?;
+    let tree = parse_tree(lang, source)?;
     let bytes = source.as_bytes();
 
     fn walk_top(node: Node, bytes: &[u8], var_name: &str) -> Option<String> {
@@ -485,7 +485,7 @@ pub(crate) fn inspect_cursor_ast_context(
     cursor_col: Option<usize>,
 ) -> Option<CursorAstContext> {
     let lang = SupportedLang::from_alias(lang_alias).unwrap_or(SupportedLang::C);
-    let tree = with_parser(lang, |parser| parser.parse(code, None)).flatten()?;
+    let tree = parse_tree(lang, code)?;
     let root = tree.root_node();
     let bytes = code.as_bytes();
 

@@ -19,6 +19,13 @@
     "svdPaths": [
       "firmware/CMSIS/STM32F407.svd"
     ],
+    "edaProjects": [
+      "hardware/foc_power.epro2"
+    ],
+    "netlists": [
+      "hardware/foc_power.enet"
+    ],
+    "datasheetsDir": "datasheets",
     "defaultAbi": {
       "pointerBits": 32,
       "endian": "little"

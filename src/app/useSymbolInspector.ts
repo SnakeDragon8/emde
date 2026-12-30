@@ -333,7 +333,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
         setRightPanelTab("references");
         setRightSidebarOpen(true);
       }
-      setReferences({ symbol, hits: [], status: "查找中…" });
+      setReferences({ symbol, hits: [], state: "loading", status: "查找中…" });
       const isFileScopedAsmLocal =
         isAsmLocalLabel(symbol) &&
         Boolean(query.origin?.path) &&
@@ -357,6 +357,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       setReferences({
         symbol,
         hits: hits ?? [],
+        state: hits ? "ready" : "error",
         status: !hits ? "工程查询失败" : undefined,
       });
     },
@@ -387,7 +388,7 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
     }
     if (
       referencesRef.current?.symbol === query.symbol &&
-      referencesRef.current.status !== "工程查询失败"
+      referencesRef.current.state !== "error"
     ) {
       return;
     }
@@ -577,12 +578,15 @@ export function useSymbolInspector(opts: UseSymbolInspectorOptions) {
       }
       selectionRef.current = next;
       setSelection(next);
-      if (next.kind === "hex" || next.kind === "svd" || next.kind === "annotation") {
+      if (
+        next.kind === "hex" ||
+        next.kind === "svd" ||
+        next.kind === "annotation" ||
+        next.kind === "pdf" ||
+        next.kind === "eda"
+      ) {
         setRightPanelTab("inspector");
-        const wantsOpen =
-          (next.kind === "hex" && next.autoOpen) ||
-          (next.kind === "svd" && next.autoOpen) ||
-          (next.kind === "annotation" && next.autoOpen);
+        const wantsOpen = Boolean(next.autoOpen);
         if (wantsOpen && viewMode !== "write") {
           setRightSidebarOpen(true);
         }

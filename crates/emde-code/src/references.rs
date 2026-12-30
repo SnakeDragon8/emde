@@ -2,7 +2,7 @@ use crate::{
     cache::{get_or_load_file, normalize_cache_path, scan_project_files, CachedFile},
     clangd::{ClangdClient, LspDefinitionInfo},
     symbols::{is_asm_lang, is_asm_local_label, is_asm_path, is_linker_lang, is_linker_path},
-    with_parser, SupportedLang,
+    parse_tree, parse_tree_with_prep, SupportedLang,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -503,7 +503,7 @@ fn scan_c_text(
     if !text.contains(name) {
         return false;
     }
-    let Some(tree) = with_parser(lang, |parser| parser.parse(text, None)).flatten() else {
+    let Some((tree, prep)) = parse_tree_with_prep(lang, text) else {
         return false;
     };
     let mut saw_local_def = false;
@@ -540,7 +540,9 @@ fn scan_c_text(
                     continue;
                 }
             }
+            let is_masked_qual = prep.contains_exact(offset + i, offset + end);
             if positions.is_none()
+                && !is_masked_qual
                 && !node.kind().ends_with("identifier")
                 && node.kind() != "primitive_type"
                 && node.kind() != "preproc_arg"
@@ -556,7 +558,7 @@ fn scan_c_text(
             let is_keil_asm_fn_def = !in_inline_asm_str
                 && line.trim_start().starts_with("__asm")
                 && line[end..].trim_start().starts_with('(');
-            let is_def = !in_inline_asm_str && (declaration(node) || is_keil_asm_fn_def);
+            let is_def = !is_masked_qual && !in_inline_asm_str && (declaration(node) || is_keil_asm_fn_def);
             if is_def && is_local_c_declaration(node) {
                 saw_local_def = true;
             }
@@ -636,7 +638,7 @@ fn scan_inline_asm_refs_cached(
         Some(SupportedLang::C) => SupportedLang::C,
         _ => SupportedLang::Cpp,
     };
-    let Some(tree) = with_parser(lang, |parser| parser.parse(text, None)).flatten() else {
+    let Some(tree) = parse_tree(lang, text) else {
         return;
     };
     let mut offset = 0;

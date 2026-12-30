@@ -42,6 +42,7 @@ function buildDecorations(view: EditorView, analysis: BracketGuideAnalysis): Dec
   const decoratedLines = new Set<number>();
 
   const charWidthPx = view.defaultCharacterWidth;
+  const defaultLineHeight = view.defaultLineHeight;
   for (const { from, to } of view.visibleRanges) {
     // 1. Vertical dashed scope guide lines on visible lines
     const firstLine = doc.lineAt(from).number;
@@ -51,9 +52,18 @@ function buildDecorations(view: EditorView, analysis: BracketGuideAnalysis): Dec
       decoratedLines.add(ln);
       const guides = getGuidesForLine(analysis.scopes, ln - 1, activeScope);
       if (guides.length > 0) {
-        const st = buildDashedGuideStyle(guides, CM_LINE_LEFT_PAD_PX, charWidthPx);
+        const lineObj = doc.line(ln);
+        // When a line soft-wraps under lineWrapping, cap the guide to the first visual line height
+        // so continuation text starting at column 0 is never struck through by vertical dashes.
+        let maxHeightPx: number | undefined;
+        if (defaultLineHeight > 0) {
+          const blockHeight = view.lineBlockAt(lineObj.from).height;
+          if (blockHeight > defaultLineHeight * 1.45) {
+            maxHeightPx = defaultLineHeight;
+          }
+        }
+        const st = buildDashedGuideStyle(guides, CM_LINE_LEFT_PAD_PX, charWidthPx, maxHeightPx);
         if (st) {
-          const lineObj = doc.line(ln);
           const styleAttr = `background-image:${st.backgroundImage};background-position:${st.backgroundPosition};background-size:${st.backgroundSize};background-repeat:${st.backgroundRepeat};`;
           items.push({
             from: lineObj.from,
@@ -112,12 +122,14 @@ export function createBracketGuidesExtension(language?: string): Extension {
       analysis: BracketGuideAnalysis;
       decorations: DecorationSet;
       private lastCharWidth = 0;
+      private lastClientWidth = 0;
       private rescanTimer: number | null = null;
       private stale = false;
       private destroyed = false;
 
       constructor(view: EditorView) {
         this.lastCharWidth = view.defaultCharacterWidth;
+        this.lastClientWidth = view.dom.clientWidth;
         this.analysis = scanBracketGuides(view.state.doc.toString(), language);
         this.decorations = buildDecorations(view, this.analysis);
       }
@@ -153,6 +165,8 @@ export function createBracketGuidesExtension(language?: string): Extension {
         }
         const charWidthChanged =
           Math.abs(update.view.defaultCharacterWidth - this.lastCharWidth) > 0.01;
+        const clientWidthChanged =
+          Math.abs(update.view.dom.clientWidth - this.lastClientWidth) >= 2;
         if (
           !this.stale &&
           (refreshed ||
@@ -160,9 +174,10 @@ export function createBracketGuidesExtension(language?: string): Extension {
             update.viewportChanged ||
             update.selectionSet ||
             update.focusChanged ||
-            (update.geometryChanged && charWidthChanged))
+            (update.geometryChanged && (charWidthChanged || clientWidthChanged)))
         ) {
           this.lastCharWidth = update.view.defaultCharacterWidth;
+          this.lastClientWidth = update.view.dom.clientWidth;
           this.decorations = buildDecorations(update.view, this.analysis);
         }
       }

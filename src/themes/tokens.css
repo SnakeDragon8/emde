@@ -76,9 +76,11 @@
   /* Layout & unified motion tokens */
   --emde-topbar-h: 42px;
   --emde-statusbar-h: 28px;
+  --emde-radius-xs: 4px;
   --emde-radius-sm: 6px;
   --emde-radius-md: 9px;
   --emde-radius-lg: 11px;
+  --emde-radius-pill: 999px;
   --emde-motion-duration: 160ms;
   --emde-motion-expand: 190ms;
   --emde-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -100,7 +102,14 @@
   --emde-chip-dec: #047857;
   --emde-chip-bin: #6d28d9;
 
+  /* Lightbox dark-stage ink tokens */
+  --emde-lightbox-fg: #edf1f8;
+  --emde-lightbox-muted: #dfe3ec;
+
   /* Unified global stacking scale (every fixed/floating layer MUST reference these tokens) */
+  --emde-z-shield: 5;
+  --emde-z-v-resizer: 6;
+  --emde-z-resizer: 8;
   --emde-z-topbar: 20;
   --emde-z-findbar: 30;
   --emde-z-floating: 35;
@@ -183,4 +192,29 @@
 :root[data-theme="dark"][data-input-state="caps"] {
   --emde-caret-color: #34d399;
   --emde-caret-rgb: 52, 211, 153;
+}
+
+/* Sepia warm paper caret & numeric radix accents */
+:root[data-theme="sepia"] {
+  --emde-caret-en: #205ea6;
+  --emde-caret-zh: #af3029;
+  --emde-caret-caps: #24837b;
+  --emde-chip-hex: #205ea6;
+  --emde-chip-dec: #2f7a3e;
+  --emde-chip-bin: #5e409d;
+}
+
+:root[data-theme="sepia"][data-input-state="en"] {
+  --emde-caret-color: #205ea6;
+  --emde-caret-rgb: 32, 94, 166;
+}
+
+:root[data-theme="sepia"][data-input-state="zh"] {
+  --emde-caret-color: #af3029;
+  --emde-caret-rgb: 175, 48, 41;
+}
+
+:root[data-theme="sepia"][data-input-state="caps"] {
+  --emde-caret-color: #24837b;
+  --emde-caret-rgb: 36, 131, 123;
 }

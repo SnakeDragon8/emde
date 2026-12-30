@@ -8,6 +8,8 @@ import type { ProseMirrorEditorHandle } from "@/editor/ProseMirrorEditor";
 import type { SourceEditorHandle } from "@/editor/SourceEditor";
 import type { HunkReviewMode } from "@/layout/HunkReviewModal";
 import { bridge } from "@/services/bridge";
+import { invalidatePdfCachePaths } from "@/services/pdfRuntime";
+import { invalidateThemeImageCache } from "@/utils/themeImageVariants";
 import { projectRequests } from "@/services/codeRequests";
 import type {
   AbiSpec,
@@ -291,9 +293,14 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
           const fresh = curTab.externalPath
             ? await bridge.readExternalFile(curTab.externalPath)
             : await bridge.readMarkdownFile(curTab.relPath);
-          if (cancelled || activeTabRef.current !== curTab) return;
+          if (cancelled || activeTabRef.current?.id !== curTab.id) return;
+          // Flush any debounced editor edits before deciding silent reload vs conflict review
+          editorHandleRef.current?.flushPendingChanges();
+          sourceHandleRef.current?.flushPendingChanges();
+          const latest = activeTabRef.current;
+          if (!latest || latest.id !== curTab.id) return;
           lastDiskMtimeRef.current.set(key, st.mtimeMs);
-          receiveExternal(curTab, fresh);
+          receiveExternal(latest, fresh);
         }
       } catch {
         // ignore transient stat errors
@@ -495,6 +502,14 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
     void bridge
       .onWorkspaceFsChange((ev) => {
         if (!active) return;
+        const allChangedPaths = [
+          ...ev.docPaths,
+          ...ev.sourcePaths,
+          ...(ev.hardwarePaths ?? []),
+          ...(ev.sidecarPaths ?? []),
+        ];
+        invalidatePdfCachePaths(allChangedPaths);
+        invalidateThemeImageCache(allChangedPaths);
         if (ev.sourcePaths.length > 0) {
           projectRequests.clear();
           clearMarkdownFenceCache();
@@ -521,6 +536,11 @@ export function useWorkspaceSync(opts: UseWorkspaceSyncOptions) {
           void Promise.all([bridge.readMarkdownFile(path), bridge.statFile(path)])
             .then(([fresh, stat]) => {
               if (!active) return;
+              // Flush any debounced edits on the active tab so rapid external writes never overwrite unsaved keystrokes
+              if (activeTabRef.current?.id === targetId) {
+                editorHandleRef.current?.flushPendingChanges();
+                sourceHandleRef.current?.flushPendingChanges();
+              }
               const latest =
                 activeTabRef.current?.id === targetId
                   ? activeTabRef.current

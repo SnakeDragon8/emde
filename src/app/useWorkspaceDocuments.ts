@@ -7,6 +7,8 @@ import type { CloseConfirmState } from "@/layout/CloseConfirmModal";
 import type { TopBarTab } from "@/layout/TopBar";
 import { consumePrefetchedWorkspace } from "@/services/bootWorkspace";
 import { bridge } from "@/services/bridge";
+import { setPdfCacheNamespace } from "@/services/pdfRuntime";
+import { setThemeImageCacheNamespace } from "@/utils/themeImageVariants";
 import {
   readRecoveryDrafts,
   removeRecoveryDrafts,
@@ -326,6 +328,8 @@ export function useWorkspaceDocuments(opts: UseWorkspaceDocumentsOptions) {
         syncClosedTabState();
         setWrappedFiles(new Set());
         clearCtrlPeekCache();
+        setPdfCacheNamespace(wsRoot);
+        setThemeImageCacheNamespace(wsRoot);
         positionsRef.current = new Map(saved?.tabs.map((t) => [t.path, t.ratio]));
         onWorkspaceResetRef.current();
         setSelection({ kind: "none" });

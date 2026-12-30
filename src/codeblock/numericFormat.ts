@@ -15,6 +15,10 @@ export interface FormattedRadices {
   bitWidth: number;
   hex: string;
   decUnsigned: string;
+  decPrimary: string;
+  isNegativeInput: boolean;
+  altIntLabel: string | null;
+  altIntValue: string | null;
   decSigned32: string | null;
   binGrouped: string;
   ascii: string | null;
@@ -340,16 +344,32 @@ export function resolvePeekRadices(info: SymbolPeekInfo): FormattedRadices | nul
   return null;
 }
 
+function inferSignedMinBitWidth(value: bigint): number {
+  if (value >= -128n && value <= 127n) return 8;
+  if (value >= -32768n && value <= 32767n) return 16;
+  if (value >= -2147483648n && value <= 2147483647n) return 32;
+  return 64;
+}
+
 export function formatNumberRadices(
   value: bigint,
   options?: FormatRadixOptions
 ): FormattedRadices {
-  const negWidth = options?.preferredBitWidth && options.preferredBitWidth > 32 ? 64 : 32;
-  const u = value >= 0n ? value : BigInt.asUintN(negWidth, value);
-  const naturalBits = u === 0n ? 1 : u.toString(2).length;
-  const effectiveBits = Math.max(naturalBits, options?.preferredBitWidth ?? 0);
-  const bitWidth =
-    effectiveBits <= 8 ? 8 : effectiveBits <= 16 ? 16 : effectiveBits <= 32 ? 32 : 64;
+  const isNegativeInput = value < 0n;
+  let bitWidth: number;
+  let u: bigint;
+  if (isNegativeInput) {
+    const minSigned = inferSignedMinBitWidth(value);
+    const desired = Math.max(minSigned, options?.preferredBitWidth ?? 0);
+    bitWidth = desired <= 8 ? 8 : desired <= 16 ? 16 : desired <= 32 ? 32 : 64;
+    u = BigInt.asUintN(bitWidth, value);
+  } else {
+    u = value;
+    const naturalBits = u === 0n ? 1 : u.toString(2).length;
+    const effectiveBits = Math.max(naturalBits, options?.preferredBitWidth ?? 0);
+    bitWidth =
+      effectiveBits <= 8 ? 8 : effectiveBits <= 16 ? 16 : effectiveBits <= 32 ? 32 : 64;
+  }
 
   const hexDigits = u.toString(16).toUpperCase();
   const minHexFromWidth = bitWidth <= 8 ? 2 : bitWidth <= 16 ? 4 : bitWidth <= 32 ? 8 : 8;
@@ -367,10 +387,24 @@ export function formatNumberRadices(
   const binPadLen = Math.ceil(targetBinBits / 4) * 4;
   const binGrouped = binRaw.padStart(binPadLen, "0").replace(/(.{4})(?=.)/g, "$1 ");
 
+  const decUnsigned = u.toString(10);
+  const signedAtWidth = BigInt.asIntN(bitWidth, u).toString(10);
+  const decPrimary = isNegativeInput ? value.toString(10) : decUnsigned;
+
+  let altIntLabel: string | null = null;
+  let altIntValue: string | null = null;
+  if (isNegativeInput) {
+    altIntLabel = `u${bitWidth}`;
+    altIntValue = decUnsigned;
+  } else if (signedAtWidth !== decUnsigned) {
+    altIntLabel = `i${bitWidth}`;
+    altIntValue = signedAtWidth;
+  }
+
   const decSigned32 =
-    u <= 0xffffffffn
-      ? BigInt.asIntN(32, u).toString(10)
-      : value < 0n
+    signedAtWidth !== decUnsigned
+      ? signedAtWidth
+      : isNegativeInput
       ? value.toString(10)
       : null;
 
@@ -388,8 +422,12 @@ export function formatNumberRadices(
   return {
     bitWidth,
     hex: `0x${paddedHex}`,
-    decUnsigned: u.toString(10),
-    decSigned32: decSigned32 && decSigned32 !== u.toString(10) ? decSigned32 : null,
+    decUnsigned,
+    decPrimary,
+    isNegativeInput,
+    altIntLabel,
+    altIntValue,
+    decSigned32,
     binGrouped: `0b${binGrouped}`,
     ascii,
   };

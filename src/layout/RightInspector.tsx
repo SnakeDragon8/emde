@@ -185,7 +185,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
     };
 
     const showTabBar = resolved.mode !== "proofread" && resolved.visibleTabs.length > 1;
-    const isFullCodeBody = resolved.mode === "tab" && resolved.tab === "context";
+    const isFullCodeBody =
+      (resolved.mode === "tab" && resolved.tab === "context") ||
+      (resolved.mode === "selection" && (resolved.kind === "pdf" || resolved.kind === "eda"));
 
     const renderBody = (): React.ReactNode => {
       if (resolved.mode === "proofread") {
@@ -253,7 +255,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
       if (resolved.mode === "selection") {
         const entry = getSelectionInspector(selection.kind);
         if (entry) {
-          return entry.render(selection as never);
+          return entry.render(selection as never, { shell, callbacks });
         }
       }
       return <div className="emde-empty-minimal">—</div>;
@@ -272,6 +274,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
                 const isActive =
                   (resolved.mode === "tab" && resolved.tab === tab.id) ||
                   (resolved.mode === "selection" && tab.id === "inspector");
+                const tabLabel =
+                  tab.id === "inspector"
+                    ? getSelectionInspector(selection.kind)?.title ?? tab.label
+                    : tab.label;
                 return (
                   <button
                     key={tab.id}
@@ -282,7 +288,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(
                     onClick={() => handleSwitchInspectorTab(tab.id)}
                   >
                     {tab.renderIcon()}
-                    <span>{tab.label}</span>
+                    <span>{tabLabel}</span>
                   </button>
                 );
               })}

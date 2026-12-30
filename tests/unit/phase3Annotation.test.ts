@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parseImageFragment, parseMarkdownToDoc, serializeDocToMarkdown } from "@/editor/markdownRoundtrip";
 import { clampAnnCoord, nextAnnotationId, nextCalloutNumber } from "@/viewer";
+import {
+  computeAnnotationLayouts,
+  findCollidingAnnotationIds,
+  rectsOverlap,
+} from "@/viewer/annotation/annotationLayout";
 
 describe("Phase 3.3 Layered Annotation frontend contracts", () => {
   it("round-trips #emde-ann= standalone image blocks cleanly through diagram_embed", () => {
@@ -30,5 +35,28 @@ describe("Phase 3.3 Layered Annotation frontend contracts", () => {
     ];
     expect(nextAnnotationId(items)).toBe("a4");
     expect(nextCalloutNumber(items)).toBe(3);
+  });
+
+  it("separates adjacent schematic annotation pills without overlap and hides colliding labels on focus", () => {
+    const items = [
+      { id: "a1", type: "box" as const, color: "#2563eb", label: "① 电源 VDD", rect: [85, 390, 155, 480] as [number, number, number, number] },
+      { id: "a2", type: "box" as const, color: "#4f46e5", label: "② 导线节点", rect: [160, 390, 198, 720] as [number, number, number, number] },
+      { id: "a3", type: "box" as const, color: "#059669", label: "③ 电阻符号", rect: [202, 395, 335, 470] as [number, number, number, number] },
+      { id: "a4", type: "callout" as const, color: "#e5484d", label: "冲突点", point: [175, 500] as [number, number], number: 4 },
+      { id: "a5", type: "box" as const, color: "#d97706", label: "⑤ 远处模块", rect: [720, 200, 880, 420] as [number, number, number, number] },
+    ];
+
+    const layout = computeAnnotationLayouts(items, 840, 460);
+    const l1 = layout.labels.get("a1")!;
+    const l2 = layout.labels.get("a2")!;
+    const l3 = layout.labels.get("a3")!;
+    expect(rectsOverlap(l1.rect, l2.rect)).toBe(false);
+    expect(rectsOverlap(l2.rect, l3.rect)).toBe(false);
+    expect(rectsOverlap(l1.rect, l3.rect)).toBe(false);
+
+    // Focusing a2 hides a4 whose callout sits inside a2's box, while keeping distant a5 visible
+    const hidden = findCollidingAnnotationIds("a2", layout);
+    expect(hidden.has("a4")).toBe(true);
+    expect(hidden.has("a5")).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 :root,
 :root[data-theme="light"] {
+  color-scheme: light;
   /* Apple Developer Light: pure #ffffff canvas, crisp #1d1d1f graphite ink, zero-stain neutral inline code */
   --emde-bg: #ffffff;
   --emde-bg-elevated: #ffffff;
@@ -51,6 +52,7 @@
   --emde-scrollbar-thumb-hover: rgba(29, 29, 31, 0.38);
   --emde-scrollbar-thumb-active: rgba(29, 29, 31, 0.54);
   --emde-accent: #0066cc;
+  --emde-ctrl-hover-fg: #0066cc;
   --emde-accent-soft: rgba(0, 102, 204, 0.09);
   --emde-selection-bg: rgba(0, 102, 204, 0.16);
   --emde-chip-ring: rgba(0, 102, 204, 0.56);
@@ -92,4 +94,12 @@
   --emde-dg-blk-dark: rgba(0, 102, 204, 0.48);
   --emde-dg-blk-mid: rgba(0, 102, 204, 0.26);
   --emde-dg-blk-track: rgba(29, 29, 31, 0.10);
+
+  /* MemMap partition semantic accents */
+  --emde-mm-0: #2563eb;
+  --emde-mm-1: #0f9d6c;
+  --emde-mm-2: #7c5ce6;
+  --emde-mm-3: #c97a16;
+  --emde-mm-4: #0e8fa1;
+  --emde-mm-5: #64748b;
 }

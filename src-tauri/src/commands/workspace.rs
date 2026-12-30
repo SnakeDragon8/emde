@@ -1,6 +1,7 @@
 use crate::commands::desktop::canonical_clean;
 use crate::state::{
-    bump_epoch, current_config, current_epoch, current_root, resolve_extra_watch_dirs,
+    bump_epoch, canonicalize_for_auth, current_config, current_epoch, current_root,
+    invalidate_allowed_roots_cache, is_external_path_authorized, resolve_extra_watch_dirs,
     resolve_project_root, AppState,
 };
 use emde_code::cache::{
@@ -122,6 +123,16 @@ fn spawn_workspace_watcher(
                     r_g.clear();
                 }
             }
+            if ev.config_changed
+                || ev.hardware_paths.iter().any(|p| {
+                    let l = p.to_ascii_lowercase();
+                    l.ends_with(".epro2") || l.ends_with(".epro") || l.ends_with(".enet")
+                })
+            {
+                if let Ok(mut e_g) = st.eda_registry.write() {
+                    e_g.clear();
+                }
+            }
             if ev.config_changed {
                 let mut watch_dirs_changed = false;
                 let mut next_watch_dirs = Vec::new();
@@ -134,6 +145,7 @@ fn spawn_workspace_watcher(
                     if let Ok(mut cfg_g) = st.workspace_config.lock() {
                         *cfg_g = disc.config;
                     }
+                    invalidate_allowed_roots_cache(&st);
                 }
                 if let Ok(mut ci_g) = st.compile_info.lock() {
                     *ci_g = None;
@@ -213,16 +225,21 @@ fn activate_workspace_inner(
         let mut guard = state.workspace_config.lock().map_err(|e| e.to_string())?;
         *guard = discovery.config.clone();
     }
-    // Reset cached compile database, clangd, binary buffers, and previous watcher on workspace switch (strict cold-start!)
+    invalidate_allowed_roots_cache(state);
+    // Reset cached compile database, clangd, binary buffers, and previous watcher on workspace switch (strict cold-start!).
+    // Move heavy process/watcher handles out of their locks and drop them on a detached thread so
+    // workspace activation never stalls waiting for `clangd` process termination.
     if let Ok(mut g) = state.compile_info.lock() {
         *g = None;
     }
-    if let Ok(mut g) = state.clangd.lock() {
-        *g = None;
-    }
+    let old_clangd = state.clangd.lock().ok().and_then(|mut g| g.take());
     clear_watched_code_roots(state);
-    if let Ok(mut w_guard) = state.watcher.lock() {
-        *w_guard = None;
+    let old_watcher = state.watcher.lock().ok().and_then(|mut g| g.take());
+    if old_clangd.is_some() || old_watcher.is_some() {
+        std::thread::spawn(move || {
+            drop(old_watcher);
+            drop(old_clangd);
+        });
     }
     if let Ok(mut b_guard) = state.binary_buffers.lock() {
         b_guard.clear();
@@ -232,6 +249,9 @@ fn activate_workspace_inner(
     }
     if let Ok(mut r_guard) = state.svd_registry.write() {
         r_guard.clear();
+    }
+    if let Ok(mut e_guard) = state.eda_registry.write() {
+        e_guard.clear();
     }
     if let Ok(mut h_guard) = state.hw_status.lock() {
         *h_guard = None;
@@ -344,6 +364,7 @@ pub async fn init_workspace_dir(app: AppHandle) -> Result<WorkspaceDiscovery, St
         if let Ok(mut g) = state.workspace_config.lock() {
             *g = disc.config.clone();
         }
+        invalidate_allowed_roots_cache(&state);
         Ok(disc)
     })
     .await
@@ -548,21 +569,38 @@ pub async fn read_diagram_source(
 fn register_external_parent(state: &AppState, abs_path: &std::path::Path) {
     if let Some(parent) = abs_path.parent() {
         let clean_parent = canonical_clean(parent);
-        if let Ok(mut guard) = state.allowed_external_dirs.lock() {
-            guard.insert(clean_parent);
+        let inserted = state
+            .allowed_external_dirs
+            .lock()
+            .map(|mut guard| guard.insert(clean_parent))
+            .unwrap_or(false);
+        if inserted {
+            invalidate_allowed_roots_cache(state);
         }
     }
+}
+
+const MAX_DROPPED_IMAGE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
+
+fn is_allowed_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif"
+    )
 }
 
 #[tauri::command]
 pub async fn read_external_file(app: AppHandle, abs_path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(abs_path.trim());
+        let state = app.state::<AppState>();
+        if !is_external_path_authorized(&state, &p) {
+            return Err("拒绝读取未授权的外部文件，请通过打开对话框或拖放打开".to_string());
+        }
         if !p.is_file() {
             return Err(format!("文件不存在：{abs_path}"));
         }
         let clean = canonical_clean(&p);
-        let state = app.state::<AppState>();
         register_external_parent(&state, &clean);
         let bytes = std::fs::read(&clean).map_err(|e| format!("读取文件失败：{e}"))?;
         Ok(emde_core::fs::decode_text_bytes(bytes))
@@ -579,10 +617,13 @@ pub async fn write_external_file(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(abs_path.trim());
+        let state = app.state::<AppState>();
+        if !is_external_path_authorized(&state, &p) {
+            return Err("拒绝写入未授权的外部路径，请通过保存对话框选择目标路径".to_string());
+        }
         emde_core::fs::atomic_write(&p, content.as_bytes())
             .map_err(|e| format!("写入文件失败：{e}"))?;
         let clean = canonical_clean(&p);
-        let state = app.state::<AppState>();
         register_external_parent(&state, &clean);
         Ok(emde_core::workspace::normalize_slashes(&clean))
     })
@@ -591,9 +632,13 @@ pub async fn write_external_file(
 }
 
 #[tauri::command]
-pub async fn stat_external_file(abs_path: String) -> Result<FileStatInfo, String> {
+pub async fn stat_external_file(app: AppHandle, abs_path: String) -> Result<FileStatInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let p = PathBuf::from(abs_path.trim());
+        let state = app.state::<AppState>();
+        if !is_external_path_authorized(&state, &p) {
+            return Err("拒绝查询未授权的外部文件".to_string());
+        }
         if !p.exists() {
             return Ok(FileStatInfo {
                 exists: false,
@@ -626,8 +671,12 @@ pub async fn save_external_pasted_asset(
     base64_data: String,
 ) -> Result<SavedAsset, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let p = canonical_clean(&PathBuf::from(doc_abs_path.trim()));
+        let raw = PathBuf::from(doc_abs_path.trim());
         let state = app.state::<AppState>();
+        if !is_external_path_authorized(&state, &raw) {
+            return Err("拒绝向未授权的外部文档目录写入资源".to_string());
+        }
+        let p = canonicalize_for_auth(&raw);
         register_external_parent(&state, &p);
         core_save_ext_asset(&p, &ext, &base64_data).map_err(|e| e.to_string())
     })
@@ -644,21 +693,35 @@ pub async fn import_dropped_image(
 ) -> Result<SavedAsset, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let img_path = PathBuf::from(image_abs_path.trim());
+        let state = app.state::<AppState>();
+        if !is_external_path_authorized(&state, &img_path) {
+            return Err("拒绝导入未授权路径的文件".to_string());
+        }
         if !img_path.is_file() {
             return Err(format!("图片文件不存在：{image_abs_path}"));
         }
         let ext = img_path
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("png")
-            .to_string();
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !is_allowed_image_ext(&ext) {
+            return Err(format!("不支持的图片格式：.{ext}"));
+        }
+        let meta = std::fs::metadata(&img_path).map_err(|e| format!("读取图片属性失败：{e}"))?;
+        if meta.len() > MAX_DROPPED_IMAGE_BYTES {
+            return Err("图片大小超过 25 MiB 上限".to_string());
+        }
         let bytes = std::fs::read(&img_path).map_err(|e| format!("读取图片失败：{e}"))?;
-        let state = app.state::<AppState>();
         if is_external_doc {
             let doc_path = current_doc_path
                 .as_deref()
                 .ok_or_else(|| "请先保存当前未命名文档后再插入图片".to_string())?;
-            let clean_doc = canonical_clean(&PathBuf::from(doc_path));
+            let raw_doc = PathBuf::from(doc_path);
+            if !is_external_path_authorized(&state, &raw_doc) {
+                return Err("拒绝向未授权的外部文档目录写入图片".to_string());
+            }
+            let clean_doc = canonical_clean(&raw_doc);
             register_external_parent(&state, &clean_doc);
             core_save_ext_asset_bytes(&clean_doc, &ext, &bytes).map_err(|e| e.to_string())
         } else {

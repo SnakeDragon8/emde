@@ -2,10 +2,12 @@ import React, { useEffect, useRef } from "react";
 import {
   AlertTriangle,
   Binary,
+  Calculator,
   CheckSquare,
   Code2,
   Cpu,
   GitBranch,
+  HardDrive,
   Heading2,
   Heading3,
   Info,
@@ -39,6 +41,10 @@ function renderPluginSlashIcon(kind: PluginSlashItemSpec["iconKind"]): React.Rea
       return <Cpu size={14} />;
     case "wavedrom":
       return <Waves size={14} />;
+    case "memmap":
+      return <HardDrive size={14} />;
+    case "calc":
+      return <Calculator size={14} />;
   }
 }
 

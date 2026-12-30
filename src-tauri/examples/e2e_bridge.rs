@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 
 use emde_app_lib::hw_service::{
     analyze_hex_block_service, analyze_hex_diff_service, analyze_reg_block_service,
-    analyze_reg_diff_service, ensure_svd_loaded_service, export_interactive_html_service,
-    inspect_hex_selection_service, lookup_svd_register_service, mount_svd_file_service,
-    scan_hex_proofread_issues, scan_reg_proofread_issues, set_active_svd_chip_service,
-    ExportHtmlRequest, HwScope,
+    analyze_reg_diff_service, ensure_eda_loaded_service, ensure_svd_loaded_service,
+    export_interactive_html_service, inspect_hex_selection_service, lookup_svd_register_service,
+    mount_svd_file_service, save_eda_fallback_png_service, scan_hex_proofread_issues,
+    scan_hw_contract_proofread_issues, scan_memmap_and_calc_proofread_issues,
+    scan_reg_proofread_issues, set_active_svd_chip_service, ExportHtmlRequest, HwScope,
 };
 use emde_app_lib::state::BinaryBufferStore;
 use emde_code::cache::{get_or_load_file, invalidate_workspace, with_validation_scope};
 use emde_core::fs::{canonical_normalized, relative_posix_path, resolve_within_roots};
 use emde_core::workspace::{merge_frontmatter_overrides, Endianness};
+use emde_hw::eda::EdaRegistry;
 use emde_hw::hex::HexAnalysisOverrides;
 use emde_hw::svd::SvdRegistry;
 use std::fs::File;
@@ -80,6 +82,7 @@ struct BridgeState {
     shared_sysinc: Option<Vec<String>>,
     binary_buffers: BinaryBufferStore,
     svd_registry: SvdRegistry,
+    eda_registry: EdaRegistry,
     epoch: u64,
 }
 
@@ -152,6 +155,7 @@ impl BridgeState {
         invalidate_workspace(&ws_root);
         self.epoch += 1;
         self.svd_registry.clear();
+        self.eda_registry.clear();
         self.ws_root = Some(ws_root.clone());
         self.ws_config = discovery.config.clone();
         self.compile_info = None;
@@ -481,10 +485,17 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                     peer_code: None,
                 };
                 list.extend(scan_hex_proofread_issues(&scope, &md));
+                list.extend(scan_memmap_and_calc_proofread_issues(&md));
                 list.extend(scan_reg_proofread_issues(
                     &scope,
                     &md,
                     &mut state.svd_registry,
+                    state.epoch,
+                ));
+                list.extend(scan_hw_contract_proofread_issues(
+                    &scope,
+                    &md,
+                    &mut state.eda_registry,
                     state.epoch,
                 ));
                 list.sort_by_key(|i| i.line);
@@ -1064,6 +1075,151 @@ fn handle(state: &mut BridgeState, cmd: &str, args: &Value) -> Result<Value, Str
                 state.epoch,
             )?;
             Ok(serde_json::to_value(res).unwrap())
+        }
+        "analyze_memmap_block" => {
+            let code = str_arg(args, "code")?;
+            let res = emde_hw::memmap::analyze_memmap_block(&code);
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "analyze_calc_block" => {
+            let code = str_arg(args, "code")?;
+            let overrides: Option<std::collections::BTreeMap<String, emde_hw::calc::CalcOverrideValue>> = args
+                .get("overrides")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let res = emde_hw::calc::analyze_calc_block(&code, overrides.as_ref());
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "ensure_eda_index" => {
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let list = ensure_eda_loaded_service(&scope, &mut state.eda_registry, state.epoch)?;
+            Ok(serde_json::to_value(list).unwrap())
+        }
+        "list_eda_projects" => Ok(serde_json::to_value(state.eda_registry.summaries()).unwrap()),
+        "lookup_eda_component" => {
+            let designator = str_arg(args, "designator")?;
+            let hint = opt_str_arg(args, "projectHint");
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let _ = ensure_eda_loaded_service(&scope, &mut state.eda_registry, state.epoch);
+            let hit = state
+                .eda_registry
+                .lookup_component(&designator, hint.as_deref());
+            Ok(serde_json::to_value(hit).unwrap())
+        }
+        "get_eda_project_overview" => {
+            let hint = opt_str_arg(args, "projectHint");
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let _ = ensure_eda_loaded_service(&scope, &mut state.eda_registry, state.epoch);
+            let overview = state.eda_registry.project_overview(hint.as_deref());
+            Ok(serde_json::to_value(overview).unwrap())
+        }
+        "lookup_eda_net" => {
+            let net_name = str_arg(args, "netName")?;
+            let hint = opt_str_arg(args, "projectHint");
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let _ = ensure_eda_loaded_service(&scope, &mut state.eda_registry, state.epoch);
+            let hit = state.eda_registry.lookup_net(&net_name, hint.as_deref());
+            Ok(serde_json::to_value(hit).unwrap())
+        }
+        "search_eda_symbols" => {
+            let query = opt_str_arg(args, "query").unwrap_or_default();
+            let limit = opt_usize_arg(args, "limit").unwrap_or(30);
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let _ = ensure_eda_loaded_service(&scope, &mut state.eda_registry, state.epoch);
+            let hits = state.eda_registry.search_symbols(&query, limit);
+            Ok(serde_json::to_value(hits).unwrap())
+        }
+        "search_svd_registers" => {
+            let query = opt_str_arg(args, "query").unwrap_or_default();
+            let limit = opt_usize_arg(args, "limit").unwrap_or(30);
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: None,
+                peer_code: None,
+            };
+            let _ = ensure_svd_loaded_service(&scope, &[], &mut state.svd_registry, state.epoch);
+            let hits = state.svd_registry.search_registers(&query, limit);
+            Ok(serde_json::to_value(hits).unwrap())
+        }
+        "save_eda_fallback_png" => {
+            let doc_path = opt_str_arg(args, "docPath");
+            let target_path = str_arg(args, "targetPath")?;
+            let png_base64 = str_arg(args, "pngBase64")?;
+            let ws = state.ws_root.clone();
+            let proj = ws.as_deref().and_then(|r| state.project_root(r));
+            let allowed = state.allowed_roots();
+            let cfg = state.ws_config.clone();
+            let scope = HwScope {
+                ws_root: ws.as_deref(),
+                project_root: proj.as_deref(),
+                config: &cfg,
+                allowed_roots: &allowed,
+                doc_path: doc_path.as_deref(),
+                peer_code: None,
+            };
+            let saved = save_eda_fallback_png_service(&scope, &target_path, &png_base64)?;
+            Ok(Value::String(saved))
         }
         "take_pending_launch_targets" => Ok(json!([])),
         "get_input_method_state" => Ok(Value::Null),

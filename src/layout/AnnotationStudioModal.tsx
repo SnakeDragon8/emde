@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
   ArrowUpRight,
   CircleDot,
@@ -38,13 +38,66 @@ interface AnnotationStudioModalProps {
   onClose: () => void;
 }
 
+interface DocHistoryState {
+  doc: AnnotationDocument | null;
+  undoStack: AnnotationDocument[];
+  redoStack: AnnotationDocument[];
+}
+
+type DocHistoryAction =
+  | { type: "reset"; doc: AnnotationDocument | null }
+  | { type: "commit"; next: AnnotationDocument }
+  | { type: "replace"; updater: (prev: AnnotationDocument) => AnnotationDocument }
+  | { type: "undo" }
+  | { type: "redo" };
+
+function docHistoryReducer(state: DocHistoryState, action: DocHistoryAction): DocHistoryState {
+  switch (action.type) {
+    case "reset":
+      return { doc: action.doc, undoStack: [], redoStack: [] };
+    case "commit":
+      return {
+        doc: action.next,
+        undoStack: state.doc ? [...state.undoStack.slice(-49), state.doc] : state.undoStack,
+        redoStack: [],
+      };
+    case "replace":
+      if (!state.doc) return state;
+      return {
+        ...state,
+        doc: action.updater(state.doc),
+      };
+    case "undo": {
+      if (state.undoStack.length === 0) return state;
+      const last = state.undoStack[state.undoStack.length - 1];
+      return {
+        doc: last,
+        undoStack: state.undoStack.slice(0, -1),
+        redoStack: state.doc ? [...state.redoStack, state.doc] : state.redoStack,
+      };
+    }
+    case "redo": {
+      if (state.redoStack.length === 0) return state;
+      const next = state.redoStack[state.redoStack.length - 1];
+      return {
+        doc: next,
+        undoStack: state.doc ? [...state.undoStack, state.doc] : state.undoStack,
+        redoStack: state.redoStack.slice(0, -1),
+      };
+    }
+  }
+}
+
 export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
   request,
   onClose,
 }) => {
-  const [doc, setDoc] = useState<AnnotationDocument | null>(null);
-  const [undoStack, setUndoStack] = useState<AnnotationDocument[]>([]);
-  const [redoStack, setRedoStack] = useState<AnnotationDocument[]>([]);
+  const [historyState, dispatchHistory] = useReducer(docHistoryReducer, {
+    doc: null,
+    undoStack: [],
+    redoStack: [],
+  });
+  const { doc, undoStack, redoStack } = historyState;
   const [tool, setTool] = useState<StudioTool>("box");
   const [color, setColor] = useState<string>(ANNOTATION_COLOR_PRESETS[0]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -57,12 +110,10 @@ export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
 
   useEffect(() => {
     if (!request) {
-      setDoc(null);
+      dispatchHistory({ type: "reset", doc: null });
       return;
     }
-    setDoc(structuredClone(request.doc));
-    setUndoStack([]);
-    setRedoStack([]);
+    dispatchHistory({ type: "reset", doc: structuredClone(request.doc) });
     setSelectedId(request.doc.annotations[0]?.id ?? null);
     setZoom(1);
     setTool(request.doc.annotations.length === 0 ? "box" : "select");
@@ -76,37 +127,15 @@ export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
   }, [request, onClose]);
 
   const commitDoc = useCallback((next: AnnotationDocument) => {
-    setDoc((prev) => {
-      if (prev) {
-        setUndoStack((u) => [...u.slice(-49), prev]);
-        setRedoStack([]);
-      }
-      return next;
-    });
+    dispatchHistory({ type: "commit", next });
   }, []);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((u) => {
-      if (u.length === 0) return u;
-      const last = u[u.length - 1];
-      setDoc((cur) => {
-        if (cur) setRedoStack((r) => [...r, cur]);
-        return last;
-      });
-      return u.slice(0, -1);
-    });
+    dispatchHistory({ type: "undo" });
   }, []);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((r) => {
-      if (r.length === 0) return r;
-      const next = r[r.length - 1];
-      setDoc((cur) => {
-        if (cur) setUndoStack((u) => [...u, cur]);
-        return next;
-      });
-      return r.slice(0, -1);
-    });
+    dispatchHistory({ type: "redo" });
   }, []);
 
   const handleDeleteSelected = useCallback(() => {
@@ -211,9 +240,9 @@ export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
     if (!start || !activeId) return;
     const pt = getNormPoint(e.clientX, e.clientY);
     if (!pt) return;
-    setDoc((prev) => {
-      if (!prev) return prev;
-      return {
+    dispatchHistory({
+      type: "replace",
+      updater: (prev) => ({
         ...prev,
         annotations: prev.annotations.map((it) => {
           if (it.id !== activeId) return it;
@@ -230,7 +259,7 @@ export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
             ],
           };
         }),
-      };
+      }),
     });
   };
 
@@ -369,7 +398,7 @@ export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
                 onChangeItems={(nextItems, commit) => {
                   const nextDoc = { ...doc, annotations: nextItems };
                   if (commit) commitDoc(nextDoc);
-                  else setDoc(nextDoc);
+                  else dispatchHistory({ type: "replace", updater: () => nextDoc });
                 }}
               />
             </div>
@@ -387,11 +416,19 @@ export const AnnotationStudioModal: React.FC<AnnotationStudioModalProps> = ({
                     onClick={() => setSelectedId(it.id)}
                   >
                     <span
-                      className="emde-hex-field-dot"
+                      className="emde-ann-dot"
                       style={{ backgroundColor: it.color || "#e5484d" }}
                     />
                     <span className="emde-ann-item-label">{it.label || it.id}</span>
-                    <span className="emde-hex-stat">{it.type}</span>
+                    <span className="emde-hex-stat">
+                      {it.type === "box"
+                        ? "框选"
+                        : it.type === "arrow"
+                        ? "箭头"
+                        : it.type === "highlight"
+                        ? "高亮"
+                        : "序号"}
+                    </span>
                   </button>
                 ))}
               </div>

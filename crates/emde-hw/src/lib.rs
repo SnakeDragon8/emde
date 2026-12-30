@@ -1,6 +1,9 @@
-//! Hardware engine crate (Phase 3+: hex/hexdiff, SVD register indexing, EDA netlists).
+//! Hardware engine crate (Phase 3–4: hex/hexdiff, SVD register indexing, memmap/calc, EDA netlists).
 
+pub mod calc;
+pub mod eda;
 pub mod hex;
+pub mod memmap;
 pub mod svd;
 
 pub use emde_core::workspace::Endianness;
@@ -72,11 +75,45 @@ pub struct StructLayoutIr {
     pub fields: Vec<StructFieldIr>,
 }
 
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower` is already ASCII lowercase.
+#[inline]
+pub(crate) fn contains_ascii_ci_bytes(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    for i in 0..=limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check where `prefix_lower` is already ASCII lowercase.
+#[inline]
+pub(crate) fn starts_with_ascii_ci_bytes(haystack: &[u8], prefix_lower: &[u8]) -> bool {
+    haystack.len() >= prefix_lower.len()
+        && haystack[..prefix_lower.len()]
+            .iter()
+            .zip(prefix_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
 pub fn engine_status() -> HwEngineStatus {
     HwEngineStatus {
         svd_loaded: false,
         svd_count: 0,
         eda_loaded: false,
-        phase: "phase3.2-svd",
+        phase: "phase4-hw",
     }
 }

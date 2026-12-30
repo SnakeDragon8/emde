@@ -8,6 +8,7 @@ use emde_core::fs::{
     relative_posix_path, resolve_within_roots,
 };
 use emde_core::workspace::WorkspaceConfig;
+use crate::{contains_ascii_ci_bytes, starts_with_ascii_ci_bytes};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -115,6 +116,18 @@ pub struct SvdChipIndex {
     pub description: Option<String>,
     pub cpu_name: Option<String>,
     pub peripherals: Vec<SvdPeripheral>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvdRegisterSearchHit {
+    pub chip_id: String,
+    pub chip_name: String,
+    pub peripheral: String,
+    pub register_name: String,
+    pub query: String,
+    pub address_hex: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -496,6 +509,63 @@ impl SvdRegistry {
                 register_names: p.registers.iter().map(|r| r.name.clone()).collect(),
             })
             .collect()
+    }
+
+    pub fn search_registers(&self, query: &str, limit: usize) -> Vec<SvdRegisterSearchHit> {
+        let tokens: Vec<String> = query
+            .trim()
+            .to_ascii_lowercase()
+            .split(|c: char| c.is_whitespace() || matches!(c, '-' | '>' | '.' | '_'))
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let max_items = limit.clamp(1, 200);
+        let mut exact = Vec::new();
+        let mut rest = Vec::new();
+
+        for chip in self.ordered_chips(None) {
+            for periph in &chip.index.peripherals {
+                for reg in periph.registers.iter() {
+                    if !tokens.is_empty() {
+                        let desc = reg.description.as_deref().unwrap_or("");
+                        let all_match = tokens.iter().all(|t| {
+                            let tb = t.as_bytes();
+                            contains_ascii_ci_bytes(periph.name.as_bytes(), tb)
+                                || contains_ascii_ci_bytes(reg.name.as_bytes(), tb)
+                                || contains_ascii_ci_bytes(desc.as_bytes(), tb)
+                        });
+                        if !all_match {
+                            continue;
+                        }
+                    }
+                    let abs_addr = periph.base_address.saturating_add(reg.address_offset);
+                    let hit = SvdRegisterSearchHit {
+                        chip_id: chip.id.clone(),
+                        chip_name: chip.index.chip_name.clone(),
+                        peripheral: periph.name.clone(),
+                        register_name: reg.name.clone(),
+                        query: format!("{}->{}", periph.name, reg.name),
+                        address_hex: format!("0x{abs_addr:08X}"),
+                        description: reg.description.clone(),
+                    };
+                    if tokens.first().is_some_and(|t| {
+                        let tb = t.as_bytes();
+                        starts_with_ascii_ci_bytes(periph.name.as_bytes(), tb)
+                            || starts_with_ascii_ci_bytes(reg.name.as_bytes(), tb)
+                    }) {
+                        exact.push(hit);
+                    } else {
+                        rest.push(hit);
+                    }
+                    if exact.len() >= max_items {
+                        return exact;
+                    }
+                }
+            }
+        }
+        exact.extend(rest);
+        exact.truncate(max_items);
+        exact
     }
 
     fn ordered_chips(&self, chip_hint: Option<&str>) -> Vec<&LoadedSvdChip> {

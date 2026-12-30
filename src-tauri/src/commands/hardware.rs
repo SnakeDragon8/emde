@@ -1,12 +1,14 @@
 use crate::hw_service::{
     analyze_hex_block_with_opener, analyze_hex_diff_service, analyze_reg_block_rw,
-    analyze_reg_diff_rw, ensure_svd_loaded_rw, export_interactive_html_rw,
-    inspect_hex_selection_service, lookup_svd_register_rw, mount_svd_file_rw,
-    set_active_svd_chip_rw, ExportHtmlRequest, HwScope,
+    analyze_reg_diff_rw, ensure_eda_loaded_rw, ensure_svd_loaded_rw, export_interactive_html_rw,
+    get_eda_project_overview_rw, inspect_hex_selection_resolved, lookup_eda_component_rw,
+    lookup_eda_net_rw, lookup_svd_register_rw, mount_svd_file_rw, save_eda_fallback_png_service,
+    search_eda_symbols_rw, search_svd_registers_rw, set_active_svd_chip_rw, ExportHtmlRequest,
+    HwScope,
 };
 use crate::state::{
-    collect_allowed_roots, current_config, current_epoch, current_root, resolve_project_root,
-    AppState,
+    collect_allowed_roots, current_config, current_epoch, current_root, is_external_path_authorized,
+    resolve_project_root, AppState,
 };
 use emde_core::agent_rules::{generate_agent_rules_file, AgentRuleTarget, AgentRuleWriteResult};
 use emde_core::annotation::{
@@ -18,11 +20,20 @@ use emde_core::annotation::{
 use emde_core::export_html::ExportHtmlResult;
 use emde_core::fs::{canonical_normalized, normalize_slashes, relative_posix_path, resolve_within_roots};
 use emde_core::workspace::{merge_frontmatter_overrides, Endianness};
+use emde_hw::calc::{
+    analyze_calc_block as hw_analyze_calc_block, CalcBlockResult, CalcOverrideValue,
+};
+use emde_hw::eda::{
+    EdaComponentHit, EdaNetHit, EdaProjectOverview, EdaProjectSummary, EdaSearchHit,
+};
 use emde_hw::hex::convert::HexSelectionInspection;
 use emde_hw::hex::diff::HexDiffResult;
 use emde_hw::hex::{HexAnalysisOverrides, HexAnalysisResult};
+use emde_hw::memmap::{analyze_memmap_block as hw_analyze_memmap_block, MemMapResult};
 use emde_hw::svd::reg::{RegBlockResult, RegDiffResult};
-use emde_hw::svd::{SvdChipSummary, SvdLookupHit, SvdPeripheralSummary, SvdRegistry};
+use emde_hw::svd::{
+    SvdChipSummary, SvdLookupHit, SvdPeripheralSummary, SvdRegisterSearchHit, SvdRegistry,
+};
 use emde_hw::{engine_status, HwEngineStatus, HwIndexUpdatedEvent, HW_INDEX_UPDATED_EVENT};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -55,6 +66,9 @@ pub fn get_hw_status(app: AppHandle) -> HwEngineStatus {
             status.svd_loaded = true;
             status.svd_count = svd.loaded_paths.len();
         }
+    }
+    if let Ok(eda) = state.eda_registry.read() {
+        status.eda_loaded = !eda.is_empty();
     }
     status
 }
@@ -228,14 +242,26 @@ pub async fn inspect_hex_selection(
             .as_deref()
             .map(Endianness::from_lossy)
             .unwrap_or(Endianness::Little);
-        let mut store = state.binary_buffers.lock().map_err(|e| e.to_string())?;
-        inspect_hex_selection_service(
+        let resolved = if bytes.as_deref().is_some_and(|b| !b.is_empty()) {
+            None
+        } else {
+            let handle = binary_handle
+                .as_deref()
+                .ok_or_else(|| "缺少字节数据或二进制句柄".to_string())?;
+            let entry = {
+                let mut store = state.binary_buffers.lock().map_err(|e| e.to_string())?;
+                store
+                    .get(handle)
+                    .ok_or_else(|| format!("无效或已关闭的二进制句柄：{handle}"))?
+            };
+            Some(entry)
+        };
+        inspect_hex_selection_resolved(
             bytes.as_deref(),
-            binary_handle.as_deref(),
+            resolved.as_ref().map(|(p, sz)| (p.as_path(), *sz)),
             offset,
             length,
             end,
-            &mut store,
         )
     })
     .await
@@ -256,13 +282,18 @@ fn sync_svd_state_and_emit(app: &AppHandle, state: &AppState, reg: &SvdRegistry,
         idx.loaded_paths = loaded_paths;
         idx.peripheral_count = peripheral_count;
     }
+    let eda_loaded = state
+        .eda_registry
+        .read()
+        .map(|r| !r.is_empty())
+        .unwrap_or(false);
     let _ = app.emit(
         HW_INDEX_UPDATED_EVENT,
         HwIndexUpdatedEvent {
             epoch,
             svd_count,
             peripheral_count,
-            eda_loaded: false,
+            eda_loaded,
         },
     );
 }
@@ -319,12 +350,21 @@ pub async fn mount_svd_file(app: AppHandle, path: String) -> Result<Vec<SvdChipS
         let state = app.state::<AppState>();
         let epoch = current_epoch(&state);
         let ws_root = current_root(&state).ok();
-        let svd_path = canonical_normalized(Path::new(path.trim()));
-        if let Some(parent) = svd_path.parent() {
-            if let Ok(mut dirs) = state.allowed_external_dirs.lock() {
-                dirs.insert(canonical_normalized(parent));
-            }
+        let raw_path = Path::new(path.trim());
+        if !is_external_path_authorized(&state, raw_path) {
+            return Err("拒绝挂载未授权的 SVD 文件，请通过文件选择框选择".to_string());
         }
+        if !raw_path.is_file() {
+            return Err(format!("SVD 文件不存在：{path}"));
+        }
+        let ext_ok = raw_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svd") || e.eq_ignore_ascii_case("xml"));
+        if !ext_ok {
+            return Err("仅支持挂载 .svd 或 .xml 格式的 CMSIS-SVD 定义文件".to_string());
+        }
+        let svd_path = canonical_normalized(raw_path);
         let summaries = mount_svd_file_rw(
             &svd_path,
             ws_root.as_deref(),
@@ -648,6 +688,272 @@ pub async fn export_interactive_html(
             &state.svd_load_lock,
             epoch,
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ==================== Phase 4.1: MemMap & Engineering Calc ==================== */
+
+#[tauri::command]
+pub async fn analyze_memmap_block(code: String) -> Result<MemMapResult, String> {
+    tauri::async_runtime::spawn_blocking(move || hw_analyze_memmap_block(&code))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn analyze_calc_block(
+    code: String,
+    overrides: Option<BTreeMap<String, CalcOverrideValue>>,
+) -> Result<CalcBlockResult, String> {
+    tauri::async_runtime::spawn_blocking(move || hw_analyze_calc_block(&code, overrides.as_ref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/* ==================== Phase 4.3 & 4.4: EasyEDA Netlist & Cross-Search ==================== */
+
+#[tauri::command]
+pub async fn ensure_eda_index(app: AppHandle) -> Result<Vec<EdaProjectSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let epoch = current_epoch(&state);
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: None,
+            peer_code: None,
+        };
+        let (summaries, _) =
+            ensure_eda_loaded_rw(&scope, &state.eda_registry, &state.eda_load_lock, epoch)?;
+        Ok(summaries)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_eda_project_overview(
+    app: AppHandle,
+    project_hint: Option<String>,
+) -> Result<Option<EdaProjectOverview>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let epoch = current_epoch(&state);
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: None,
+            peer_code: None,
+        };
+        get_eda_project_overview_rw(
+            &scope,
+            project_hint.as_deref(),
+            &state.eda_registry,
+            &state.eda_load_lock,
+            epoch,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_eda_projects(app: AppHandle) -> Result<Vec<EdaProjectSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let reg = state.eda_registry.read().map_err(|e| e.to_string())?;
+        Ok(reg.summaries())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn lookup_eda_component(
+    app: AppHandle,
+    designator: String,
+    project_hint: Option<String>,
+) -> Result<Option<EdaComponentHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let epoch = current_epoch(&state);
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: None,
+            peer_code: None,
+        };
+        lookup_eda_component_rw(
+            &scope,
+            &designator,
+            project_hint.as_deref(),
+            &state.eda_registry,
+            &state.eda_load_lock,
+            epoch,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn lookup_eda_net(
+    app: AppHandle,
+    net_name: String,
+    project_hint: Option<String>,
+) -> Result<Option<EdaNetHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let epoch = current_epoch(&state);
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: None,
+            peer_code: None,
+        };
+        lookup_eda_net_rw(
+            &scope,
+            &net_name,
+            project_hint.as_deref(),
+            &state.eda_registry,
+            &state.eda_load_lock,
+            epoch,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn search_eda_symbols(
+    app: AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<EdaSearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let epoch = current_epoch(&state);
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: None,
+            peer_code: None,
+        };
+        search_eda_symbols_rw(
+            &scope,
+            &query,
+            limit.unwrap_or(30),
+            &state.eda_registry,
+            &state.eda_load_lock,
+            epoch,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn search_svd_registers(
+    app: AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<SvdRegisterSearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let epoch = current_epoch(&state);
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: None,
+            peer_code: None,
+        };
+        search_svd_registers_rw(
+            &scope,
+            &query,
+            limit.unwrap_or(30),
+            &state.svd_registry,
+            &state.svd_load_lock,
+            epoch,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_eda_fallback_png(
+    app: AppHandle,
+    doc_path: Option<String>,
+    target_path: String,
+    png_base64: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let ws_root = current_root(&state).ok();
+        let cfg = current_config(&state);
+        let proj_root = ws_root
+            .as_deref()
+            .and_then(|ws| resolve_project_root(ws, &cfg));
+        let allowed_roots = collect_allowed_roots(&state);
+        let scope = HwScope {
+            ws_root: ws_root.as_deref(),
+            project_root: proj_root.as_deref(),
+            config: &cfg,
+            allowed_roots: &allowed_roots,
+            doc_path: doc_path.as_deref(),
+            peer_code: None,
+        };
+        save_eda_fallback_png_service(&scope, &target_path, &png_base64)
     })
     .await
     .map_err(|e| e.to_string())?

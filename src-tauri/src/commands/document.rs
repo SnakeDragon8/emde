@@ -1,4 +1,7 @@
-use crate::hw_service::{scan_hex_proofread_issues, scan_reg_proofread_issues_rw, HwScope};
+use crate::hw_service::{
+    scan_hex_proofread_issues, scan_hw_contract_proofread_issues_rw,
+    scan_memmap_and_calc_proofread_issues, scan_reg_proofread_issues_rw, HwScope,
+};
 use crate::state::{
     collect_allowed_roots, current_config, current_epoch, current_root, resolve_project_root,
     AppState,
@@ -43,12 +46,20 @@ pub async fn run_proofread_scan(
                 peer_code: None,
             };
             issues.extend(scan_hex_proofread_issues(&scope, &markdown));
+            issues.extend(scan_memmap_and_calc_proofread_issues(&markdown));
             let epoch = current_epoch(&state);
             issues.extend(scan_reg_proofread_issues_rw(
                 &scope,
                 &markdown,
                 &state.svd_registry,
                 &state.svd_load_lock,
+                epoch,
+            ));
+            issues.extend(scan_hw_contract_proofread_issues_rw(
+                &scope,
+                &markdown,
+                &state.eda_registry,
+                &state.eda_load_lock,
                 epoch,
             ));
             issues.sort_by_key(|i| i.line);

@@ -38,7 +38,7 @@
 .emde-passthrough-shield {
   position: absolute;
   inset: 0;
-  z-index: 5;
+  z-index: var(--emde-z-shield);
   cursor: pointer;
   background: transparent;
 }
@@ -81,14 +81,49 @@
   background: var(--emde-bg-code);
   border-radius: 0 0 calc(var(--emde-radius-md) - 1px) calc(var(--emde-radius-md) - 1px);
   overflow: hidden;
+  font-family: var(--emde-font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+  letter-spacing: 0;
 }
 
 .emde-mermaid-viewport {
   display: flex;
   justify-content: center;
-  padding: 20px 18px;
+  padding: 18px 18px 14px;
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.emde-mermaid-box:hover .emde-mermaid-viewport,
+.emde-mermaid-box.is-dragging .emde-mermaid-viewport {
+  scrollbar-color: color-mix(in srgb, var(--emde-fg-muted) 40%, transparent) transparent;
+}
+
+.emde-mermaid-viewport::-webkit-scrollbar {
+  height: 6px;
+}
+
+.emde-mermaid-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.emde-mermaid-viewport::-webkit-scrollbar-thumb {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 99px;
+  background-clip: padding-box;
+}
+
+.emde-mermaid-box:hover .emde-mermaid-viewport::-webkit-scrollbar-thumb,
+.emde-mermaid-box.is-dragging .emde-mermaid-viewport::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--emde-fg-muted) 38%, transparent);
+}
+
+.emde-mermaid-viewport::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--emde-fg-muted) 62%, transparent);
 }
 
 .emde-mermaid-box.is-scrollable .emde-mermaid-viewport {

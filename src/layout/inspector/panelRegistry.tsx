@@ -1,8 +1,21 @@
-import React from "react";
+import React, { Suspense } from "react";
 import { Code2, Layers, SlidersHorizontal, Waypoints } from "lucide-react";
-import { AnnotationInspectorPane } from "./AnnotationInspectorPane";
-import { HexInspectorPane } from "./HexInspectorPane";
-import { SvdInspectorPane } from "./SvdInspectorPane";
+
+const AnnotationInspectorPane = React.lazy(() =>
+  import("./AnnotationInspectorPane").then((m) => ({ default: m.AnnotationInspectorPane }))
+);
+const EdaInspectorPane = React.lazy(() =>
+  import("./EdaInspectorPane").then((m) => ({ default: m.EdaInspectorPane }))
+);
+const HexInspectorPane = React.lazy(() =>
+  import("./HexInspectorPane").then((m) => ({ default: m.HexInspectorPane }))
+);
+const PdfInspectorPane = React.lazy(() =>
+  import("./PdfInspectorPane").then((m) => ({ default: m.PdfInspectorPane }))
+);
+const SvdInspectorPane = React.lazy(() =>
+  import("./SvdInspectorPane").then((m) => ({ default: m.SvdInspectorPane }))
+);
 import type {
   AbiSpec,
   ContextMenuEntry,
@@ -24,6 +37,7 @@ export interface InspectorShellProps {
   width: number;
   isExpandedWidth: boolean;
   docKey: string;
+  activeDocPath?: string | null;
   theme: ThemeMode;
   viewMode: ViewMode;
   f8Highlights: F8HighlightEntry[];
@@ -47,6 +61,10 @@ export interface InspectorCallbacks {
   onChangeAbi: (abi: AbiSpec) => void;
   onOpenLightbox?: OpenLightboxFn;
   onOpenLink?: (href: string) => void;
+  onInsertPdfExcerpt?: (markdownSrc: string, alt: string) => void;
+  onInsertEdaEmbed?: (markdownSrc: string, alt: string) => void;
+  onInsertMarkdownLink?: (label: string, href: string) => void;
+  onInsertMarkdownBlock?: (markdown: string, toastLabel?: string) => void;
   onToggleF8Term: (term: string, clearOnly: boolean) => void;
   onClearAllF8: () => void;
   onFindReferences: FindReferences;
@@ -107,12 +125,20 @@ export const WORKBENCH_TAB_REGISTRY: readonly WorkbenchTabDescriptor[] = [
   },
 ];
 
+export interface SelectionInspectorRenderContext {
+  shell: InspectorShellProps;
+  callbacks: InspectorCallbacks;
+}
+
 export interface SelectionInspectorEntry<
   K extends InspectorSelection["kind"] = InspectorSelection["kind"],
 > {
   kind: K;
   title: string;
-  render: (sel: Extract<InspectorSelection, { kind: K }>) => React.ReactNode;
+  render: (
+    sel: Extract<InspectorSelection, { kind: K }>,
+    ctx: SelectionInspectorRenderContext
+  ) => React.ReactNode;
 }
 
 const selectionInspectorMap = new Map<
@@ -154,18 +180,20 @@ registerSelectionInspector({
   kind: "hex",
   title: "字节流解析",
   render: (sel) => (
-    <HexInspectorPane
-      label={sel.label}
-      byteLength={sel.byteLength}
-      structName={sel.structName}
-      analysis={sel.analysis}
-      selectionOffset={sel.selectionOffset}
-      selectionLength={sel.selectionLength}
-      selectionInfo={sel.selectionInfo}
-      overrides={sel.overrides}
-      onPreviewOverrides={sel.onPreviewOverrides}
-      onWriteHeader={sel.onWriteHeader}
-    />
+    <Suspense fallback={null}>
+      <HexInspectorPane
+        label={sel.label}
+        byteLength={sel.byteLength}
+        structName={sel.structName}
+        analysis={sel.analysis}
+        selectionOffset={sel.selectionOffset}
+        selectionLength={sel.selectionLength}
+        selectionInfo={sel.selectionInfo}
+        overrides={sel.overrides}
+        onPreviewOverrides={sel.onPreviewOverrides}
+        onWriteHeader={sel.onWriteHeader}
+      />
+    </Suspense>
   ),
 });
 
@@ -173,18 +201,20 @@ registerSelectionInspector({
   kind: "svd",
   title: "寄存器详情",
   render: (sel) => (
-    <SvdInspectorPane
-      peripheral={sel.peripheral}
-      register={sel.register}
-      address={sel.address}
-      resetValue={sel.resetValue}
-      hit={sel.hit}
-      chips={sel.chips}
-      peripherals={sel.peripherals}
-      onSelectRegister={sel.onSelectRegister}
-      onSelectChip={sel.onSelectChip}
-      onMountSvd={sel.onMountSvd}
-    />
+    <Suspense fallback={null}>
+      <SvdInspectorPane
+        peripheral={sel.peripheral}
+        register={sel.register}
+        address={sel.address}
+        resetValue={sel.resetValue}
+        hit={sel.hit}
+        chips={sel.chips}
+        peripherals={sel.peripherals}
+        onSelectRegister={sel.onSelectRegister}
+        onSelectChip={sel.onSelectChip}
+        onMountSvd={sel.onMountSvd}
+      />
+    </Suspense>
   ),
 });
 
@@ -192,17 +222,63 @@ registerSelectionInspector({
   kind: "annotation",
   title: "图注侧车",
   render: (sel) => (
-    <AnnotationInspectorPane
-      annFile={sel.annFile}
-      layerCount={sel.layerCount}
-      loaded={sel.loaded}
-      selectedItemId={sel.selectedItemId}
-      onSelectItem={sel.onSelectItem}
-      onUpdateDoc={sel.onUpdateDoc}
-      onOpenStudio={sel.onOpenStudio}
-      onOpenLinkSymbol={sel.onOpenLinkSymbol}
-      onOpenLinkReg={sel.onOpenLinkReg}
-    />
+    <Suspense fallback={null}>
+      <AnnotationInspectorPane
+        annFile={sel.annFile}
+        layerCount={sel.layerCount}
+        loaded={sel.loaded}
+        selectedItemId={sel.selectedItemId}
+        onSelectItem={sel.onSelectItem}
+        onUpdateDoc={sel.onUpdateDoc}
+        onOpenStudio={sel.onOpenStudio}
+        onOpenLinkSymbol={sel.onOpenLinkSymbol}
+        onOpenLinkReg={sel.onOpenLinkReg}
+      />
+    </Suspense>
+  ),
+});
+
+registerSelectionInspector({
+  kind: "pdf",
+  title: "PDF 手册",
+  render: (sel, ctx) => (
+    <Suspense fallback={null}>
+      <PdfInspectorPane
+        src={sel.src}
+        docPath={sel.docPath}
+        activeDocPath={ctx.shell.activeDocPath ?? null}
+        isExpandedWidth={ctx.shell.isExpandedWidth}
+        onToggleExpandWidth={ctx.callbacks.onToggleExpandWidth}
+        title={sel.title}
+        page={sel.page}
+        rect={sel.rect}
+        onUpdateCrop={sel.onUpdateCrop}
+        onInsertExcerpt={ctx.callbacks.onInsertPdfExcerpt}
+        onInsertPageLink={ctx.callbacks.onInsertMarkdownLink}
+      />
+    </Suspense>
+  ),
+});
+
+registerSelectionInspector({
+  kind: "eda",
+  title: "原理图网表",
+  render: (sel, ctx) => (
+    <Suspense fallback={null}>
+      <EdaInspectorPane
+        designator={sel.designator}
+        netName={sel.netName}
+        projectHint={sel.projectHint}
+        activeDocPath={ctx.shell.activeDocPath ?? null}
+        isExpandedWidth={ctx.shell.isExpandedWidth}
+        onToggleExpandWidth={ctx.callbacks.onToggleExpandWidth}
+        onHighlightInViewer={sel.onHighlightInViewer}
+        onTrackSymbol={sel.onTrackSymbol}
+        onFindReferences={sel.onFindReferences}
+        onInsertEdaEmbed={ctx.callbacks.onInsertEdaEmbed}
+        onInsertPinTable={ctx.callbacks.onInsertMarkdownBlock}
+      />
+    </Suspense>
   ),
 });
 

@@ -49,12 +49,48 @@
     --emde-border: #d2d2d7;
     --emde-border-strong: #b8b8bf;
     --emde-accent: #0066cc;
+    --emde-accent-soft: rgba(0, 102, 204, 0.09);
+    --emde-on-accent: #ffffff;
+    --emde-danger: #d92d20;
+    --emde-warn: #d97706;
+    --emde-ok: #15803d;
     --emde-blue: #1746ad;
     --emde-green: #056343;
     --emde-violet: #6027a6;
     --emde-amber: #924008;
     --emde-rose: #a31548;
     --emde-cyan: #08617a;
+
+    /* MemMap & WaveDrom paper-light overrides (prevents Dark-mode colors leaking into prints) */
+    --emde-mm-0: #2563eb;
+    --emde-mm-1: #0f9d6c;
+    --emde-mm-2: #7c5ce6;
+    --emde-mm-3: #c97a16;
+    --emde-mm-4: #0e8fa1;
+    --emde-mm-5: #64748b;
+    --emde-wd-rail-border: #e5e5ea;
+    --emde-wd-row-alt: rgba(15, 23, 42, 0.015);
+    --emde-wd-row-divider: rgba(15, 23, 42, 0.05);
+    --emde-wd-grid: rgba(15, 23, 42, 0.075);
+    --emde-wd-sig-stroke: #0066cc;
+    --emde-wd-sig-fill: rgba(0, 102, 204, 0.06);
+    --emde-wd-bus-0-fill: #f4f5f7;
+    --emde-wd-bus-0-stroke: #b4b6be;
+    --emde-wd-bus-1-fill: rgba(2, 132, 199, 0.09);
+    --emde-wd-bus-1-stroke: #3e8fc0;
+    --emde-wd-bus-2-fill: rgba(5, 150, 105, 0.09);
+    --emde-wd-bus-2-stroke: #389371;
+    --emde-wd-bus-3-fill: rgba(217, 119, 6, 0.09);
+    --emde-wd-bus-3-stroke: #b88234;
+    --emde-wd-bus-4-fill: rgba(124, 58, 237, 0.09);
+    --emde-wd-bus-4-stroke: #8567bc;
+    --emde-wd-undef-stroke: #cbd5e1;
+    --emde-wd-undef-hatch: rgba(100, 116, 139, 0.22);
+    --emde-wd-dim-line: #0066cc;
+    --emde-wd-dim-witness: rgba(0, 102, 204, 0.30);
+    --emde-wd-dim-text: #0052a3;
+    --emde-wd-dim-pill-bg: #eef5ff;
+    --emde-wd-dim-pill-border: rgba(0, 102, 204, 0.22);
 
     /* EMDE Scheme 1 vivid publication print syntax colors */
     --ts-keyword: #7b1fff;
@@ -77,6 +113,8 @@
   .emde-main-layout > :not(.emde-editor-pane),
   .emde-editor-pane > :not(.emde-document-scroll, .emde-print-source),
   .emde-block-toolbar,
+  .emde-pdf-float-tools,
+  .emde-eda-live-bar,
   .emde-passthrough-shield,
   .emde-pm-selection-layer,
   .emde-drift-drawer,
@@ -264,8 +302,28 @@
   }
 
   img,
-  .emde-sandbox-iframe {
+  .emde-sandbox-iframe,
+  .emde-pdf-crop-canvas,
+  .emde-eda-fallback-img {
     filter: none !important;
+  }
+
+  /* Print PDF always renders the light-mode asset and hides dark-only variants even when printing from Dark theme */
+  .ProseMirror img.emde-inline-image[data-theme-only="dark"],
+  .ProseMirror p[data-theme-only-block="dark"],
+  .emde-v-prose img[data-theme-only="dark"],
+  .emde-v-prose p[data-theme-only-block="dark"] {
+    display: none !important;
+  }
+
+  .ProseMirror img.emde-inline-image[data-theme-only="light"],
+  .emde-v-prose img[data-theme-only="light"] {
+    display: inline-block !important;
+  }
+
+  .ProseMirror p[data-theme-only-block="light"],
+  .emde-v-prose p[data-theme-only-block="light"] {
+    display: block !important;
   }
 
   .ProseMirror table {

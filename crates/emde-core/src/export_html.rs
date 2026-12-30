@@ -34,6 +34,10 @@ pub struct FrozenExportPayload {
     pub hex_diff_blocks: BTreeMap<String, Value>,
     pub reg_blocks: BTreeMap<String, Value>,
     pub reg_diff_blocks: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub memmap_blocks: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub calc_blocks: BTreeMap<String, Value>,
     pub struct_layouts: BTreeMap<String, Value>,
     pub annotations: BTreeMap<String, FrozenAnnotationPayload>,
     pub inline_images: BTreeMap<String, String>,
@@ -151,8 +155,9 @@ pub fn escape_json_for_script_tag(json: &str) -> String {
 
 fn replace_closing_tag_ci(src: &str, needle_lower: &str, replacement: &str) -> String {
     let bytes = src.as_bytes();
-    let nlen = needle_lower.len();
-    if bytes.len() < nlen {
+    let needle = needle_lower.as_bytes();
+    let nlen = needle.len();
+    if bytes.len() < nlen || nlen < 2 {
         return src.to_string();
     }
     let mut out = String::with_capacity(src.len());
@@ -161,7 +166,7 @@ fn replace_closing_tag_ci(src: &str, needle_lower: &str, replacement: &str) -> S
     while i + nlen <= bytes.len() {
         if bytes[i] == b'<'
             && bytes[i + 1] == b'/'
-            && src[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+            && bytes[i..i + nlen].eq_ignore_ascii_case(needle)
         {
             out.push_str(&src[last..i]);
             out.push_str(replacement);
@@ -234,6 +239,94 @@ fn cached_safe_js() -> &'static str {
         .as_str()
 }
 
+/// Accurate Markdown math detector ignoring fenced code blocks and inline code spans so
+/// shell variables (`$PATH`, `$(CFLAGS)`) or currency (`$10`) never pull +347 KB KaTeX fonts.
+fn markdown_has_math(markdown: &str) -> bool {
+    if !markdown.contains('$') {
+        return false;
+    }
+    let mut in_fence = false;
+    let mut fence_ch = '`';
+    let mut fence_len = 0usize;
+    let mut display_open = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if !in_fence {
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fence_ch = trimmed.chars().next().unwrap_or('`');
+                fence_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                in_fence = true;
+                continue;
+            }
+        } else {
+            let close_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if close_len >= fence_len && trimmed[close_len..].trim().is_empty() {
+                in_fence = false;
+            }
+            continue;
+        }
+
+        // Strip inline code spans (`...`) on this line before scanning for math delimiters
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_code = false;
+        let mut code_ticks = 0usize;
+        let mut inline_open = false;
+        let mut inline_has_content = false;
+
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let run = i - start;
+                if !in_code {
+                    in_code = true;
+                    code_ticks = run;
+                } else if run == code_ticks {
+                    in_code = false;
+                }
+                continue;
+            }
+            if in_code {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'$' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                    if display_open {
+                        return true;
+                    }
+                    display_open = true;
+                    i += 2;
+                    continue;
+                }
+                if !inline_open {
+                    inline_open = true;
+                    inline_has_content = false;
+                } else if inline_has_content {
+                    return true;
+                } else {
+                    inline_open = false;
+                }
+                i += 1;
+                continue;
+            }
+            if inline_open && !bytes[i].is_ascii_whitespace() {
+                inline_has_content = true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 /// Assemble a complete, strictly offline single-file HTML5 document containing the viewer runtime,
 /// CSS tokens/themes, and the frozen document snapshot payload.
 pub fn build_self_contained_html(payload: &FrozenExportPayload) -> String {
@@ -248,7 +341,7 @@ pub fn build_self_contained_html(payload: &FrozenExportPayload) -> String {
     });
     let raw_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     let safe_json = escape_json_for_script_tag(&raw_json);
-    let has_math = payload.markdown.contains('$');
+    let has_math = markdown_has_math(&payload.markdown);
     let safe_css = cached_safe_css(has_math);
     let safe_js = cached_safe_js();
 
@@ -288,6 +381,8 @@ mod tests {
             hex_diff_blocks: BTreeMap::new(),
             reg_blocks: BTreeMap::new(),
             reg_diff_blocks: BTreeMap::new(),
+            memmap_blocks: BTreeMap::new(),
+            calc_blocks: BTreeMap::new(),
             struct_layouts: BTreeMap::new(),
             annotations: BTreeMap::new(),
             inline_images: BTreeMap::new(),
@@ -326,6 +421,8 @@ mod tests {
             hex_diff_blocks: BTreeMap::new(),
             reg_blocks: BTreeMap::new(),
             reg_diff_blocks: BTreeMap::new(),
+            memmap_blocks: BTreeMap::new(),
+            calc_blocks: BTreeMap::new(),
             struct_layouts: BTreeMap::new(),
             annotations: BTreeMap::new(),
             inline_images: BTreeMap::new(),
@@ -346,5 +443,15 @@ mod tests {
         );
         assert!(math_html.contains("KaTeX_"));
         assert!(!plain_html.contains("@font-face{font-family:KaTeX_"));
+    }
+
+    #[test]
+    fn ignores_shell_vars_and_code_dollar_signs_when_detecting_math() {
+        assert!(!markdown_has_math(
+            "# Makefile\n\nRun `echo $PATH` and price $10.\n\n```bash\necho $HOME $(CFLAGS)\n```\n"
+        ));
+        assert!(!markdown_has_math("Use `$a + b$` inside inline code only."));
+        assert!(markdown_has_math("Ohm's law: $V = I \\cdot R$ in prose."));
+        assert!(markdown_has_math("Block formula:\n\n$$\nf_c = \\frac{1}{2\\pi R C}\n$$\n"));
     }
 }

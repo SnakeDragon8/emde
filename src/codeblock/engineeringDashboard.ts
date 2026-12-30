@@ -445,6 +445,11 @@ export function mountEngineeringDashboardCard(
     });
     return {
       btn,
+      setLabel(nextLabel: string) {
+        if (k.textContent !== nextLabel) {
+          k.textContent = nextLabel;
+        }
+      },
       update(next: string) {
         if (next === val) return;
         val = next;
@@ -612,7 +617,7 @@ export function mountEngineeringDashboardCard(
     fmtOpts?: FormatRadixOptions,
     showSciRow = false
   ) => {
-    const origUnsigned = initialValue >= 0n ? initialValue : BigInt.asUintN(32, initialValue);
+    const isNegativeInitial = initialValue < 0n;
     const initRadices = formatNumberRadices(initialValue, fmtOpts);
     const displayBits =
       initRadices.bitWidth <= 8
@@ -622,6 +627,9 @@ export function mountEngineeringDashboardCard(
         : initRadices.bitWidth <= 32
         ? 32
         : 0;
+    const widthBits = displayBits || 64;
+    const origUnsigned =
+      initialValue >= 0n ? initialValue : BigInt.asUintN(widthBits, initialValue);
     const lockedFmt: FormatRadixOptions = {
       preferredBitWidth: fmtOpts?.preferredBitWidth ?? (displayBits || undefined),
       preferredHexDigits: fmtOpts?.preferredHexDigits,
@@ -678,11 +686,12 @@ export function mountEngineeringDashboardCard(
     });
     list.append(hex.btn, dec.btn, bin.btn);
     const cells: HTMLButtonElement[] = [];
-    const unsigned = () => currentValue < 0n ? BigInt.asUintN(32, currentValue) : currentValue;
+    const unsigned = () =>
+      currentValue < 0n ? BigInt.asUintN(widthBits, currentValue) : currentValue;
     const renderState = () => {
       const radices = formatNumberRadices(currentValue, lockedFmt);
       hex.update(radices.hex);
-      dec.update(radices.decUnsigned);
+      dec.update(radices.decPrimary);
       bin.update(radices.binGrouped);
       const modified = currentValue !== initialValue;
       for (let i = extraRowCtrls.length - 1; i >= 0; i--) {
@@ -698,8 +707,9 @@ export function mountEngineeringDashboardCard(
         sci.update(sciStr);
         if (!sci.btn.parentNode) dec.btn.after(sci.btn);
       } else sci.btn.remove();
-      if (radices.decSigned32) {
-        signed.update(radices.decSigned32);
+      if (radices.altIntLabel && radices.altIntValue) {
+        signed.setLabel(radices.altIntLabel);
+        signed.update(radices.altIntValue);
         if (!signed.btn.parentNode) bin.btn.before(signed.btn);
       } else signed.btn.remove();
       if (radices.ascii) {
@@ -767,7 +777,12 @@ export function mountEngineeringDashboardCard(
               ev.preventDefault();
               ev.stopPropagation();
               const nextU = unsigned() ^ (1n << BigInt(b));
-              currentValue = nextU === origUnsigned ? initialValue : nextU;
+              currentValue =
+                nextU === origUnsigned
+                  ? initialValue
+                  : isNegativeInitial
+                  ? BigInt.asIntN(widthBits, nextU)
+                  : nextU;
               renderState();
             });
             cellsEl.appendChild(cell);

@@ -4,6 +4,7 @@ use emde_code::project::{ensure_compile_database, ensure_shared_sysinc_dir, Proj
 use emde_core::fs::{canonical_normalized, path_starts_with_norm};
 use emde_core::watcher::WorkspaceWatcher;
 use emde_core::workspace::WorkspaceConfig;
+use emde_hw::eda::EdaRegistry;
 use emde_hw::svd::SvdRegistry;
 use emde_hw::{HwEngineStatus, SvdIndexState};
 use std::collections::{HashMap, HashSet};
@@ -100,6 +101,12 @@ pub struct AppState {
     pub pending_launch_targets: Mutex<Vec<LaunchTarget>>,
     /// Parent directories of user-opened standalone external files allowed for `emde-asset://` & O(1) `#include` loading.
     pub allowed_external_dirs: Mutex<HashSet<PathBuf>>,
+    /// Memoized canonical allowed filesystem roots (`workspace_root`, `projectRoot`, hardware dirs,
+    /// and `allowed_external_dirs`), invalidated whenever any contributing root mutates.
+    pub allowed_roots_cache: Mutex<Option<Arc<Vec<PathBuf>>>>,
+    /// Exact external file paths explicitly authorized by Rust-side trust boundaries
+    /// (native OS open/save/SVD dialogs, CLI launch args, single-instance handoff, OS drag-and-drop).
+    pub authorized_external_files: Mutex<HashSet<PathBuf>>,
     /// Memoized application-level shared bare-metal `sysinc/` directory for standalone documents.
     pub shared_sysinc_dir: Mutex<Option<Option<String>>>,
     /// In-memory cache of last known non-maximized/current window bounds for trailing-edge background persistence.
@@ -119,6 +126,10 @@ pub struct AppState {
     pub svd_registry: RwLock<SvdRegistry>,
     /// Serializes cold SVD discovery & XML parsing outside `svd_registry.write()`.
     pub svd_load_lock: Mutex<()>,
+    /// Phase 4.3 EasyEDA (`.epro2`/`.epro`/`.enet`) schematic & netlist registry gated by `workspace_epoch`.
+    pub eda_registry: RwLock<EdaRegistry>,
+    /// Serializes cold EDA discovery & ZIP/JSON parsing outside `eda_registry.write()`.
+    pub eda_load_lock: Mutex<()>,
 }
 
 #[inline]
@@ -218,8 +229,13 @@ pub fn resolve_extra_watch_dirs(ws_root: &Path, cfg: &WorkspaceConfig) -> Vec<Pa
         push_dir(proj);
     }
     if let Some(ref hw) = cfg.hardware {
-        for svd in &hw.svd_paths {
-            let p = Path::new(svd);
+        for rel in hw
+            .svd_paths
+            .iter()
+            .chain(hw.eda_projects.iter())
+            .chain(hw.netlists.iter())
+        {
+            let p = Path::new(rel);
             let full = if p.is_absolute() {
                 p.to_path_buf()
             } else {
@@ -233,10 +249,114 @@ pub fn resolve_extra_watch_dirs(ws_root: &Path, cfg: &WorkspaceConfig) -> Vec<Pa
     dirs
 }
 
+const MAX_AUTHORIZED_EXTERNAL_FILES: usize = 128;
+
+fn authorized_external_store_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_config_dir().ok()?;
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("authorized-external.json"))
+}
+
+/// Normalize a path that may not exist yet (e.g. Save-As destination) by canonicalizing
+/// its existing ancestor directory and appending the remaining path segments.
+pub fn canonicalize_for_auth(path: &Path) -> PathBuf {
+    if path.exists() {
+        return canonical_normalized(path);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if parent.exists() {
+            return canonical_normalized(parent).join(name);
+        }
+    }
+    canonical_normalized(path)
+}
+
+pub fn load_authorized_external_files(app: &AppHandle, state: &AppState) {
+    let Some(store_path) = authorized_external_store_path(app) else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&store_path) else {
+        return;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return;
+    };
+    if let Ok(mut guard) = state.authorized_external_files.lock() {
+        for item in items.into_iter().take(MAX_AUTHORIZED_EXTERNAL_FILES) {
+            let p = PathBuf::from(&item);
+            if p.exists() {
+                guard.insert(canonical_normalized(&p));
+            }
+        }
+    }
+}
+
+pub fn authorize_external_file(app: Option<&AppHandle>, state: &AppState, path: &Path) {
+    let clean = canonicalize_for_auth(path);
+    let snapshot: Option<Vec<String>> = if let Ok(mut guard) = state.authorized_external_files.lock()
+    {
+        if guard.len() >= MAX_AUTHORIZED_EXTERNAL_FILES && !guard.contains(&clean) {
+            if let Some(evict) = guard.iter().next().cloned() {
+                guard.remove(&evict);
+            }
+        }
+        guard.insert(clean);
+        Some(
+            guard
+                .iter()
+                .map(|p| emde_core::workspace::normalize_slashes(p))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    if let (Some(app_handle), Some(items)) = (app, snapshot) {
+        if let Some(store_path) = authorized_external_store_path(app_handle) {
+            if let Ok(json) = serde_json::to_string(&items) {
+                let _ = emde_core::fs::atomic_write(&store_path, json.as_bytes());
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `candidate` is either inside an authorized root (`workspace_root`,
+/// `projectRoot`, configured hardware dirs, or previously authorized external doc dirs)
+/// OR explicitly recorded in `authorized_external_files` via a Rust trust boundary.
+pub fn is_external_path_authorized(state: &AppState, candidate: &Path) -> bool {
+    let clean = canonicalize_for_auth(candidate);
+    if let Ok(guard) = state.authorized_external_files.lock() {
+        if guard
+            .iter()
+            .any(|p| emde_core::fs::paths_equal_norm(p, &clean))
+        {
+            return true;
+        }
+    }
+    let roots = collect_allowed_roots(state);
+    roots
+        .iter()
+        .any(|root| path_starts_with_norm(&clean, root))
+}
+
+/// Invalidate cached canonicalized allowed roots whenever workspace or external directory grants change.
+pub fn invalidate_allowed_roots_cache(state: &AppState) {
+    if let Ok(mut guard) = state.allowed_roots_cache.lock() {
+        *guard = None;
+    }
+}
+
 /// Collect all authorized filesystem roots for asset/binary reading:
 /// `workspace_root`, `projectRoot`, `hardware.datasheetsDir`, `hardware.edaProjects`/`svdPaths`
 /// parent dirs, and explicitly authorized standalone external file parent directories.
+/// Uses an in-memory cache so hot-path `emde-asset://` and hardware IPCs avoid repeated
+/// `std::fs::canonicalize` syscalls.
 pub fn collect_allowed_roots(state: &AppState) -> Vec<PathBuf> {
+    if let Ok(guard) = state.allowed_roots_cache.lock() {
+        if let Some(ref cached) = *guard {
+            return (**cached).clone();
+        }
+    }
     let mut roots = Vec::new();
     let mut push_unique = |dir: PathBuf| {
         let canon = canonical_normalized(&dir);
@@ -281,6 +401,9 @@ pub fn collect_allowed_roots(state: &AppState) -> Vec<PathBuf> {
         for dir in allowed.iter() {
             push_unique(dir.clone());
         }
+    }
+    if let Ok(mut guard) = state.allowed_roots_cache.lock() {
+        *guard = Some(Arc::new(roots.clone()));
     }
     roots
 }
@@ -391,4 +514,46 @@ pub fn get_or_start_clangd(
         *guard = Some(Arc::clone(&arc));
     }
     Some(arc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_path_authorization_enforces_boundary_and_cache_invalidation() {
+        let base = std::env::temp_dir().join(format!(
+            "emde_state_auth_test_{}",
+            std::process::id()
+        ));
+        let ws_dir = base.join("ws");
+        let outside_dir = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let ws_doc = ws_dir.join("note.md");
+        let allowed_ext = outside_dir.join("picked.md");
+        let secret_ext = outside_dir.join("secret.txt");
+        std::fs::write(&ws_doc, "# ws").unwrap();
+        std::fs::write(&allowed_ext, "# picked").unwrap();
+        std::fs::write(&secret_ext, "top-secret").unwrap();
+
+        let state = AppState::default();
+        assert!(!is_external_path_authorized(&state, &secret_ext));
+        assert!(!is_external_path_authorized(&state, &ws_doc));
+
+        // Activate workspace -> files inside ws_dir become authorized after cache invalidation
+        *state.workspace_root.lock().unwrap() = Some(canonical_normalized(&ws_dir));
+        invalidate_allowed_roots_cache(&state);
+        assert!(is_external_path_authorized(&state, &ws_doc));
+        assert!(!is_external_path_authorized(&state, &secret_ext));
+
+        // Authorizing a single external file grants ONLY that file, never siblings in the same folder
+        authorize_external_file(None, &state, &allowed_ext);
+        assert!(is_external_path_authorized(&state, &allowed_ext));
+        assert!(!is_external_path_authorized(&state, &secret_ext));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

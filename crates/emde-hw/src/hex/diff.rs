@@ -66,6 +66,8 @@ pub struct HexDiffResult {
     pub mode: HexDiffMode,
     pub left_label: String,
     pub right_label: String,
+    #[serde(default)]
+    pub has_custom_labels: bool,
     pub stats: HexDiffStats,
     pub rows: Vec<HexDiffRow>,
     pub warnings: Vec<String>,
@@ -127,6 +129,7 @@ fn diff_intel_hex_segments(
     right: &ParsedHexData,
     left_label: String,
     right_label: String,
+    has_custom_labels: bool,
 ) -> HexDiffResult {
     let left_bytes: usize = left.segments.iter().map(|s| s.bytes.len()).sum();
     let right_bytes: usize = right.segments.iter().map(|s| s.bytes.len()).sum();
@@ -211,6 +214,7 @@ fn diff_intel_hex_segments(
         mode: HexDiffMode::IntelHexAddress,
         left_label,
         right_label,
+        has_custom_labels,
         stats: HexDiffStats {
             left_bytes,
             right_bytes,
@@ -380,8 +384,20 @@ pub fn compute_hex_diff(
     left_label: String,
     right_label: String,
 ) -> HexDiffResult {
+    compute_hex_diff_with_labels(left, right, left_label, right_label, true)
+}
+
+/// Compute hex diff with an explicit flag indicating whether `left_label`/`right_label`
+/// are user/file-provided custom names rather than default inline labels (`A`/`B`).
+pub fn compute_hex_diff_with_labels(
+    left: &ParsedHexData,
+    right: &ParsedHexData,
+    left_label: String,
+    right_label: String,
+    has_custom_labels: bool,
+) -> HexDiffResult {
     if left.is_intel_hex && right.is_intel_hex {
-        return diff_intel_hex_segments(left, right, left_label, right_label);
+        return diff_intel_hex_segments(left, right, left_label, right_label, has_custom_labels);
     }
 
     let mut acc = DiffAccum {
@@ -457,6 +473,7 @@ pub fn compute_hex_diff(
         mode: HexDiffMode::RealignedBytes,
         left_label,
         right_label,
+        has_custom_labels,
         stats: HexDiffStats {
             left_bytes: left.bytes.len(),
             right_bytes: right.bytes.len(),

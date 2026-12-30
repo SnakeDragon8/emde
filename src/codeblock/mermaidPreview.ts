@@ -18,9 +18,10 @@ export interface MermaidDisplaySize {
   scrollable: boolean;
 }
 
-export const MERMAID_MIN_READABLE_SCALE = 0.86;
+export const MERMAID_MIN_READABLE_SCALE = 0.78;
 const MERMAID_UI_FONT_FAMILY =
   '"Segoe UI Variable Text", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif';
+const MERMAID_NODE_MAX_WIDTH = 164;
 const MAX_MERMAID_CACHE = 64;
 
 let mermaidLoader: Promise<MermaidModule["default"]> | null = null;
@@ -167,7 +168,7 @@ export function buildMermaidConfig(
     securityLevel: "strict",
     theme: "base",
     layout,
-    markdownAutoWrap: false,
+    markdownAutoWrap: true,
     elk: {
       mergeEdges: false,
       nodePlacementStrategy: "NETWORK_SIMPLEX",
@@ -176,20 +177,20 @@ export function buildMermaidConfig(
     flowchart: {
       htmlLabels: true,
       curve: "linear",
-      padding: 18,
-      nodeSpacing: 36,
-      rankSpacing: 52,
-      wrappingWidth: 340,
+      padding: 12,
+      nodeSpacing: 30,
+      rankSpacing: 34,
+      wrappingWidth: MERMAID_NODE_MAX_WIDTH,
     },
     state: {
-      padding: 16,
+      padding: 15,
       dividerMargin: 10,
     },
     themeVariables: {
       darkMode: p.darkMode,
       background: p.canvasBg,
       fontFamily: MERMAID_UI_FONT_FAMILY,
-      fontSize: "13.5px",
+      fontSize: "13px",
       primaryColor: p.nodeBg,
       primaryTextColor: p.nodeText,
       primaryBorderColor: p.nodeBorder,
@@ -225,17 +226,18 @@ export function buildMermaidConfig(
     },
     themeCSS: `
       .node rect, .node polygon, .node path, .statediagram-state rect.basic { rx: 8px; ry: 8px; stroke-width: 1.35px; }
-      .statediagram-state .nodeLabel, .statediagram-state .state-title { font-weight: 600 !important; font-size: 13.5px !important; letter-spacing: 0.01em; }
+      .node foreignObject, .cluster-label foreignObject, .statediagram-state foreignObject, .edgeLabel foreignObject { overflow: visible !important; }
+      .node .label foreignObject > div { display: inline-block !important; width: max-content !important; max-width: ${MERMAID_NODE_MAX_WIDTH}px !important; white-space: normal !important; overflow-wrap: break-word !important; text-align: center !important; overflow: visible !important; }
+      .nodeLabel, .nodeLabel p { font-family: ${MERMAID_UI_FONT_FAMILY} !important; font-size: 13px !important; line-height: 1.45 !important; letter-spacing: 0 !important; margin: 0 !important; }
+      .statediagram-state .nodeLabel, .statediagram-state .state-title { font-family: ${MERMAID_UI_FONT_FAMILY} !important; font-weight: 600 !important; font-size: 13px !important; line-height: 1.45 !important; letter-spacing: 0 !important; margin: 0 !important; }
       .cluster rect { rx: 10px; ry: 10px; stroke-width: 1px; }
       .edgeLabel, .edgeLabel .labelBkg, .edgeLabel rect, .edgeLabel p { opacity: 1 !important; }
-      .edgeLabel foreignObject { overflow: visible !important; }
-      .edgeLabel .labelBkg { background-color: ${p.canvasBg} !important; border: none !important; padding: 0 4px; width: max-content !important; max-width: 340px !important; }
+      .edgeLabel .labelBkg { background-color: ${p.canvasBg} !important; border: none !important; padding: 0 4px; width: max-content !important; max-width: 280px !important; }
       .edgeLabel rect { fill: ${p.canvasBg} !important; stroke: none !important; }
-      .edgeLabel p { margin: 0 !important; padding: 1px 6px !important; background-color: ${p.canvasBg} !important; color: ${p.labelText} !important; font-size: 12px !important; font-weight: 400 !important; line-height: 1.4 !important; border: none !important; }
+      .edgeLabel p { margin: 0 !important; padding: 1px 6px !important; background-color: ${p.canvasBg} !important; color: ${p.labelText} !important; font-family: ${MERMAID_UI_FONT_FAMILY} !important; font-size: 12px !important; font-weight: 400 !important; line-height: 1.4 !important; letter-spacing: 0 !important; border: none !important; }
       .edgePath .path, .transition { stroke: ${p.lineColor} !important; stroke-width: 1.35px !important; }
       marker path { fill: ${p.arrowColor} !important; stroke: ${p.arrowColor} !important; }
       circle.state-start { fill: ${p.startDot} !important; stroke: ${p.startDot} !important; }
-      .nodeLabel p, .statediagram-state .state-title { margin: 0; line-height: 1.45; }
     `,
   };
 }
@@ -254,6 +256,9 @@ function getMermaidSandbox(): HTMLDivElement | undefined {
       "pointer-events:none",
       "contain:layout style",
       `font-family:${MERMAID_UI_FONT_FAMILY}`,
+      "font-size:13px",
+      "line-height:1.45",
+      "letter-spacing:0",
     ].join(";");
     document.body.appendChild(el);
     mermaidSandboxEl = el;
@@ -365,8 +370,8 @@ export function normalizeMermaidSvg(rawSvg: string): RenderedMermaidDiagram {
     }
   });
 
-  // Prevent rounded pill borders on HTML edge labels from clipping at foreignObject bounds
-  svgEl.querySelectorAll("g.edgeLabel foreignObject").forEach((fo) => {
+  // Prevent HTML node/edge labels from clipping trailing CJK/Latin glyphs at foreignObject bounds
+  svgEl.querySelectorAll("foreignObject").forEach((fo) => {
     fo.setAttribute("overflow", "visible");
   });
 

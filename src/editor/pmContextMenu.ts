@@ -35,6 +35,7 @@ import {
   resolveImageDarkMode,
   setMediaDarkOverride,
 } from "@/utils/darkMediaAdapt";
+import { isNativeDarkVariantActive } from "@/utils/themeImageVariants";
 import { dismissAllPassivePopovers } from "@/utils/overlayBus";
 import {
   copyActiveChip,
@@ -291,7 +292,13 @@ export function handleProseContextMenu(
         if (deps.getTheme() === "dark") {
           const resolved = bridge.resolveAssetUrl(deps.getDocKey(), imgSrc);
           const adaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${imgSrc}`);
-          const mode = resolveImageDarkMode(imgSrc, resolved, getMediaDarkOverride(adaptKey));
+          const hasNativeDark = isNativeDarkVariantActive(adaptKey);
+          const mode = resolveImageDarkMode(
+            imgSrc,
+            resolved,
+            getMediaDarkOverride(adaptKey),
+            hasNativeDark
+          );
           extras.push({
             id: "chip-image-dark-adapt",
             label: mode === "invert" ? "显示原色" : "暗色适配",
@@ -370,7 +377,11 @@ export function handleProseContextMenu(
             if (activeChip.kind === "image" && chipNode) {
               const rawSrc = String(chipNode.attrs.src || "");
               if (rawSrc) {
-                const resolved = bridge.resolveAssetUrl(deps.getDocKey(), rawSrc);
+                const domImg = v.nodeDOM(activeChip.from) as HTMLImageElement | null;
+                const resolved =
+                  domImg && domImg.tagName === "IMG" && domImg.src
+                    ? domImg.src
+                    : bridge.resolveAssetUrl(deps.getDocKey(), rawSrc);
                 const adaptKey = makeMediaAdaptKey(deps.getDocKey(), `img:${rawSrc}`);
                 deps.onOpenLightbox?.(resolved, String(chipNode.attrs.alt || ""), rawSrc, adaptKey);
               }

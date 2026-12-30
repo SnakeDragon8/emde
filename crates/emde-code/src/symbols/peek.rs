@@ -7,8 +7,7 @@ use super::{
 use crate::cache::{get_or_load_file, scan_project_files};
 use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
 use crate::macros::{MacroEvalResult, MacroLookup};
-use crate::{with_parser, SupportedLang};
-use std::fs;
+use crate::{parse_tree, SupportedLang};
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -305,7 +304,7 @@ fn inspect_var_decl_ast(source: &str, symbol_name: &str, decl_line_1based: usize
     if decl_line_1based == 0 {
         return out;
     }
-    let Some(tree) = with_parser(SupportedLang::C, |parser| parser.parse(source, None)).flatten() else {
+    let Some(tree) = parse_tree(SupportedLang::C, source) else {
         return out;
     };
     let bytes = source.as_bytes();
@@ -366,7 +365,7 @@ fn extract_enclosing_enum_name(source: &str, decl_line_1based: usize) -> Option<
     if decl_line_1based == 0 {
         return None;
     }
-    let tree = with_parser(SupportedLang::C, |parser| parser.parse(source, None)).flatten()?;
+    let tree = parse_tree(SupportedLang::C, source)?;
     let bytes = source.as_bytes();
     let pt = tree_sitter::Point {
         row: decl_line_1based - 1,
@@ -1095,7 +1094,8 @@ pub(crate) fn build_symbol_peek_info_with_source<L: MacroLookup + ?Sized>(
                 if let Some(ref cf) = cached_def_file {
                     (Some(cf.content.as_str()), Some(def.start_line), Some(def.end_line))
                 } else {
-                    owned_def_text = fs::read_to_string(&def.file_path).ok();
+                    owned_def_text =
+                        emde_core::fs::read_text_auto_encoding(Path::new(&def.file_path)).ok();
                     (owned_def_text.as_deref(), Some(def.start_line), Some(def.end_line))
                 }
             }

@@ -5,17 +5,21 @@ import { BookOpen, Layers, Moon, PanelLeft, Sun } from "lucide-react";
 import type {
   AbiSpec,
   AnnotationDocument,
+  CalcBlockResult,
   HexAnalysisResult,
   HexDiffResult,
+  MemMapResult,
   RegBlockResult,
   RegDiffResult,
   StructLayout,
   ThemeMode,
 } from "@/types/emde";
 import {
+  CalcViewer,
   HexDiffViewer,
   HexViewer,
   LayeredAnnotationCanvas,
+  MemMapViewer,
   RegDiffViewer,
   RegViewer,
   StructLayoutPane,
@@ -23,6 +27,8 @@ import {
   syntaxKindToClass,
   tokenizeCodeLine,
 } from "@/viewer";
+import { resolveImageDarkMode, resolveImageThemeVisibility } from "@/utils/darkMediaAdapt";
+import { deriveThemeVariantCandidates, shouldSkipAutoVariantProbe } from "@/utils/themeImageNaming";
 
 export interface FrozenAnnotationPayload {
   doc: AnnotationDocument;
@@ -38,6 +44,8 @@ export interface FrozenExportPayload {
   hexDiffBlocks: Record<string, HexDiffResult>;
   regBlocks: Record<string, RegBlockResult>;
   regDiffBlocks: Record<string, RegDiffResult>;
+  memmapBlocks?: Record<string, MemMapResult>;
+  calcBlocks?: Record<string, CalcBlockResult>;
   structLayouts: Record<string, StructLayout[]>;
   annotations: Record<string, FrozenAnnotationPayload>;
   inlineImages: Record<string, string>;
@@ -158,10 +166,163 @@ function splitMarkdownSegments(rawMd: string): { segments: DocSegment[]; toc: To
 }
 
 function sanitizeInlineSvg(svg: string): string {
-  return svg
-    .replace(/<script\b[\s\S]*?<\/script>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(href|xlink:href)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')/gi, "");
+  if (typeof DOMParser === "undefined") {
+    return svg
+      .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+      .replace(/<(?:iframe|object|embed|animate|set)\b[\s\S]*?(?:\/>|<\/(?:iframe|object|embed|animate|set)>)/gi, "")
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/(href|xlink:href)\s*=\s*(?:"\s*(?:javascript|data:text\/html):[^"]*"|'\s*(?:javascript|data:text\/html):[^']*')/gi, "");
+  }
+  const htmlDoc = new DOMParser().parseFromString(svg, "text/html");
+  let svgEl = htmlDoc.body.querySelector("svg");
+  if (!svgEl) {
+    const xmlDoc = new DOMParser().parseFromString(svg, "image/svg+xml");
+    const root = xmlDoc.documentElement;
+    if (root && root.tagName.toLowerCase() === "svg") svgEl = root as unknown as SVGSVGElement;
+  }
+  if (!svgEl) return "";
+  svgEl.querySelectorAll("script, iframe, object, embed, animate, set").forEach((el) => el.remove());
+  const stack: Element[] = [svgEl];
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    for (let i = el.attributes.length - 1; i >= 0; i--) {
+      const attr = el.attributes[i];
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim().toLowerCase();
+      if (name.startsWith("on")) {
+        el.removeAttribute(attr.name);
+      } else if (
+        (name === "href" || name === "xlink:href" || name === "src") &&
+        (val.startsWith("javascript:") || val.startsWith("data:text/html"))
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    }
+    for (let i = 0; i < el.children.length; i++) stack.push(el.children[i]);
+  }
+  return typeof XMLSerializer !== "undefined"
+    ? new XMLSerializer().serializeToString(svgEl)
+    : svgEl.outerHTML;
+}
+
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function createOfflineMarkdownEngine(): MarkdownIt {
+  const md = new MarkdownIt({ html: false, linkify: true, typographer: false });
+
+  // Tag standalone paragraphs whose ONLY non-whitespace content is same-theme image(s)
+  // so CSS collapses opposite-theme paragraphs cleanly without hiding prose paragraphs.
+  md.core.ruler.push("emde_theme_only_paragraphs", (state) => {
+    const tokens = state.tokens;
+    for (let i = 0; i + 2 < tokens.length; i++) {
+      if (tokens[i].type !== "paragraph_open" || tokens[i + 1].type !== "inline") continue;
+      const children = tokens[i + 1].children;
+      if (!children || children.length === 0) continue;
+      let onlyKind: "dark" | "light" | null = null;
+      let imgCount = 0;
+      let hasOther = false;
+      for (const ch of children) {
+        if (ch.type === "image") {
+          const vis = resolveImageThemeVisibility(ch.attrGet("src") || "");
+          if (vis !== "dark-only" && vis !== "light-only") {
+            hasOther = true;
+            break;
+          }
+          const kind = vis === "dark-only" ? "dark" : "light";
+          if (onlyKind !== null && onlyKind !== kind) {
+            hasOther = true;
+            break;
+          }
+          onlyKind = kind;
+          imgCount += 1;
+        } else if (ch.type === "softbreak" || ch.type === "hardbreak") {
+          continue;
+        } else if (ch.type === "text" && ch.content.trim().length === 0) {
+          continue;
+        } else {
+          hasOther = true;
+          break;
+        }
+      }
+      if (!hasOther && imgCount > 0 && onlyKind !== null) {
+        tokens[i].attrSet("data-theme-only-block", onlyKind);
+      }
+    }
+  });
+
+  const defaultImage =
+    md.renderer.rules.image ??
+    ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+
+  md.renderer.rules.image = (tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    const src = token.attrGet("src") || "";
+    const alt = self.renderInlineAsText(token.children || [], options, env);
+    const title = token.attrGet("title") || "";
+    const clean = src.split("#", 1)[0].split("?", 1)[0];
+
+    if (/\.pdf$/i.test(clean)) {
+      const label = alt.trim() || clean.split("/").pop() || clean;
+      return `<span class="emde-v-pdf-ref">📄 <strong>数据手册引用</strong>：<code>${escapeHtmlAttr(
+        label
+      )}</code>（<code>${escapeHtmlAttr(src)}</code>）</span>`;
+    }
+
+    const inlineImages =
+      (env as { inlineImages?: Record<string, string> } | undefined)?.inlineImages ?? {};
+    const dataUrl = inlineImages[src] || inlineImages[clean];
+    const visibility = resolveImageThemeVisibility(src);
+    const titleAttr = title ? ` title="${escapeHtmlAttr(title)}"` : "";
+    const altAttr = ` alt="${escapeHtmlAttr(alt)}"`;
+
+    if (visibility === "dark-only" || visibility === "light-only") {
+      const resolvedSrc = dataUrl || src;
+      const themeOnly = visibility === "dark-only" ? "dark" : "light";
+      const darkAdapt = resolveImageDarkMode(src, resolvedSrc, undefined, visibility === "dark-only");
+      return `<img src="${escapeHtmlAttr(resolvedSrc)}"${altAttr}${titleAttr} data-theme-only="${themeOnly}" data-dark-adapt="${darkAdapt}" />`;
+    }
+
+    if (!shouldSkipAutoVariantProbe(src) && dataUrl) {
+      const spec = deriveThemeVariantCandidates(clean);
+      if (spec) {
+        if (spec.selfRole === "dark") {
+          const matchedLight = spec.lightCandidates.find((c) => Boolean(inlineImages[c]));
+          if (matchedLight) {
+            return (
+              `<img src="${escapeHtmlAttr(inlineImages[matchedLight])}"${altAttr}${titleAttr} data-theme-only="light" />` +
+              `<img src="${escapeHtmlAttr(dataUrl)}"${altAttr}${titleAttr} data-theme-only="dark" data-dark-adapt="original" />`
+            );
+          }
+        } else {
+          const matchedDark = spec.darkCandidates.find((c) => Boolean(inlineImages[c]));
+          if (matchedDark) {
+            return (
+              `<img src="${escapeHtmlAttr(dataUrl)}"${altAttr}${titleAttr} data-theme-only="light" />` +
+              `<img src="${escapeHtmlAttr(inlineImages[matchedDark])}"${altAttr}${titleAttr} data-theme-only="dark" data-dark-adapt="original" />`
+            );
+          }
+        }
+      }
+    }
+
+    if (dataUrl) {
+      const darkAdapt = resolveImageDarkMode(src, dataUrl);
+      return `<img src="${escapeHtmlAttr(dataUrl)}"${altAttr}${titleAttr} data-dark-adapt="${darkAdapt}" />`;
+    }
+
+    const darkAdapt = resolveImageDarkMode(src, src);
+    token.attrSet("data-dark-adapt", darkAdapt);
+    return defaultImage(tokens, idx, options, env, self);
+  };
+
+  return md;
 }
 
 function renderProseHtml(
@@ -193,15 +354,8 @@ function renderProseHtml(
     }
   });
 
-  // Replace relative image srcs with embedded data URIs
-  pre = pre.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (full, alt: string, src: string) => {
-    const clean = src.split("#")[0];
-    const dataUrl = inlineImages[src] || inlineImages[clean];
-    return dataUrl ? `![${alt}](${dataUrl})` : full;
-  });
-
   let nextHeading = headingStart;
-  let html = mdEngine.render(pre);
+  let html = mdEngine.render(pre, { inlineImages });
   html = html.replace(/<h([1-4])>/g, (_m, lvl: string) => {
     nextHeading += 1;
     return `<h${lvl} id="emde-h-${nextHeading}">`;
@@ -289,7 +443,7 @@ export const ViewerApp: React.FC<{ payload: FrozenExportPayload }> = ({ payload 
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  const mdEngine = useMemo(() => new MarkdownIt({ html: false, linkify: true, typographer: false }), []);
+  const mdEngine = useMemo(() => createOfflineMarkdownEngine(), []);
   const { segments, toc, proseHtmlByIndex } = useMemo(() => {
     const parsed = splitMarkdownSegments(payload.markdown);
     const htmlMap = new Map<number, string>();
@@ -471,6 +625,26 @@ export const ViewerApp: React.FC<{ payload: FrozenExportPayload }> = ({ payload 
                   return (
                     <div key={idx} className="emde-v-block">
                       <RegDiffViewer diff={regDiffData} theme={theme} />
+                    </div>
+                  );
+                }
+              }
+              if (seg.lang === "memmap") {
+                const mmData = payload.memmapBlocks?.[key];
+                if (mmData) {
+                  return (
+                    <div key={idx} className="emde-v-block">
+                      <MemMapViewer result={mmData} />
+                    </div>
+                  );
+                }
+              }
+              if (seg.lang === "calc") {
+                const calcData = payload.calcBlocks?.[key];
+                if (calcData) {
+                  return (
+                    <div key={idx} className="emde-v-block">
+                      <CalcViewer result={calcData} readOnly />
                     </div>
                   );
                 }

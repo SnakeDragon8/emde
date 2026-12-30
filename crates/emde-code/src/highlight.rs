@@ -1,9 +1,10 @@
+use crate::c_preprocess::{MaskedQualifier, MaskedQualifierKind};
 use crate::cache::{CachedAnchorScope, CachedFile, CachedFunctionScope};
 use crate::fold::{extract_folds_from_tree, FoldRange};
 use crate::highlight_inline_asm::{
     emit_bare_asm_spans, emit_inline_asm_string_spans, scan_c_inline_asm_regions, BareAsmBlock,
 };
-use crate::{with_parser, SupportedLang};
+use crate::{parse_tree, parse_tree_with_prep, SupportedLang};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tree_sitter::{Node, Tree};
@@ -93,7 +94,7 @@ pub fn analyze_code_syntax_with_cached_anchor(
             folds: Vec::new(),
         };
     };
-    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+    let Some((tree, prep)) = parse_tree_with_prep(lang, code) else {
         return CodeSyntaxResult {
             spans: Vec::new(),
             folds: Vec::new(),
@@ -103,6 +104,7 @@ pub fn analyze_code_syntax_with_cached_anchor(
         lang,
         code,
         &tree,
+        prep.masked(),
         cached_anchor.map(|cf| cf.content.as_str()),
         cached_anchor,
         anchor_start_line,
@@ -135,13 +137,21 @@ pub fn analyze_code_syntax_with_anchor(
             folds: Vec::new(),
         };
     };
-    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+    let Some((tree, prep)) = parse_tree_with_prep(lang, code) else {
         return CodeSyntaxResult {
             spans: Vec::new(),
             folds: Vec::new(),
         };
     };
-    let spans = highlight_from_tree(lang, code, &tree, anchor_source, None, anchor_start_line);
+    let spans = highlight_from_tree(
+        lang,
+        code,
+        &tree,
+        prep.masked(),
+        anchor_source,
+        None,
+        anchor_start_line,
+    );
     let folds = if code.contains('\n') {
         extract_folds_from_tree(tree.root_node())
     } else {
@@ -163,13 +173,14 @@ pub fn highlight_code_with_cached_anchor(
     let Some(lang) = SupportedLang::from_alias(language) else {
         return Vec::new();
     };
-    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+    let Some((tree, prep)) = parse_tree_with_prep(lang, code) else {
         return Vec::new();
     };
     highlight_from_tree(
         lang,
         code,
         &tree,
+        prep.masked(),
         cached_anchor.map(|cf| cf.content.as_str()),
         cached_anchor,
         anchor_start_line,
@@ -191,10 +202,18 @@ pub fn highlight_code_with_anchor(
     let Some(lang) = SupportedLang::from_alias(language) else {
         return Vec::new();
     };
-    let Some(tree) = with_parser(lang, |parser| parser.parse(code, None)).flatten() else {
+    let Some((tree, prep)) = parse_tree_with_prep(lang, code) else {
         return Vec::new();
     };
-    highlight_from_tree(lang, code, &tree, anchor_source, None, anchor_start_line)
+    highlight_from_tree(
+        lang,
+        code,
+        &tree,
+        prep.masked(),
+        anchor_source,
+        None,
+        anchor_start_line,
+    )
 }
 
 fn collect_all_function_scopes(
@@ -239,9 +258,7 @@ fn collect_all_function_scopes(
 fn get_or_build_anchor_scope(lang: SupportedLang, cf: &CachedFile) -> std::sync::Arc<CachedAnchorScope> {
     std::sync::Arc::clone(cf.anchor_scope.get_or_init(|| {
         let mut built = CachedAnchorScope::default();
-        if let Some(anchor_tree) =
-            with_parser(lang, |parser| parser.parse(cf.content.as_str(), None)).flatten()
-        {
+        if let Some(anchor_tree) = parse_tree(lang, cf.content.as_str()) {
             let anchor_bytes = cf.content.as_bytes();
             if !is_function_body_fragment(anchor_tree.root_node()) {
                 let mut g = HashSet::new();
@@ -259,6 +276,7 @@ fn highlight_from_tree(
     lang: SupportedLang,
     code: &str,
     tree: &Tree,
+    masked_qualifiers: &[MaskedQualifier],
     anchor_source: Option<&str>,
     cached_anchor: Option<&CachedFile>,
     anchor_start_line: Option<usize>,
@@ -299,9 +317,7 @@ fn highlight_from_tree(
                 }
             }
         } else if let Some(full_src) = anchor_source {
-            if let Some(anchor_tree) =
-                with_parser(lang, |parser| parser.parse(full_src, None)).flatten()
-            {
+            if let Some(anchor_tree) = parse_tree(lang, full_src) {
                 let anchor_bytes = full_src.as_bytes();
                 if !is_function_body_fragment(anchor_tree.root_node()) {
                     collect_file_globals(anchor_tree.root_node(), anchor_bytes, &mut globals);
@@ -374,6 +390,13 @@ fn highlight_from_tree(
             block.body_close_brace + 1,
             "operator",
         ));
+    }
+    for mq in masked_qualifiers {
+        let (kind, role) = match mq.kind {
+            MaskedQualifierKind::MacroQualifier => ("preproc", Some("symbol")),
+            MaskedQualifierKind::CompilerKeyword => ("keyword", None),
+        };
+        spans.push(HighlightSpan::with_role(mq.start_byte, mq.end_byte, kind, role));
     }
     spans.sort_by_key(|s| (s.start_byte, s.end_byte));
 
@@ -1912,5 +1935,59 @@ __asm void PendSV_Handler(void) {
                 .map(|s| (s.kind.as_str(), s.role.as_deref()));
             assert_eq!(sp, Some(("parameter", None)));
         }
+    }
+
+    #[test]
+    fn highlights_cmsis_io_struct_fields_without_misparsing_types_or_field_names() {
+        let code = r#"typedef struct
+{
+  __IO uint32_t MODER;
+  __I  uint32_t IDR;
+  __O  uint32_t BSRR;
+  __IO uint32_t AFR[2];
+} GPIO_TypeDef;
+"#;
+        let spans = highlight_code("c", code);
+        for pair in spans.windows(2) {
+            assert!(
+                pair[0].start_byte < pair[0].end_byte && pair[0].end_byte <= pair[1].start_byte,
+                "overlapping/unsorted spans: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let span_of = |needle: &str| {
+            let start = code.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start_byte == start && s.end_byte == start + needle.len())
+                .map(|s| (s.kind.as_str(), s.role.as_deref()))
+        };
+
+        // CMSIS qualifiers stay navigable macros; `uint32_t` stays builtin-type; register names are fields!
+        assert_eq!(span_of("__IO"), Some(("preproc", Some("symbol"))));
+        let pos_i = code.find("__I ").unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .find(|s| s.start_byte == pos_i && s.end_byte == pos_i + 3)
+                .map(|s| (s.kind.as_str(), s.role.as_deref())),
+            Some(("preproc", Some("symbol")))
+        );
+        let pos_o = code.find("__O ").unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .find(|s| s.start_byte == pos_o && s.end_byte == pos_o + 3)
+                .map(|s| (s.kind.as_str(), s.role.as_deref())),
+            Some(("preproc", Some("symbol")))
+        );
+        assert_eq!(span_of("uint32_t"), Some(("builtin-type", Some("symbol"))));
+        assert_eq!(span_of("MODER"), Some(("property", Some("symbol"))));
+        assert_eq!(span_of("IDR"), Some(("property", Some("symbol"))));
+        assert_eq!(span_of("BSRR"), Some(("property", Some("symbol"))));
+        assert_eq!(span_of("AFR"), Some(("property", Some("symbol"))));
+        assert_eq!(span_of("GPIO_TypeDef"), Some(("type", Some("symbol"))));
     }
 }

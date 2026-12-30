@@ -56,6 +56,7 @@ export interface SourceEditorHandle {
   replaceAll: (query: string, replacement: string) => number;
   clearSearch: () => void;
   applyContentUndoable: (nextContent: string) => void;
+  insertTextAtCursor: (text: string) => void;
   undo: () => boolean;
   redo: () => boolean;
 }
@@ -491,6 +492,15 @@ export const SourceEditor: React.FC<SourceEditorProps> = React.memo((props) => {
             changes: { from: 0, to: view.state.doc.length, insert: nextDoc },
             effects: setEndings.of(nextEndings),
           });
+        },
+        insertTextAtCursor(text: string) {
+          const sel = view.state.selection.main;
+          view.dispatch({
+            changes: { from: sel.from, to: sel.to, insert: text },
+            selection: { anchor: sel.from + text.length },
+            scrollIntoView: true,
+          });
+          view.focus();
         },
         undo(): boolean {
           return cmUndo(view);

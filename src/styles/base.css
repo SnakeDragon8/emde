@@ -657,22 +657,6 @@ kbd {
   box-shadow: var(--emde-shadow-popover);
 }
 
-.emde-drop-logo {
-  width: 44px;
-  height: 44px;
-}
-
-.emde-drop-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--emde-fg);
-}
-
-.emde-drop-sub {
-  font-size: 12px;
-  color: var(--emde-fg-muted);
-}
-
 /* ==================== Unified App Motion Primitives ==================== */
 @keyframes emdeViewEnter {
   0% {
@@ -728,20 +712,31 @@ kbd {
   transform: rotate(90deg);
 }
 
-.emde-chevron-v {
-  flex-shrink: 0;
-  transition: transform var(--emde-motion-duration) var(--emde-motion-ease);
+/* Native <select> popup options inherit current theme surface on Windows WebView2 */
+select option {
+  background: var(--emde-bg-elevated);
+  color: var(--emde-fg);
 }
 
-.emde-chevron-v.is-collapsed {
-  transform: rotate(180deg);
+/* Baseline accessible keyboard focus ring across interactive controls */
+:where(button, [role="tab"], input, select, textarea):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--emde-accent) 76%, transparent);
+  outline-offset: 1px;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .emde-view-enter,
   .emde-collapsible-grid,
   .emde-chevron-h,
-  .emde-chevron-v {
+  .emde-lightbox-backdrop,
+  .emde-context-menu,
+  .emde-palette-box,
+  .emde-toast,
+  .emde-selection-bubble,
+  .emde-left-sidebar,
+  .emde-right-sidebar,
+  .emde-smooth-caret,
+  .emde-log-drawer {
     animation: none !important;
     transition: none !important;
   }

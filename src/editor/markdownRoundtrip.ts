@@ -862,6 +862,20 @@ function tryExtractDiagramEmbed(
       emdeFile: route.annFile,
     };
   }
+  if (route.kind === "pdf_crop") {
+    return {
+      alt: img.content || "",
+      src,
+      emdeFile: route.baseSrc,
+    };
+  }
+  if (route.kind === "eda") {
+    return {
+      alt: img.content || "",
+      src,
+      emdeFile: route.edaRef,
+    };
+  }
   return null;
 }
 

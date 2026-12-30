@@ -1,7 +1,7 @@
 {
   "name": "emde",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Embedded Markdown Editor — local Markdown editor with C/C++ semantics, live source anchors, bit/struct inspectors, and offline interactive diagrams.",
   "license": "MIT",
   "keywords": [
@@ -51,6 +51,7 @@
     "lucide-react": "^0.487.0",
     "markdown-it": "^14.1.0",
     "mermaid": "^11.6.0",
+    "pdfjs-dist": "^5.6.205",
     "prosemirror-commands": "^1.7.0",
     "prosemirror-history": "^1.4.1",
     "prosemirror-inputrules": "^1.4.0",

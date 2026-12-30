@@ -46,6 +46,7 @@ export class AnnotationEmbedNodeView implements NodeView {
   private activated = false;
   private destroyed = false;
   private loadSeq = 0;
+  private onOutsideMouseDown: ((ev: MouseEvent) => void) | null = null;
 
   constructor(
     node: PMNode,
@@ -255,10 +256,21 @@ export class AnnotationEmbedNodeView implements NodeView {
       this.bodyEl.innerHTML = "";
       const stageContainer = document.createElement("div");
       stageContainer.className = "emde-ann-stage-host";
+      stageContainer.addEventListener("dblclick", (e) => {
+        if (!this.view.editable) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(".emde-ann-label-pill, .emde-ann-callout-pin, .emde-ann-note-bar button")) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        this.openStudio();
+      });
       this.passthrough = mountScrollPassthroughHost({
         container: this.bodyEl,
         content: stageContainer,
         overlayId: `ann-embed-${++annEmbedSeq}`,
+        mode: "native",
         escBtn: this.escBtn,
         yieldCtrlWheel: true,
         onActiveChange: (active) => {
@@ -266,10 +278,29 @@ export class AnnotationEmbedNodeView implements NodeView {
           this.renderStage();
           if (active) this.notifyInspector(true);
         },
-        onDoubleClick: () => {
-          if (this.view.editable) this.openStudio();
+        onEscape: () => {
+          if (this.selectedItemId !== null) {
+            this.selectedItemId = null;
+            this.renderStage();
+          }
         },
       });
+      if (!this.onOutsideMouseDown) {
+        this.onOutsideMouseDown = (ev: MouseEvent) => {
+          if (this.selectedItemId === null) return;
+          const target = ev.target as HTMLElement | null;
+          if (!target) return;
+          if (
+            this.dom.contains(target) ||
+            target.closest(".emde-right-panel, .emde-ann-studio-backdrop")
+          ) {
+            return;
+          }
+          this.selectedItemId = null;
+          this.renderStage();
+        };
+        document.addEventListener("mousedown", this.onOutsideMouseDown);
+      }
       this.root = createRoot(stageContainer);
     }
     this.renderStage();
@@ -288,7 +319,7 @@ export class AnnotationEmbedNodeView implements NodeView {
         onSelectItem: (id) => {
           this.selectedItemId = id;
           this.renderStage();
-          this.notifyInspector(true);
+          this.notifyInspector(id !== null);
         },
         onChangeItems: (nextItems, commit) => {
           if (!this.loaded) return;
@@ -316,9 +347,10 @@ export class AnnotationEmbedNodeView implements NodeView {
   }
 
   stopEvent(ev: Event): boolean {
+    if (ev.type === "wheel") return false;
     if (this.activated) return true;
     const t = ev.target as HTMLElement | null;
-    if (t?.closest(".emde-block-toolbar, .emde-passthrough-shield")) return true;
+    if (t?.closest(".emde-block-toolbar, .emde-passthrough-shield, .emde-ann-canvas-wrap")) return true;
     return false;
   }
 
@@ -339,6 +371,10 @@ export class AnnotationEmbedNodeView implements NodeView {
     this.pendingDocToSave = null;
     if (pending) {
       void this.enqueueSave(pending, true);
+    }
+    if (this.onOutsideMouseDown) {
+      document.removeEventListener("mousedown", this.onOutsideMouseDown);
+      this.onOutsideMouseDown = null;
     }
     this.destroyed = true;
     this.loadSeq += 1;

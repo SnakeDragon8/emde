@@ -10,7 +10,7 @@ pub mod unpack;
 use crate::{Endianness, StructLayoutIr};
 use convert::{inspect_byte_selection, HexSelectionInspection};
 use crc::{evaluate_verify, VerifyResult, VerifyStatus};
-use diff::{compute_hex_diff, HexDiffResult};
+use diff::{compute_hex_diff_with_labels, HexDiffResult};
 use dsl::evaluate_fields_dsl;
 use input::{
     parse_hex_directives_and_body, parse_hex_payload, try_parse_intel_hex, AddressSegment,
@@ -248,7 +248,7 @@ pub fn analyze_inline_hex_diff(raw: &str) -> HexDiffResult {
     let (left_body, right_body) = split_inline_hexdiff_body(&body);
     let left = parse_hex_payload(&left_body);
     let right = parse_hex_payload(&right_body);
-    compute_hex_diff(&left, &right, "左侧 / 基准".to_string(), "右侧 / 对比".to_string())
+    compute_hex_diff_with_labels(&left, &right, "A".to_string(), "B".to_string(), false)
 }
 
 pub fn inspect_hex_selection(

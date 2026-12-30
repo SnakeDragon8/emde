@@ -14,6 +14,9 @@ toolchain: Keil MDK (.uvprojx) / IAR (.ewp)
 2. [02 · CAN 通信协议、结构体内存布局与多语言工具链](./docs/02-can-protocol-and-memory.md) — GFM 表格、32b/64b/Pack(1) 结构体字节图、已抽离侧车交互图、跨文件多级符号跳转与 Python/Rust/Bash/JSON 多语言代码块。
 3. [03 · 上板调试记录与校对体检样本](./docs/03-bringup-and-proofread.md) — 矢量拓扑图 Lightbox 缩放、交互式核查清单、多浮窗固定拖动比对寄存器、校对模式失效链接与漂移体检。
 4. [04 · 嵌入式多语言高亮与暗黑体验实验室](./docs/04-embedded-languages-and-sandbox.md) — 汇编（ARM/RISC-V）、链接脚本（LD/SCT）、CMake/Makefile、设备树（DTS）、Kconfig、Verilog、YAML/TOML/INI/Diff/TS/CSS 高亮折叠，以及暗黑模式白底 HTML/SVG 自动适配与全屏拖拽 Lightbox。
+5. [05 · ASCII / Unicode 字符图极限压测样本](./docs/05-ascii-diagrams-stress-test.md) — 严格 2:1 中英字符框线图、无缝竖线衔接、多主题进度条块渲染与一键适应宽度/全屏预览。
+6. [06 · 硬件调试工作台：报文、SVD 寄存器、分层标注与时序图](./docs/06-hardware-debug-workbench.md) — `hex` / `hexdiff` 协议解包与 CRC 校验、`reg` / `regdiff` 芯片活寄存器翻转、底图分层标注（`.emde.ann.json`）与 `WaveDrom` 时序图。
+7. [07 · 硬件工程联动：内存分区、公式试算、PDF 切片与嘉立创 EDA](./docs/07-hardware-eda-and-memmap.md) — `memmap` Flash/RAM 地址栈、`calc` SI 单位滑块调参与断言校验、数据手册 PDF 局部切片工作台、嘉立创 `.epro2` 交互式原理图与软硬件引脚契约校对。
 
 ## EMDE 全功能快速体验指南
 
