@@ -1230,6 +1230,249 @@ pub fn file_predefines(
     external
 }
 
+/// Strip C `//` and `/* ... */` comments from a single line while updating multi-line
+/// block-comment state `in_block_comment`, preserving string and char literals.
+fn strip_line_comments_stateful(s: &str, in_block_comment: &mut bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 2;
+                copy_from = i;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                out.push_str(&s[copy_from..i]);
+                return out;
+            }
+            if bytes[i + 1] == b'*' {
+                out.push_str(&s[copy_from..i]);
+                *in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if !*in_block_comment {
+        out.push_str(&s[copy_from..]);
+    }
+    out
+}
+
+fn is_valid_c_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && is_ident_start(bytes[0])
+        && bytes[1..].iter().all(|&b| is_ident_continue(b))
+}
+
+fn parse_directive_from_uncommented(uncommented: &str) -> Option<(&str, &str)> {
+    let trimmed = uncommented.trim();
+    let rest = trimmed.strip_prefix('#')?.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.find(char::is_whitespace) {
+        Some(pos) => Some((&rest[..pos], rest[pos..].trim())),
+        None => Some((rest, "")),
+    }
+}
+
+/// Extract the guard identifier from `#ifndef GUARD`, `#if !defined(GUARD)`, or `#if !defined GUARD`.
+fn extract_ifndef_guard_ident<'a>(directive: &str, arg: &'a str) -> Option<&'a str> {
+    if directive == "ifndef" {
+        let mut parts = arg.split_whitespace();
+        let ident = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return is_valid_c_ident(ident).then_some(ident);
+    }
+    if directive == "if" {
+        let s = arg.trim();
+        let mut rest = s.strip_prefix('!')?.trim_start();
+        if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            rest = inner.trim();
+        }
+        let after_def = rest.strip_prefix("defined")?;
+        if after_def
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| is_ident_continue(b))
+        {
+            return None;
+        }
+        let tail = after_def.trim();
+        let ident = if let Some(inner) = tail.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            inner.trim()
+        } else {
+            tail
+        };
+        return is_valid_c_ident(ident).then_some(ident);
+    }
+    None
+}
+
+/// Returns `Some(is_empty_body)` when `#define` argument defines object-like macro `guard_name`.
+fn matches_object_like_define(arg: &str, guard_name: &str) -> Option<bool> {
+    let trimmed = arg.trim_start();
+    let after = trimmed.strip_prefix(guard_name)?;
+    if after.is_empty() {
+        return Some(true);
+    }
+    let next = after.as_bytes()[0];
+    if next == b'(' || is_ident_continue(next) {
+        return None;
+    }
+    Some(after.trim().is_empty())
+}
+
+fn looks_like_header_guard_name(ident: &str) -> bool {
+    let trimmed = ident.trim_matches('_');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.ends_with("_H")
+        || upper.ends_with("_HPP")
+        || upper.ends_with("_HH")
+        || upper.ends_with("_HXX")
+        || upper.ends_with("_INC")
+        || upper.ends_with("_INCLUDED")
+        || upper.ends_with("_GUARD")
+}
+
+/// Detect whether a top-level `#ifndef GUARD` / `#if !defined(GUARD)` at `lines[start_idx]`
+/// is a C/C++ header include guard (`#ifndef GUARD` immediately followed by `#define GUARD`,
+/// with no `#else`/`#elif` on the guard frame, wrapping header content or an empty `*_H` skeleton).
+///
+/// Crucially distinguishes real include guards from single-constant overridable defaults such as:
+/// ```c
+/// #ifndef UART_BAUD
+/// #define UART_BAUD 115200
+/// #endif
+/// ```
+/// which have a non-empty value and no other guarded declarations, so external `-DUART_BAUD=...`
+/// still accurately dims the fallback default.
+fn is_include_guard_at(
+    lines: &[&str],
+    start_idx: usize,
+    guard_name: &str,
+    in_block_comment_after_start: bool,
+) -> bool {
+    let mut in_block_comment = in_block_comment_after_start;
+    let mut depth = 1usize;
+    let mut seen_self_define = false;
+    let mut self_define_empty = false;
+    let mut has_other_content = false;
+
+    for raw_line in &lines[start_idx + 1..] {
+        let uncommented = strip_line_comments_stateful(raw_line, &mut in_block_comment);
+        let trimmed = uncommented.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((dir, arg)) = parse_directive_from_uncommented(trimmed) {
+            match dir {
+                "if" | "ifdef" | "ifndef" => {
+                    if !seen_self_define {
+                        return false;
+                    }
+                    depth += 1;
+                    has_other_content = true;
+                }
+                "else" | "elif" => {
+                    if depth == 1 {
+                        return false;
+                    }
+                }
+                "endif" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                "define" if depth == 1 && !seen_self_define => {
+                    let Some(is_empty) = matches_object_like_define(arg, guard_name) else {
+                        return false;
+                    };
+                    seen_self_define = true;
+                    self_define_empty = is_empty;
+                }
+                _ => {
+                    if !seen_self_define {
+                        return false;
+                    }
+                    has_other_content = true;
+                }
+            }
+        } else {
+            if !seen_self_define {
+                return false;
+            }
+            has_other_content = true;
+        }
+    }
+
+    if !seen_self_define {
+        return false;
+    }
+    has_other_content || (self_define_empty && looks_like_header_guard_name(guard_name))
+}
+
+/// Detect the top-level C/C++ header include guard identifier (`#ifndef GUARD` / `#if !defined(GUARD)`
+/// immediately followed by `#define GUARD`) if `code` begins with one after optional comments/blank lines.
+pub fn detect_header_guard(code: &str) -> Option<String> {
+    if !code.contains('#') {
+        return None;
+    }
+    let lines: Vec<&str> = code.lines().collect();
+    let mut in_block_comment = false;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let uncommented = strip_line_comments_stateful(raw_line, &mut in_block_comment);
+        let trimmed = uncommented.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (dir, arg) = parse_directive_from_uncommented(trimmed)?;
+        let guard = extract_ifndef_guard_ident(dir, arg)?;
+        return is_include_guard_at(&lines, idx, guard, in_block_comment)
+            .then(|| guard.to_string());
+    }
+    None
+}
+
 /// Analyze `#if` / `#ifdef` / `#ifndef` / `#elif` / `#else` / `#endif` directives in `code`
 /// and return 1-based inactive line ranges for CodeMirror dimming.
 pub fn find_inactive_regions<L: MacroLookup + ?Sized>(
@@ -1249,25 +1492,20 @@ pub fn find_inactive_regions<L: MacroLookup + ?Sized>(
         condition: String,
     }
 
+    let lines: Vec<&str> = code.lines().collect();
     let mut local_overrides: HashMap<String, Option<MacroDef>> = HashMap::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut regions: Vec<InactiveRegion> = Vec::new();
+    let mut in_block_comment = false;
 
     let is_active = |st: &[Frame]| st.last().map(|f| f.currently_active).unwrap_or(true);
 
-    for (idx, raw_line) in code.lines().enumerate() {
+    for (idx, raw_line) in lines.iter().enumerate() {
         let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-
-        if !trimmed.starts_with('#') {
+        let uncommented = strip_line_comments_stateful(raw_line, &mut in_block_comment);
+        let Some((directive, arg)) = parse_directive_from_uncommented(&uncommented) else {
             continue;
-        }
-        let rest = trimmed.trim_start_matches('#').trim();
-        let (directive, arg_owned) = match rest.find(char::is_whitespace) {
-            Some(pos) => (&rest[..pos], strip_line_comment(&rest[pos..]).trim().to_string()),
-            None => (rest, String::new()),
         };
-        let arg = arg_owned.as_str();
 
         match directive {
             "ifdef" | "ifndef" | "if" => {
@@ -1279,11 +1517,18 @@ pub fn find_inactive_regions<L: MacroLookup + ?Sized>(
                         base: project_defines,
                         overrides: &local_overrides,
                     };
-                    match directive {
+                    let raw_true = match directive {
                         "ifdef" => lookup.has_macro(arg.split_whitespace().next().unwrap_or("")),
                         "ifndef" => !lookup.has_macro(arg.split_whitespace().next().unwrap_or("")),
                         "if" => eval_preproc_condition(arg, &lookup),
                         _ => true,
+                    };
+                    if !raw_true && stack.is_empty() {
+                        extract_ifndef_guard_ident(directive, arg).is_some_and(|guard| {
+                            is_include_guard_at(&lines, idx, guard, in_block_comment)
+                        })
+                    } else {
+                        raw_true
                     }
                 };
                 let cur_active = parent_active && cond_true;
@@ -2017,5 +2262,64 @@ typedef enum {
         assert_eq!(evaluate_macro("HAL_TICK_HZ", &defs).unwrap().numeric_value, Some(1000));
         assert_eq!(evaluate_macro("PEER_MASK", &defs).unwrap().numeric_value, Some(16));
         assert_eq!(evaluate_macro("LOCAL_DIV", &defs).unwrap().numeric_value, Some(8));
+    }
+
+    #[test]
+    fn header_include_guards_stay_active_even_when_predefined_while_defaults_and_inner_ifs_work() {
+        // External workspace / peer defines already contain APP_H, __DRV_H__, and UART_BAUD=9600.
+        let mut external = HashMap::new();
+        parse_defines_from_source(
+            "#define APP_H\n#define __DRV_H__ 1\n#define UART_BAUD 9600\n",
+            Some("Core/Inc/app.h"),
+            &mut external,
+        );
+
+        // 1. Standard `#ifndef APP_H` / `#define APP_H` header block (even with inner `#if 0`)
+        let app_h = r#"/*
+ * #if 0 (commented directive must be ignored)
+ */
+#ifndef APP_H
+#define APP_H
+
+#include "main.h"
+typedef enum {
+    DISP_DEVICE = 0, /* 设备信息页 */
+    DISP_NUM
+} DispPage_t;
+#if 0
+void dead_helper(void);
+#endif
+void App_Init(void);
+#endif
+"#;
+        let regions = find_inactive_regions(app_h, &external);
+        assert_eq!(regions.len(), 1);
+        assert_eq!((regions[0].start_line, regions[0].end_line), (13, 13));
+
+        // 2. `#if !defined(__DRV_H__)` style guard with non-empty guard value + real declarations
+        let drv_h = "#if !defined(__DRV_H__)\n#define __DRV_H__ 1\nvoid Drv_Init(void);\n#endif\n";
+        assert!(find_inactive_regions(drv_h, &external).is_empty());
+
+        // 3. Overridable default macro (`#ifndef UART_BAUD` + `#define UART_BAUD 115200` only)
+        //    MUST still dim when externally overridden by `UART_BAUD=9600`, and stay active when not.
+        let default_macro = "#ifndef UART_BAUD\n#define UART_BAUD 115200\n#endif\n";
+        let overridden = find_inactive_regions(default_macro, &external);
+        assert_eq!(overridden.len(), 1);
+        assert_eq!((overridden[0].start_line, overridden[0].end_line), (2, 2));
+
+        let not_overridden = find_inactive_regions(default_macro, &HashMap::new());
+        assert!(not_overridden.is_empty());
+
+        // 4. Empty header skeleton being typed (`#ifndef MY_APP_H` / `#define MY_APP_H` / `#endif`)
+        let mut skeleton_ext = HashMap::new();
+        parse_defines_from_source("#define MY_APP_H\n", Some("other/my_app.h"), &mut skeleton_ext);
+        let skeleton = "#ifndef MY_APP_H\n#define MY_APP_H\n\n#endif\n";
+        assert!(find_inactive_regions(skeleton, &skeleton_ext).is_empty());
+
+        // 5. `#ifndef` with `#else` is NOT an include guard -> evaluates normally
+        let with_else = "#ifndef APP_H\n#define APP_H\nint a;\n#else\nint b;\n#endif\n";
+        let else_regions = find_inactive_regions(with_else, &external);
+        assert_eq!(else_regions.len(), 1);
+        assert_eq!((else_regions[0].start_line, else_regions[0].end_line), (2, 3));
     }
 }

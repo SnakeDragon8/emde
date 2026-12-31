@@ -2,8 +2,9 @@ use crate::cache::{get_or_load_file, with_exclude_dirs};
 use crate::clangd::ClangdClient;
 use crate::layout::{compute_struct_layouts, AbiSpec, StructLayout};
 use crate::macros::{
-    collect_defines_for_scope, evaluate_enum_constant_with_extra_files, evaluate_macro,
-    find_inactive_regions, InactiveRegion, MacroDef, MacroEvalResult, MacroLookup, MacroScope,
+    collect_defines_for_scope, detect_header_guard, evaluate_enum_constant_with_extra_files,
+    evaluate_macro, find_inactive_regions, InactiveRegion, MacroDef, MacroEvalResult, MacroLookup,
+    MacroScope,
 };
 use crate::project::{virtual_snippet_path_for_slot, ProjectCompileInfo, VIRTUAL_TU_SLOTS};
 use crate::symbols::{
@@ -390,15 +391,26 @@ fn analyze_semantics_inner(
     let inc_dirs = scope.include_dirs();
     let sysinc_dirs = scope.system_include_dirs();
 
+    // Never pre-populate `code`'s own `#define` directives before running conditional-compilation
+    // analysis: `find_inactive_regions` executes `#define`/`#undef` in top-to-bottom source order
+    // (preventing line 2 `#define APP_H` from time-traveling before line 1 `#ifndef APP_H`).
     let mut defines = collect_defines_for_scope(
         ws_root,
         proj_root,
         scope.cli_defines(),
         peer_code,
-        rel_path.is_none().then_some(code),
+        None,
     );
+    let detected_guard = detect_header_guard(code);
     if let Some(path) = rel_path {
         defines = defines.with_excluded_file(path);
+    } else if let Some(ref guard_name) = detected_guard {
+        if let Some(def) = defines.base_arc().get(guard_name) {
+            if let SymbolOrigin::WorkspaceFile { ref rel_path } = def.origin {
+                let guard_file = rel_path.clone();
+                defines = defines.with_excluded_file(&guard_file);
+            }
+        }
     }
 
     // Overlay macros from anchor-local TU companion headers (e.g. `01_Provincial_MultiFile/Core/Inc/key.h`
@@ -418,8 +430,9 @@ fn analyze_semantics_inner(
         if let Some(pr) = proj_root {
             roots.push(pr);
         }
+        let skip_anchor_self = rel_path.is_some() || detected_guard.is_some();
         for cf in &tu_files {
-            if rel_path.is_some() && same_path(&cf.path, abs) {
+            if skip_anchor_self && same_path(&cf.path, abs) {
                 continue;
             }
             let rel = crate::cache::relative_slash_path(&cf.path, &roots);
@@ -469,9 +482,11 @@ fn analyze_semantics_inner(
     };
 
     let struct_layouts = if needs_layout {
-        if let Some(path) = rel_path {
-            if code.contains("define") {
+        if code.contains("define") {
+            if let Some(path) = rel_path {
                 defines.insert_from_rel_path(code, Some(path));
+            } else {
+                defines.insert_from_source(code, SymbolOrigin::CurrentSnippet);
             }
         }
         compute_struct_layouts(code, abi, &defines)
@@ -1862,6 +1877,100 @@ void Key_Driver() {
         assert_eq!(
             peer_typedef.definition.as_ref().map(|d| d.kind.as_str()),
             Some("typedef")
+        );
+    }
+
+    #[test]
+    fn markdown_header_guard_and_local_ifndef_defaults_never_self_dim_or_collide_with_workspace() {
+        let abi = AbiSpec {
+            pointer_bits: 32,
+            endian: "little".to_string(),
+            pack: None,
+        };
+        let app_h_block = r#"#ifndef APP_H
+#define APP_H
+
+#include "main.h"
+
+#ifndef MAX_BUF
+#define MAX_BUF 8
+#endif
+
+typedef struct {
+    uint32_t count;
+    uint8_t buf[MAX_BUF];
+} SysData_t;
+
+void App_Init(void);
+void App_Loop(void);
+
+#endif
+"#;
+
+        // 1. Standalone Markdown document: `#ifndef APP_H` and `#ifndef MAX_BUF` must stay active,
+        //    AND `SysData_t` struct layout must still resolve `MAX_BUF == 8` (4 + 8 = 12 bytes).
+        let standalone = AnalysisScope::StandaloneDocument {
+            doc_dir: None,
+            system_include_dirs: &[],
+        };
+        let sem_standalone =
+            analyze_semantics(standalone, app_h_block, None, "c", None, &abi, false);
+        assert!(
+            sem_standalone.inactive_regions.is_empty(),
+            "expected no inactive regions, got {:?}",
+            sem_standalone.inactive_regions
+        );
+        assert_eq!(sem_standalone.struct_layouts.len(), 1);
+        assert_eq!(sem_standalone.struct_layouts[0].total_size, 12);
+
+        // 2. Full Workspace where `Core/Inc/app.h` already exists on disk AND peer_code also defines `APP_H`:
+        let dir = tempfile::tempdir().unwrap();
+        let inc_dir = dir.path().join("Core/Inc");
+        std::fs::create_dir_all(&inc_dir).unwrap();
+        std::fs::write(inc_dir.join("app.h"), app_h_block).unwrap();
+        let compile_info = ProjectCompileInfo::default();
+        let ws_scope = AnalysisScope::Workspace {
+            workspace_root: dir.path(),
+            project_root: None,
+            compile_info: &compile_info,
+            clangd: None,
+        };
+        let peer_h = "#ifndef APP_H\n#define APP_H\nvoid Old_Init(void);\n#endif\n";
+        let sem_ws = analyze_semantics(
+            ws_scope,
+            app_h_block,
+            Some(peer_h),
+            "c",
+            None,
+            &abi,
+            false,
+        );
+        assert!(
+            sem_ws.inactive_regions.is_empty(),
+            "header guard must stay active even when workspace Core/Inc/app.h & peer block define APP_H, got {:?}",
+            sem_ws.inactive_regions
+        );
+
+        // 3. When CLI `-DMAX_BUF=16` genuinely overrides `MAX_BUF`, the header guard STILL stays
+        //    active while `#ifndef MAX_BUF` accurately dims line 7 (`#define MAX_BUF 8`)!
+        let mut cli_info = ProjectCompileInfo::default();
+        cli_info
+            .defines
+            .push(("MAX_BUF".to_string(), "16".to_string()));
+        let cli_scope = AnalysisScope::Workspace {
+            workspace_root: dir.path(),
+            project_root: None,
+            compile_info: &cli_info,
+            clangd: None,
+        };
+        let sem_cli = analyze_semantics(cli_scope, app_h_block, None, "c", None, &abi, false);
+        assert_eq!(sem_cli.inactive_regions.len(), 1);
+        assert_eq!(
+            (
+                sem_cli.inactive_regions[0].start_line,
+                sem_cli.inactive_regions[0].end_line
+            ),
+            (7, 7)
         );
     }
 }
